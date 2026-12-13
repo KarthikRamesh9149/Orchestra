@@ -51,14 +51,15 @@ test('database migration and recovery checks use only the isolated development f
 test('source checks enforce current mission coverage and run all Chromium projects without retries',()=>{
   const source=workflow.split(/^  dependency-audit:/m)[0];
   assert.match(source,/^          node scripts\/desktop\/mission-trace\.mjs --check$/m);
-  assert.match(source,/^        run: npm --prefix apps\/beta-web run test:e2e -- --retries=0 --workers=2$/m);
   const [linux, browser] = source.split(/^  browser:$/m);
-  assert.match(linux,/run: npm --prefix apps\/beta-web run test:e2e -- e2e\/workspace-access\.spec\.ts e2e\/research-recovery\.spec\.ts --retries=0 --workers=2$/m);
+  assert.match(linux,/run: npm --prefix apps\/beta-web run test:e2e -- e2e\/workspace-access\.spec\.ts e2e\/research-recovery\.spec\.ts e2e\/warm-navigation\.spec\.ts --retries=0 --workers=2$/m);
   assert.match(browser,/toJSON\(github\.event\.repository\.private\) == 'false' && github\.event_name != 'schedule'/);
   assert.match(browser,/runs-on: macos-26$/m);
   assert.match(browser,/timeout-minutes: 20$/m);
   assert.match(browser,/run: shasum -a 256 -c SHA256SUMS$/m);
-  assert.match(browser,/^        run: npm --prefix apps\/beta-web run test:e2e -- --retries=0 --workers=2$/m);
+  assert.match(browser,/^        run: npm ci --include=dev --ignore-scripts$/m);
+  assert.match(browser,/node --input-type=module -e "await import\('\.\/scripts\/desktop\/pdf-fixtures\.mjs'\)"/);
+  assert.match(browser,/^        run: npm --prefix apps\/beta-web run test:e2e -- --retries=0 --workers=1$/m);
   assert.doesNotMatch(source,/--update-snapshots|--ignore-snapshots|--pass-with-no-tests/);
 });
 

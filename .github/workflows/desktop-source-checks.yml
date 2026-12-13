@@ -72,8 +72,8 @@ jobs:
           npm --prefix apps/beta-web test
           npm --prefix apps/beta-web run test:styles
           npm --prefix apps/beta-web run build
-      - name: Linux keyboard selection and recovery across all three viewports
-        run: npm --prefix apps/beta-web run test:e2e -- e2e/workspace-access.spec.ts e2e/research-recovery.spec.ts --retries=0 --workers=2
+      - name: Linux keyboard selection, recovery and two-worker navigation timing
+        run: npm --prefix apps/beta-web run test:e2e -- e2e/workspace-access.spec.ts e2e/research-recovery.spec.ts e2e/warm-navigation.spec.ts --retries=0 --workers=2
       - name: Extension build
         run: npm --prefix apps/vscode-extension run build
       - name: Fresh isolated database and migrations
@@ -111,6 +111,10 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6, Node 24
         with:
           node-version: '24.24.0'
+      - name: Install locked root dependencies for the shared PDF fixture
+        run: npm ci --include=dev --ignore-scripts
+      - name: Check that the browser upload fixture loads
+        run: node --input-type=module -e "await import('./scripts/desktop/pdf-fixtures.mjs')"
       - name: Install the locked frontend and Chromium
         working-directory: apps/beta-web
         run: |
@@ -119,8 +123,10 @@ jobs:
       - name: Verify approved visual references
         working-directory: apps/beta-web/e2e/references/v2
         run: shasum -a 256 -c SHA256SUMS
+      # Run all projects sequentially on the three-core Mac so two browser
+      # processes do not contend during the same animation-frame measurement.
       - name: Chromium journeys, accessibility and visual comparisons
-        run: npm --prefix apps/beta-web run test:e2e -- --retries=0 --workers=2
+        run: npm --prefix apps/beta-web run test:e2e -- --retries=0 --workers=1
 
   dependency-audit:
     if: ${{ toJSON(github.event.repository.private) == 'false' }}

@@ -122,10 +122,10 @@ and reports all four dependency audits, the secret scan and mock guard
 independently. An audit failure remains a failing job. The workflow uses
 standard public-repository runners with read-only access. It has no deployment,
 publication, production secrets or artifact uploads. Ubuntu checks keyboard
-selection and recovery at every viewport. Apple silicon macOS runs the full
-Chromium suite against the reviewed Mac screenshots, including accessibility
-and navigation timing checks with retries disabled. Verify the reference
-hashes before comparison. Packaged Mac and live-provider qualification remain
+selection, recovery and navigation timing at every viewport with two workers.
+Apple silicon macOS verifies the PDF fixture and screenshot hashes, then runs
+the complete Chromium suite with one worker. Both runners disable retries and
+enforce the same navigation timing limit. Packaged Mac and live-provider qualification remain
 separate. The workflow also creates
 the hash-pinned disposable development PostgreSQL container, applies the full
 migration history, provisions its restricted runtime role, and exercises the
