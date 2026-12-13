@@ -119,10 +119,14 @@ requests to `main` and pushes to `main`, and can also be run on an explicit
 candidate branch. It compiles the backend, frontend,
 Electron entrypoints and extension; runs desktop source and packaging tests;
 and reports all four dependency audits, the secret scan and mock guard
-independently. An audit failure remains a failing job. It uses a bounded
-standard Ubuntu runner, read-only repository access and no deployment,
-publication, production secrets or artifact uploads. Linux source checks do
-not replace the Mac package or real-provider gates. The workflow also creates
+independently. An audit failure remains a failing job. The workflow uses
+standard public-repository runners with read-only access. It has no deployment,
+publication, production secrets or artifact uploads. Ubuntu checks keyboard
+selection and recovery at every viewport. Apple silicon macOS runs the full
+Chromium suite against the reviewed Mac screenshots, including accessibility
+and navigation timing checks with retries disabled. Verify the reference
+hashes before comparison. Packaged Mac and live-provider qualification remain
+separate. The workflow also creates
 the hash-pinned disposable development PostgreSQL container, applies the full
 migration history, provisions its restricted runtime role, and exercises the
 durable-job, engine-authorisation, approval, restart and backup/restore tests.

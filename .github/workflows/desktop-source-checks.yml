@@ -72,8 +72,8 @@ jobs:
           npm --prefix apps/beta-web test
           npm --prefix apps/beta-web run test:styles
           npm --prefix apps/beta-web run build
-      - name: Chromium journeys, accessibility and visual comparisons
-        run: npm --prefix apps/beta-web run test:e2e -- --retries=0 --workers=2
+      - name: Linux keyboard selection and recovery across all three viewports
+        run: npm --prefix apps/beta-web run test:e2e -- e2e/workspace-access.spec.ts e2e/research-recovery.spec.ts --retries=0 --workers=2
       - name: Extension build
         run: npm --prefix apps/vscode-extension run build
       - name: Fresh isolated database and migrations
@@ -95,6 +95,32 @@ jobs:
       - name: Production mock guard
         if: ${{ !cancelled() }}
         run: npm run beta:web:no-prod-mocks
+
+  # All visual references were reviewed on Apple silicon. Keep the full
+  # Chromium suite and the original thresholds on the same rendering platform.
+  browser:
+    if: ${{ toJSON(github.event.repository.private) == 'false' && github.event_name != 'schedule' }}
+    runs-on: macos-26
+    timeout-minutes: 20
+    env:
+      CI: 'true'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6, Node 24
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6, Node 24
+        with:
+          node-version: '24.24.0'
+      - name: Install the locked frontend and Chromium
+        working-directory: apps/beta-web
+        run: |
+          npm ci
+          npx --no-install playwright install chromium
+      - name: Verify approved visual references
+        working-directory: apps/beta-web/e2e/references/v2
+        run: shasum -a 256 -c SHA256SUMS
+      - name: Chromium journeys, accessibility and visual comparisons
+        run: npm --prefix apps/beta-web run test:e2e -- --retries=0 --workers=2
 
   dependency-audit:
     if: ${{ toJSON(github.event.repository.private) == 'false' }}

@@ -138,8 +138,11 @@ test("keyboard quotes stay ephemeral through edits and recoverable failure befor
   await expect(field).toBeFocused();
   await page.keyboard.press("x");
   await expect(field).toHaveValue("The pilot launch date is 21 October 2026.");
-  await page.keyboard.press("Home");
-  await page.keyboard.press("ControlOrMeta+ArrowLeft");
+  // Home can stop at the start of a wrapped line. Move to the beginning
+  // of the entire passage before selecting the first nine characters.
+  await page.keyboard.press(process.platform === "darwin" ? "Meta+ArrowUp" : "Control+Home");
+  await expect.poll(() => field.evaluate((element: HTMLTextAreaElement) =>
+    [element.selectionStart, element.selectionEnd])).toEqual([0, 0]);
   for (let i=0;i<9;i++) await page.keyboard.press("Shift+ArrowRight");
   await expect(page.getByText("9 of 2,000 characters selected")).toBeVisible();
   await page.screenshot({path:info.outputPath("keyboard-quote.png"), animations:"disabled"});
@@ -151,7 +154,7 @@ test("keyboard quotes stay ephemeral through edits and recoverable failure befor
   await page.keyboard.press("Enter");
   const question = page.getByPlaceholder("Ask Socrates anything about your project…");
   await expect(question).toHaveValue(/Quoted passage: "The pilot"/);
-  await question.press("End");
+  await question.press(process.platform === "darwin" ? "Meta+ArrowDown" : "Control+End");
   await question.pressSequentially(" Please explain.");
   const submitted = await question.inputValue();
   const send = page.getByRole("button",{name:"Send message"});

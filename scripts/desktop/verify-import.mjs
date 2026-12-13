@@ -1523,6 +1523,15 @@ for (const [files, reason] of [
     "apps/beta-web/src/pages/ChatPage.test.tsx"
   ], "Remove the minimized research control immediately when its dialog opens. Restore keyboard focus on a quick Escape while preserving the pending receipt."],
 ]) for (const file of files) adjustments[file]=[adjustments[file],reason].filter(Boolean).join(" ");
+for (const [files, reason] of [
+  [[
+    ".github/workflows/desktop-source-checks.yml",
+    "apps/beta-web/e2e/workspace-access.spec.ts",
+    "docs/desktop/release/BUILD.md",
+    "tests/desktop-actions.test.mjs",
+    "tests/desktop-dependency-alignment.test.mjs"
+  ], "Compare the complete browser suite to its reviewed Mac references. Verify the keyboard selection and recovery journeys on Linux as well, using document boundaries for wrapped text."],
+]) for (const file of files) adjustments[file]=[adjustments[file],reason].filter(Boolean).join(" ");
 for(const entry of manifest.files){
  if(entry.disposition!=='included')continue;
  if(!fs.existsSync(entry.path))throw new Error(`Missing imported source: ${entry.path}`);

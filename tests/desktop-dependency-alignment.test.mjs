@@ -6,10 +6,10 @@ import {nativeVersions} from '../scripts/desktop/native-pins.mjs';
 const read = path => readFile(new URL('../' + path, import.meta.url), 'utf8');
 const load = async path => JSON.parse(await read(path));
 
-test('standalone Node, both CI jobs and self-host images use one reviewed release', async () => {
+test('standalone Node, all three CI jobs and self-host images use one reviewed release', async () => {
   const workflow = await read('.github/workflows/desktop-source-checks.yml');
   const versions = Array.from(workflow.matchAll(/^\s*node-version:\s*['"]?([\w.]+)/gm), match => match[1]);
-  assert.deepEqual(versions, [nativeVersions.node, nativeVersions.node]);
+  assert.deepEqual(versions, [nativeVersions.node, nativeVersions.node, nativeVersions.node]);
 
   const dockerfile = await read('infra/self-host/v1/Dockerfile');
   const compose = await read('infra/self-host/v1/compose.yaml');
