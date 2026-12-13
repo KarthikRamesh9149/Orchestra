@@ -3477,7 +3477,7 @@
       "bindings": [
         {
           "property": "onClick",
-          "expression": "{() => {\n              // The pill disappears when the dialog opens. Return focus to\n              // the original trigger so the dialog can restore it on close.\n              const opener = trigger.current ?? viewRef.current?.closest(\"[data-chat-scroll]\")?.querySelector<HTMLElement>(\"[data-research-trigger]\");\n              opener?.focus({ preventScroll: true });\n              onView();\n            }}"
+          "expression": "{() => {\n          // The pill disappears when the dialog opens. Return focus to\n          // the original trigger so the dialog can restore it on close.\n          const opener = trigger.current ?? viewRef.current?.closest(\"[data-chat-scroll]\")?.querySelector<HTMLElement>(\"[data-research-trigger]\");\n          opener?.focus({ preventScroll: true });\n          onView();\n        }}"
         }
       ],
       "mode": "local and shared; remote mutations require server authority",
@@ -3489,11 +3489,11 @@
     {
       "id": "UI-0163",
       "source": "apps/beta-web/src/components/socrates/DeepResearch.tsx",
-      "line": 1191,
+      "line": 1189,
       "component": "button",
       "label": "\"Run Deep Research\"",
       "existingTestFile": "apps/beta-web/src/components/socrates/DeepResearch.test.tsx",
-      "desktopTestId": "desktop-DeepResearch-1191",
+      "desktopTestId": "desktop-DeepResearch-1189",
       "bindings": [
         {
           "property": "onClick",
@@ -3512,7 +3512,7 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1191: exercise \"Run Deep Research\" in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1189: exercise \"Run Deep Research\" in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0164",

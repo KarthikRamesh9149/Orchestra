@@ -167,9 +167,14 @@ describe("server-authoritative Socrates chat", () => {
     expect(signal.aborted).toBe(false);
     await waitFor(() => expect(screen.getByText("Starting Deep Research…")).toBeVisible());
     if (first) expect(screen.getByRole("textbox",{name:/Ask Socrates/})).toHaveFocus();
-    await user.click(screen.getByRole("button",{name:"View"}));
+    const previousView = screen.getByRole("button",{name:"View"});
+    await user.click(previousView);
     expect(screen.getByRole("button",{name:"Starting…"})).toBeDisabled();
+    // An exiting status must never leave a second, actionable control behind the modal.
+    expect(previousView).not.toBeInTheDocument();
     await user.keyboard("{Escape}");
+    expect(screen.getByRole("button",{name:"View"})).toHaveFocus();
+    expect(signal.aborted).toBe(false);
     await act(async () => accept());
     await waitFor(() => expect(screen.getByTestId("research-route").textContent)
       .toBe(expected + (first ? "?" : "&") + "researchRun=" + run.id));

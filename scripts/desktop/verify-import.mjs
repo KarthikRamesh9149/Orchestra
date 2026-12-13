@@ -1517,6 +1517,12 @@ for (const [files, reason] of [
     "tests/truth-inbox-service.test.ts"
   ], "Require full run bindings for historical reviews. Recheck derived agent evidence against enabled providers independently of message access."],
 ]) for (const file of files) adjustments[file]=[adjustments[file],reason].filter(Boolean).join(" ");
+for (const [files, reason] of [
+  [[
+    "apps/beta-web/src/components/socrates/DeepResearch.tsx",
+    "apps/beta-web/src/pages/ChatPage.test.tsx"
+  ], "Remove the minimized research control immediately when its dialog opens. Restore keyboard focus on a quick Escape while preserving the pending receipt."],
+]) for (const file of files) adjustments[file]=[adjustments[file],reason].filter(Boolean).join(" ");
 for(const entry of manifest.files){
  if(entry.disposition!=='included')continue;
  if(!fs.existsSync(entry.path))throw new Error(`Missing imported source: ${entry.path}`);

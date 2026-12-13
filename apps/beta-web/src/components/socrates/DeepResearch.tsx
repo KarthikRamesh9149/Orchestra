@@ -1151,36 +1151,34 @@ export function DeepResearchMinimizedPill({
     trigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     viewRef.current?.focus();
   }, [visible]);
+  // Remove the old View button as soon as the dialog opens. A delayed
+  // exit can otherwise remove its replacement after a quick Escape.
+  if (!visible) return null;
   return (
-    <AnimatePresence>
-      {visible && (
-        <motion.div
-          initial={reduceMotion ? false : { opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={reduceMotion ? undefined : { opacity: 0 }}
-          transition={{ duration: reduceMotion ? 0 : 0.15 }}
-          className="mx-auto w-full max-w-[720px] shrink-0 px-3 sm:px-6"
-        >
-          <div className="ml-auto flex w-fit max-w-full items-center gap-2 rounded-2xl border border-white/15 bg-[#151412] py-0.5 pl-3 pr-1.5 shadow-sm sm:gap-3 sm:pl-4">
-            {(phase === "running" || phase === "checking" || phase === "starting" || phase === "stopping") && <span aria-hidden="true"
-              className="motion-safe:animate-spin h-3.5 w-3.5 shrink-0 rounded-full border-2 border-[var(--teal)] border-t-transparent"
-            />}
-            <span role="status" className="min-w-0 font-mono text-[12px] leading-4 text-white [overflow-wrap:anywhere]">
-              {phase === "running" ? <>Deep Research running<span aria-hidden="true"> · {formatElapsed(elapsedSeconds)}</span></>
-                : researchStatus[phase]}
-            </span>
-            <button ref={viewRef} type="button" onClick={() => {
-              // The pill disappears when the dialog opens. Return focus to
-              // the original trigger so the dialog can restore it on close.
-              const opener = trigger.current ?? viewRef.current?.closest("[data-chat-scroll]")?.querySelector<HTMLElement>("[data-research-trigger]");
-              opener?.focus({ preventScroll: true });
-              onView();
-            }}
-              className="min-h-9 min-w-11 shrink-0 rounded-xl px-1 font-mono text-[12px] text-[#55C9BE] underline underline-offset-2">View</button>
-          </div>
-        </motion.div>
-      )}
-    </AnimatePresence>
+    <motion.div
+      initial={reduceMotion ? false : { opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={{ duration: reduceMotion ? 0 : 0.15 }}
+      className="mx-auto w-full max-w-[720px] shrink-0 px-3 sm:px-6"
+    >
+      <div className="ml-auto flex w-fit max-w-full items-center gap-2 rounded-2xl border border-white/15 bg-[#151412] py-0.5 pl-3 pr-1.5 shadow-sm sm:gap-3 sm:pl-4">
+        {(phase === "running" || phase === "checking" || phase === "starting" || phase === "stopping") && <span aria-hidden="true"
+          className="motion-safe:animate-spin h-3.5 w-3.5 shrink-0 rounded-full border-2 border-[var(--teal)] border-t-transparent"
+        />}
+        <span role="status" className="min-w-0 font-mono text-[12px] leading-4 text-white [overflow-wrap:anywhere]">
+          {phase === "running" ? <>Deep Research running<span aria-hidden="true"> · {formatElapsed(elapsedSeconds)}</span></>
+            : researchStatus[phase]}
+        </span>
+        <button ref={viewRef} type="button" onClick={() => {
+          // The pill disappears when the dialog opens. Return focus to
+          // the original trigger so the dialog can restore it on close.
+          const opener = trigger.current ?? viewRef.current?.closest("[data-chat-scroll]")?.querySelector<HTMLElement>("[data-research-trigger]");
+          opener?.focus({ preventScroll: true });
+          onView();
+        }}
+          className="min-h-9 min-w-11 shrink-0 rounded-xl px-1 font-mono text-[12px] text-[#55C9BE] underline underline-offset-2">View</button>
+      </div>
+    </motion.div>
   );
 }
 
