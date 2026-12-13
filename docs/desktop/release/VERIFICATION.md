@@ -7,10 +7,10 @@ covers an **internal Mac ARM candidate**, not public installer qualification.
 
 1. Record the candidate Git SHA and tree (`git rev-parse HEAD 'HEAD^{tree}'`).
    Open a pull request to `main`, or dispatch **Desktop source checks** on that
-   branch. Both `source` and `dependency-audit` must pass. Record the run link
-   and confirm its tested tree matches the package's source. A skipped job
-   is not a pass. After integration, record the `push` run on the exact
-   remote `main` SHA. A green PR run alone does not qualify `main`.
+   branch. Require successful `source`, `browser` and `dependency-audit` jobs.
+   Record the run link and confirm its tested tree matches the package source.
+   After integration, verify all three jobs again on the `push` run for the
+   exact remote `main` SHA. A skipped job leaves verification incomplete.
 2. Build and package on Apple Silicon using [BUILD.md](BUILD.md). Record the
    new package path from the packager. Record SHA-256 for
    `Contents/Resources/app.asar` and
