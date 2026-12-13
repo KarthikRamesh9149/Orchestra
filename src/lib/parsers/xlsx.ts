@@ -95,34 +95,41 @@ function fallbackSheets(zip: JSZip) {
 
 function parseSheetRows(xml: string, sharedStrings: string[]) {
   const rows: string[][] = [];
-  for (const rowMatch of xml.matchAll(/<row\b[\s\S]*?<\/row>/g)) {
+  const sourceRows: number[] = [];
+  let sourceRow = 0;
+  for (const rowMatch of xml.matchAll(/<row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/row>)/g)) {
+    const declared = Number(parseAttrs(rowMatch[1]).r);
+    sourceRow = Number.isInteger(declared) && declared > 0 && declared <= 1_048_576 ? declared : sourceRow + 1;
     const row: string[] = [];
-    for (const cellMatch of rowMatch[0].matchAll(/<c\b([^>]*)>([\s\S]*?)<\/c>/g)) {
+    for (const cellMatch of (rowMatch[2] ?? "").matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
       const attrs = parseAttrs(cellMatch[1]);
-      const columnIndex = columnIndexFromRef(attrs.r);
+      const columnIndex = attrs.r ? columnIndexFromRef(attrs.r) : row.length;
       if (columnIndex === null || columnIndex >= MAX_COLUMNS_PER_ROW) continue;
       while (row.length < columnIndex) row.push("");
-      row[columnIndex] = normalizeCellValue(readCellValue(cellMatch[2], attrs.t, sharedStrings));
+      row[columnIndex] = normalizeCellValue(readCellValue(cellMatch[2] ?? "", attrs.t, sharedStrings));
       if (row.length >= MAX_COLUMNS_PER_ROW) break;
     }
-    if (row.some((cell) => cell.trim().length > 0)) rows.push(row);
+    if (row.some((cell) => cell.trim().length > 0)) {
+      rows.push(row);
+      sourceRows.push(sourceRow);
+    }
     if (rows.length >= MAX_ROWS_PER_SHEET) break;
   }
-  return rows;
+  return { rows, sourceRows };
 }
 
 function sheetToSections(
   sheetName: string,
-  rows: string[][],
+  { rows, sourceRows }: ReturnType<typeof parseSheetRows>,
   workbookTitle: string,
   totalRowCount: number,
   truncated: boolean,
   outputBudget: ParsedTextBudget
 ): ParsedSection[] {
   if (rows.length === 0) return [];
-  const headers = rows[0]
-    .map((cell, index) => normalizeLabel(cell, `Column ${index + 1}`))
-    .slice(0, MAX_COLUMNS_PER_ROW);
+  const width = Math.min(MAX_COLUMNS_PER_ROW, Math.max(...rows.map(row => row.length)));
+  const headers = Array.from({ length: width }, (_, index) =>
+    normalizeLabel(rows[0][index] ?? "", "Column " + (index + 1)));
   const dataRows = rows.slice(1);
   const profile = buildTabularDatasetProfile({
     title: workbookTitle,
@@ -164,6 +171,7 @@ function sheetToSections(
       title: sectionTitle,
       headingPath: [workbookTitle, sheetName, sectionTitle],
       pageNumber: null,
+      metadataJson: { sourceType: "xlsx", sheetName, headerRow: sourceRows[0], sourceRows: sourceRows.slice(offset + 1, offset + 1 + chunk.length) },
       text
     });
   }
@@ -183,7 +191,8 @@ function readCellValue(cellXml: string, type: string | undefined, sharedStrings:
     return [...cellXml.matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g)].map((part) => decodeXml(part[1])).join("");
   }
   const value = cellXml.match(/<v>([\s\S]*?)<\/v>/)?.[1] ?? "";
-  if (type === "s") return sharedStrings[Number(value)] ?? "";
+  if (!value) return "";
+  if (type === "s") return /^\d+$/.test(value) ? (sharedStrings[Number(value)] ?? "") : "";
   if (type === "b") return value === "1" ? "TRUE" : "FALSE";
   return decodeXml(value);
 }

@@ -16,19 +16,24 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { useToastStore } from "../components/ui/Toaster";
+import { ReviewConfirmation, useReviewDisclosure, type ReviewDisclosure } from "./TruthReviewConfirmation";
 import { useAuth } from "../context/AuthContext";
 import {
   actOnTruthInboxItem,
+  canPerform,
   getTruthChangePacket,
+  hasAcceptedWording, hasReviewVersion, inboxReviewBinding, sameInboxRevision,
+  reviewAccessError,
   type TruthChangePacket,
   type TruthInboxAction,
   type TruthInboxEvidence,
+  type TruthInboxItem,
   type TruthImpactItem,
   type TruthImpactMap,
   type TruthPacketReference
 } from "../lib/api/truthInbox";
-import { resolveOpenTarget } from "../lib/socratesPresentation";
-import { getDecisionDeliveryTrace, issueDecisionReceipt, type DecisionDeliveryTrace, type DeliveryTraceStep } from "../lib/api/delivery";
+import { resolveOpenTarget, safeExternalUrl } from "../lib/socratesPresentation";
+import { getDecisionDeliveryTrace, issueDecisionReceipt, type DecisionDeliveryTrace, type DeliveryEvidence, type DeliveryTraceStep } from "../lib/api/delivery";
 
 type ComposerMode = "accept" | "reject" | "request_clarification" | "defer" | null;
 
@@ -48,73 +53,144 @@ function actionLabel(action: Exclude<ComposerMode, null>) {
 }
 
 export function TruthChangePacketPage() {
-  const { activeProject } = useAuth();
+  const { activeProject, user } = useAuth();
   const { itemId } = useParams();
   if (!activeProject || !itemId) return <p className="desk-empty">Choose a project to open this change packet.</p>;
-  return <PacketView key={JSON.stringify([activeProject.id, itemId])} projectId={activeProject.id} itemId={itemId} />;
+  return <PacketView key={JSON.stringify([user?.id, user?.orgId, user?.globalRole,activeProject.id,activeProject.projectRole,itemId])} projectId={activeProject.id} itemId={itemId} />;
 }
 function PacketView({ projectId, itemId }: { projectId: string; itemId: string }) {
   const navigate = useNavigate();
   const showToast = useToastStore((state) => state.add);
   const [packet, setPacket] = useState<TruthChangePacket | null>(null);
   const [trace, setTrace] = useState<DecisionDeliveryTrace | null>(null);
+  const [historicalApproval, setHistoricalApproval] = useState<string | null>(null);
   const [state, setState] = useState<"loading" | "ready" | "failed">("loading");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<TruthInboxAction | null>(null);
   const [traceError, setTraceError] = useState<string | null>(null);
   const [receiptBusy, setReceiptBusy] = useState(false);
-  const [composer, setComposer] = useState<ComposerMode>(null);
+  const [composer, setComposer] = useState<{mode: NonNullable<ComposerMode>; item: TruthInboxItem; error?: string} | null>(null);
   const [note, setNote] = useState("");
   const [until, setUntil] = useState(futureDate(72));
 
+  const disclosure = useReviewDisclosure(() => { setComposer(null); setNote(""); }, composer?.error);
+  const focusResult = useRef(false);
+  const resultStatus = useRef<HTMLDivElement>(null);
   const generation = useRef(0);
+  const reader = useRef<AbortController | null>(null);
+  const clearPacket = useCallback(() => {
+    reader.current?.abort();
+    setPacket(null);
+    setTrace(null);
+    setHistoricalApproval(null);
+    setTraceError(null);
+    setComposer(null);
+    setNote("");
+    setUntil(futureDate(72));
+    setBusy(null);
+    setReceiptBusy(false);
+  }, []);
+  const withdraw = useCallback((message: string) => {
+    generation.current++;
+    clearPacket();
+    setError(message);
+    setState("failed");
+  }, [clearPacket]);
   const { hash } = useLocation();
   useEffect(() => {
+    if (state === "loading") return;
+    if (focusResult.current) {
+      focusResult.current = false;
+      // The previous confirmation no longer exists. Do not steal focus from a new interaction.
+      if (document.activeElement === document.body) resultStatus.current?.focus();
+      return;
+    }
     if (state !== "ready" || !["#decision-evidence", "#affected-areas"].includes(hash)) return;
     const section = document.getElementById(hash.slice(1));
     if (section instanceof HTMLDetailsElement) section.open = true;
     section?.scrollIntoView?.({ block: "nearest" });
-  }, [state, hash]);
+  }, [state, hash, packet]);
 
   const load = useCallback(async () => {
     if (!projectId || !itemId) return;
     const request = ++generation.current;
+    clearPacket();
+    const controller = new AbortController();
+    reader.current = controller;
+    setState("loading");
     setError(null);
     try {
-      setTraceError(null);
-      const result = await getTruthChangePacket(projectId, itemId);
+      const result = await getTruthChangePacket(projectId, itemId, controller.signal);
       if (request !== generation.current) return;
+      if (result.projectId !== projectId || result.item.id !== itemId) {
+        withdraw("This change packet could not be verified in the current workspace.");
+        return;
+      }
+      // The trace can narrow access after the packet read. Never mount a
+      // provider link or offer approval while that check is still pending.
+      try {
+        const value = await getDecisionDeliveryTrace(projectId, itemId, controller.signal);
+        if (request !== generation.current) return;
+        if (!value || value.projectId !== projectId ||
+            value.proposalId !== (result.item.sourceType === "proposal" ? result.item.sourceId : null) ||
+            typeof value.evidenceRestricted !== "boolean" || !Array.isArray(value.steps)) {
+          withdraw("The delivery history for this change could not be verified.");
+          return;
+        }
+        if (value.evidenceRestricted) {
+          const approvals = value.steps.filter(step => step?.key === "human_approved" && step.status === "complete");
+          withdraw("The supporting sources are no longer available. Review actions and original evidence are hidden.");
+          if (approvals.length === 1 && typeof approvals[0].detail === "string" && approvals[0].detail.trim()) {
+            setHistoricalApproval(approvals[0].detail);
+          }
+          return;
+        }
+        setTrace(value);
+      } catch (failure) {
+        if (request !== generation.current) return;
+        const denial = reviewAccessError(failure);
+        if (denial) return withdraw(denial);
+        setTraceError(messageOf(failure));
+      }
       setPacket(result);
-      void getDecisionDeliveryTrace(projectId, itemId).then(value => { if (request === generation.current) setTrace(value); }, failure => {
-        if (request === generation.current) { setTrace(null); setTraceError(messageOf(failure)); }
-      });
       setState("ready");
     } catch (caught) {
       if (request !== generation.current) return;
-      setError(messageOf(caught));
-      setState("failed");
+      withdraw(reviewAccessError(caught) ?? messageOf(caught));
     }
-  }, [itemId, projectId]);
+  }, [clearPacket, itemId, projectId, withdraw]);
 
-  useEffect(() => { void load(); return () => { generation.current++; }; }, [load]);
+  useEffect(() => { void load(); return () => { generation.current++; reader.current?.abort(); }; }, [load]);
 
   const execute = async (action: TruthInboxAction, input: { note?: string; until?: string } = {}) => {
-    if (!packet || !projectId || busy) return;
+    if (!packet || !projectId || busy || receiptBusy || !canPerform(packet.item, action)) return;
+    const request = generation.current;
+    const confirmation = composer?.mode === action ? composer : null;
+    const review = confirmation?.item ?? packet.item;
+    if (review !== packet.item) return;
     setBusy(action);
     setError(null);
+    if (confirmation?.error) setComposer({ ...confirmation, error: undefined });
     try {
-      const result = await actOnTruthInboxItem(projectId, packet.item.id, action, input);
+      const result = await actOnTruthInboxItem(projectId, review.id, action, {
+        ...input, ...inboxReviewBinding(review, action)
+      });
+      if (request !== generation.current) return;
       if (action === "ask_socrates") {
         const outcome = result.outcome as { answer?: { sessionId?: string; session?: { sessionId?: string } } } | null;
         const sessionId = outcome?.answer?.sessionId ?? outcome?.answer?.session?.sessionId;
         navigate(sessionId ? `/chat/${encodeURIComponent(sessionId)}` : "/chat");
         return;
       }
+      if (result.item && !sameInboxRevision(review, result.item)) {
+        return withdraw("This item has changed. Reload the inbox and review it again.");
+      }
       if (action === "create_review_item" && result.item?.reviewProposalId) {
         showToast("Review proposal created without changing accepted truth.", "success");
         navigate(`/truth-inbox/${encodeURIComponent(`proposal:${result.item.reviewProposalId}`)}`);
         return;
       }
+      focusResult.current = Boolean(confirmation);
       if (action === "accept" || action === "reject") {
         showToast(`${action === "accept" ? "Accepted" : "Rejected"} change saved.`, "success");
         setComposer(null);
@@ -128,36 +204,62 @@ function PacketView({ projectId, itemId }: { projectId: string; itemId: string }
       setNote("");
       await load();
     } catch (caught) {
-      setError(messageOf(caught));
+      if (request !== generation.current) return;
+      const denial = reviewAccessError(caught);
+      if (denial) {
+        focusResult.current = Boolean(confirmation);
+        return withdraw(denial);
+      }
+      if (confirmation) setComposer({ ...confirmation, error: messageOf(caught) });
+      else setError(messageOf(caught));
     } finally {
-      setBusy(null);
+      if (request === generation.current) setBusy(null);
     }
   };
 
   const createReceipt = async () => {
-    if (!projectId || !itemId || !trace?.receiptEligible || receiptBusy) return;
+    if (!projectId || !itemId || !trace?.receiptEligible || receiptBusy || busy) return;
+    const request = generation.current;
     setReceiptBusy(true);
     setError(null);
     try {
       const receipt = await issueDecisionReceipt(projectId, itemId);
+      if (request !== generation.current) return;
       setTrace((current) => current ? { ...current, receipt } : current);
       showToast("Immutable Decision Receipt issued from verified delivery evidence.", "success");
     } catch (caught) {
+      if (request !== generation.current) return;
+      const denial = reviewAccessError(caught);
+      if (denial) return withdraw(denial);
       setError(messageOf(caught));
     } finally {
-      setReceiptBusy(false);
+      if (request === generation.current) setReceiptBusy(false);
     }
   };
 
   if (state === "loading") return <div className="h-full overflow-y-auto bg-[var(--bg)] p-6"><p role="status" className="text-sm text-[var(--text-muted)]">Loading change packet…</p></div>;
-  if (state === "failed" || !packet) return <div className="h-full overflow-y-auto bg-[var(--bg)] p-6"><div role="alert" className="rounded-lg border border-[var(--red-text)]/20 bg-[var(--tint-red)] p-3 text-sm text-[var(--red-text)]">{error ?? "Truth Change Packet unavailable."}</div><button type="button" onClick={() => { setState("loading"); void load(); }} className="mt-3 rounded-lg border border-[var(--border-soft)] px-3 py-2 text-xs text-[var(--text-default)]">Try again</button></div>;
+  if (historicalApproval) return <div className="desk-scroll"><article className="desk-page desk-packet [overflow-wrap:anywhere]">
+    <Link to="/truth-inbox" className="desk-back"><ArrowLeft size={14} /> Truth Inbox</Link>
+    <header className="desk-head"><h1>Historical approval</h1></header>
+    <div ref={resultStatus} tabIndex={-1} role="status" className="desk-alert">{error}</div>
+    <p className="my-4 whitespace-pre-wrap">{historicalApproval}</p>
+    <button type="button" className="desk-secondary" onClick={() => void load()}>Check access again</button>
+  </article></div>;
+  if (state === "failed" || !packet) return <div className="h-full overflow-y-auto bg-[var(--bg)] p-6"><div ref={resultStatus} tabIndex={-1} role="alert" className="rounded-lg border border-[var(--red-text)]/20 bg-[var(--tint-red)] p-3 text-sm text-[var(--red-text)]">{error ?? "Truth Change Packet unavailable."}</div><button type="button" onClick={() => { setState("loading"); void load(); }} className="mt-3 rounded-lg border border-[var(--border-soft)] px-3 py-2 text-xs text-[var(--text-default)]">Try again</button></div>;
 
-  const proposalStatus = packet.proposedChange?.status;
+  const storedStatus = packet.proposedChange?.status;
+  const approvalUnverified = storedStatus === "accepted" && !hasAcceptedWording(packet.item);
+  const proposalStatus = approvalUnverified ? "approval_unverified" : storedStatus;
   const decisionStatements = packet.currentAcceptedTruth.filter(ref => ref.type === "accepted_decision").map(ref => ref.detail);
-  const acceptedLines = decisionStatements.length > 0 ? decisionStatements
-    : packet.item.comparison?.acceptedWording ? (packet.proposedChange?.statements.length ? packet.proposedChange.statements : [packet.item.comparison.acceptedWording]) : [];
-  const decided = proposalStatus === "accepted" || proposalStatus === "rejected" || proposalStatus === "superseded";
+  // Review context may also contain descriptions or an earlier decision.
+  // Only the approved body can appear under this heading.
+  const acceptedLines = hasAcceptedWording(packet.item)
+    ? packet.item.comparison!.acceptedWording!.split(/\r?\n/).filter(line => line.trim()) : [];
+  const decided = approvalUnverified || proposalStatus === "accepted" || proposalStatus === "rejected" || proposalStatus === "superseded";
+  const options = decided ? [] : packet.decision.options.filter(action => canPerform(packet.item, action));
+  const actionBusy = Boolean(busy || receiptBusy);
   const packetStatus = !proposalStatus ? "Review signal"
+    : approvalUnverified ? "Approval unverified"
     : proposalStatus === "accepted" ? "Accepted"
     : proposalStatus === "rejected" ? "Rejected"
     : proposalStatus === "superseded" ? "Superseded" : "Pending";
@@ -166,21 +268,31 @@ function PacketView({ projectId, itemId }: { projectId: string; itemId: string }
     <div className="desk-scroll" aria-labelledby="packet-heading">
       <div className="desk-page desk-packet">
         <Link to="/truth-inbox" className="desk-back"><ArrowLeft size={14} /> Truth Inbox</Link>
-        <header className="desk-head"><div className="desk-meta" role="group" aria-label="Packet status"><span className={proposalStatus === "accepted" ? "desk-accepted" : "desk-pending"}>{packetStatus}</span>
+        <header className="desk-head"><div ref={resultStatus} tabIndex={-1} className="desk-meta" role="group" aria-label="Packet status" aria-describedby="packet-status"><span id="packet-status" className={proposalStatus === "accepted" ? "desk-accepted" : "desk-pending"}>{packetStatus}</span>
           <span>Change packet</span>{!decided && <span>{packet.readiness === "review_only" ? "Review only" : packet.readiness.replace(/_/g," ")}</span>}</div>
-          <h1 id="packet-heading">{packet.item.title}</h1><p>{packet.item.description}</p>
+          <h1 id="packet-heading">{packet.item.title}</h1>
+          {storedStatus !== "accepted" && <p>{packet.item.description}</p>}
         </header>
         {error && <div role="alert" className="desk-alert">{error}</div>}
+        {approvalUnverified && <p className="desk-alert" role="status">The approval record or its wording is incomplete. Check the project history before relying on this change.</p>}
         <section className="desk-pair" aria-label="Change comparison">
           <div><h2>{proposalStatus === "accepted" ? "Recorded before" : "In effect"}</h2>
             {proposalStatus === "accepted" ? <Wording lines={packet.recordedPriorUnderstanding} empty="No earlier wording recorded." /> :
               <Wording lines={packet.currentAcceptedTruth.map(ref => ref.detail || ref.label)} empty="No linked accepted decision." />}
             {proposalStatus !== "accepted" && !!packet.recordedPriorUnderstanding.length && <details><summary>Recorded prior understanding</summary><BulletList items={packet.recordedPriorUnderstanding} /></details>}
           </div>
-          <div><h2>{proposalStatus === "accepted" ? "Accepted wording" : proposalStatus === "rejected" ? "Not accepted" : proposalStatus === "superseded" ? "Superseded proposal" : packet.proposedChange ? "Requested" : "Review signal"}</h2>
+          <div role={proposalStatus === "accepted" ? "region" : undefined}
+            aria-label={proposalStatus === "accepted" ? "Accepted proposal wording" : undefined}>
+            <h2>{approvalUnverified ? "Recorded proposal" : proposalStatus === "accepted" ? "Accepted wording" : proposalStatus === "rejected" ? "Not accepted" : proposalStatus === "superseded" ? "Superseded proposal" : packet.proposedChange ? "Requested" : "Review signal"}</h2>
             <Wording lines={proposalStatus === "accepted" ? acceptedLines : packet.proposedChange?.statements.length ? packet.proposedChange.statements : [packet.proposedChange?.summary || packet.item.description]} empty="The accepted wording is not linked to this packet." />
           </div>
         </section>
+        {proposalStatus === "accepted" && decisionStatements.length > 0 &&
+          <section className="desk-evidence" aria-label="Linked decisions">
+            <h2>Linked decisions</h2>
+            <p className="mb-2 text-xs text-[var(--text-muted)]">These records can predate this proposal.</p>
+            <Wording lines={decisionStatements} empty="No related decisions." />
+          </section>}
         <div id="decision-evidence" className="desk-decision-byline">
           {trace?.steps.filter(step=>step.key === "human_approved" && step.status === "complete").map(step=><p key={step.key}><CheckCircle2 size={14} />{step.detail}{step.occurredAt && <time dateTime={step.occurredAt}>{new Date(step.occurredAt).toLocaleString()}</time>}</p>)}
           {packet.affected.owners.length > 0 && <p><UserRound size={14} /> Owner · {packet.affected.owners.map(o=>o.displayName).join(", ")}</p>}
@@ -189,16 +301,29 @@ function PacketView({ projectId, itemId }: { projectId: string; itemId: string }
           {packet.newEvidence.length ? packet.newEvidence.map(ev=><EvidenceCard key={ev.id} evidence={ev}/>) : <EmptyState>No source evidence is linked.</EmptyState>}
         </section>
         <section className="desk-decision" aria-labelledby="decision-heading">
-          <div className="flex flex-wrap items-start justify-between gap-3"><div><h2 id="decision-heading" className="text-base font-semibold text-[var(--text-default)]">{decided ? "Decision recorded" : packet.decision.required ? "Review this change" : "Next action"}</h2><p className="mt-1 text-xs text-[var(--text-muted)]">Confidence: {Math.round(packet.confidence.score * 100)}% ({packet.confidence.label})</p></div>{packet.item.capabilities.ask_socrates && <button type="button" disabled={Boolean(busy)} onClick={() => void execute("ask_socrates")} className="flex items-center gap-1 rounded-lg border border-[var(--border-soft)] px-3 py-2 text-xs text-[var(--text-default)] disabled:opacity-50"><MessageCircle size={13} aria-hidden="true" /> Ask Socrates</button>}</div>
+          <div className="flex flex-wrap items-start justify-between gap-3"><div><h2 id="decision-heading" className="text-base font-semibold text-[var(--text-default)]">{decided ? "Decision recorded" : packet.decision.required ? "Review this change" : "Next action"}</h2>{packet.confidence.basis.length > 0 && <p className="mt-1 text-xs leading-5 text-[var(--text-muted)]" aria-label="Evidence coverage">
+            {packet.confidence.basis.join(" · ")}
+          </p>}</div>{packet.item.capabilities.ask_socrates && <button type="button" disabled={actionBusy} onClick={() => void execute("ask_socrates")} className="flex items-center gap-1 rounded-lg border border-[var(--border-soft)] px-3 py-2 text-xs text-[var(--text-default)] disabled:opacity-50"><MessageCircle size={13} aria-hidden="true" /> Ask Socrates</button>}</div>
 
           {packet.decision.blockers.length ? <div className="mt-3 rounded-lg border border-[var(--amber-text)]/20 bg-[var(--tint-amber)] p-3"><p className="text-xs font-medium text-[var(--amber-text)]">Decision blockers</p><BulletList items={packet.decision.blockers} /></div> : null}
           <div className="mt-4 flex flex-wrap gap-2">
-            {packet.item.capabilities.create_review_item ? <button type="button" disabled={Boolean(busy)} onClick={() => void execute("create_review_item")} className="rounded-lg bg-[var(--terracotta)] px-3 py-2 text-xs text-white disabled:opacity-50">{busy === "create_review_item" ? "Creating…" : "Create review item"}</button> : null}
-            {packet.decision.options.map((action) => <button key={action} type="button" disabled={Boolean(busy)} onClick={() => { setComposer(action); setNote(""); setUntil(futureDate(72)); }} className={action === "accept" ? "rounded-lg bg-[var(--terracotta)] px-3 py-2 text-xs text-white disabled:opacity-50" : "rounded-lg border border-[var(--border-soft)] px-3 py-2 text-xs text-[var(--text-default)] disabled:opacity-50"}>{actionLabel(action)}</button>)}
+            {canPerform(packet.item, "create_review_item") ? <button type="button" disabled={actionBusy} onClick={() => void execute("create_review_item")} className="rounded-lg bg-[var(--terracotta)] px-3 py-2 text-xs text-white disabled:opacity-50">{busy === "create_review_item" ? "Creating…" : "Create review item"}</button> : null}
+            {options.map((action) => <button key={action} type="button" disabled={actionBusy}
+              {...disclosure.button(composer?.mode === action && composer.item === packet.item, () => {
+                setComposer({ mode: action, item: packet.item });
+                setNote("");
+                setUntil(futureDate(72));
+              })}
+              className={action === "accept" ? "rounded-lg bg-[var(--terracotta)] px-3 py-2 text-xs text-white disabled:opacity-50" : "rounded-lg border border-[var(--border-soft)] px-3 py-2 text-xs text-[var(--text-default)] disabled:opacity-50"}>{actionLabel(action)}</button>)}
           </div>
-          {composer ? <DecisionComposer mode={composer} note={note} until={until} busy={Boolean(busy)} onNote={setNote} onUntil={setUntil} onCancel={() => setComposer(null)} onConfirm={() => void execute(composer, {
-            ...(composer === "request_clarification" ? { note } : {}),
-            ...(composer === "defer" ? { until: new Date(until).toISOString() } : {})
+          {!decided && packet.item.sourceType === "proposal" && !hasReviewVersion(packet.item) &&
+            <p role="status" className="mt-3 text-sm text-[var(--text-muted)]">Reload to verify the full proposal before making changes.</p>}
+          {composer && composer.item === packet.item && options.includes(composer.mode) ? <DecisionComposer
+            key={composer.mode} review={disclosure} mode={composer.mode} wording={composer.item.reviewWording}
+            note={note} until={until} busy={actionBusy}
+            onNote={setNote} onUntil={setUntil} onConfirm={() => void execute(composer.mode, {
+            ...(composer.mode === "request_clarification" ? { note:note.trim() } : {}),
+            ...(composer.mode === "defer" ? { until: new Date(until).toISOString() } : {})
           })} /> : null}
         </section>
 
@@ -221,7 +346,7 @@ function PacketView({ projectId, itemId }: { projectId: string; itemId: string }
         <ImpactMapPanel impactMap={packet.impactMap} />
         </details>
         <details className="desk-fold"><summary>Decision-to-delivery trace &amp; receipt</summary>
-        {traceError && <p role="alert">{traceError} <button type="button" className="desk-link" onClick={()=>void load()}>Retry trace</button></p>}
+        {traceError && <p role="alert">{traceError} <button type="button" className="desk-link" disabled={actionBusy} onClick={()=>void load()}>Retry trace</button></p>}
         {!trace && !traceError && <p role="status">Loading delivery evidence…</p>}
         {trace ? <DeliveryTracePanel trace={trace} receiptBusy={receiptBusy} onReceipt={() => void createReceipt()} /> : null}
 
@@ -248,11 +373,37 @@ function DeliveryTracePanel({ trace, receiptBusy, onReceipt }: { trace: Decision
 
 function TraceStepCard({ step }: { step: DeliveryTraceStep }) {
   const icon = step.status === "complete" ? <CheckCircle2 size={13} className="text-[var(--teal-text)]" aria-label="Complete" /> : step.status === "blocked" ? <AlertTriangle size={13} className="text-[var(--red-text)]" aria-label="Blocked" /> : <CircleDashed size={13} className="text-[var(--text-muted)]" aria-label={step.status === "not_applicable" ? "Not applicable" : "Pending"} />;
-  return <article className="rounded-lg border border-[var(--border-soft)] bg-[var(--bg-inset)] p-3"><div className="flex items-center justify-between gap-2"><h3 className="text-xs font-semibold text-[var(--text-default)]">{step.label}</h3>{icon}</div><p className="mt-2 text-[11px] leading-4 text-[var(--text-muted)]">{step.detail}</p>{step.owner ? <p className="mt-2 font-mono text-[9px] text-[var(--text-muted)]">Owner · {step.owner}</p> : null}{step.remainingGap ? <p className="mt-2 text-[10px] leading-4 text-[var(--amber-text)]">Next: {step.remainingGap}</p> : null}{step.evidence.length ? <details className="mt-2"><summary className="cursor-pointer font-mono text-[9px] uppercase text-[var(--terracotta-text)]">Evidence ({step.evidence.length})</summary><ul className="mt-2 space-y-1 text-[10px] text-[var(--text-muted)]">{step.evidence.slice(0, 8).map((evidence) => <li key={evidence.id}>{evidence.label}{evidence.status ? ` · ${evidence.status.replace(/_/g, " ")}` : ""}</li>)}</ul></details> : null}<p className="mt-2 font-mono text-[8px] uppercase text-[var(--text-faint)]">{step.status.replace(/_/g, " ")}{step.occurredAt ? ` · ${new Date(step.occurredAt).toLocaleString()}` : ""}</p></article>;
+  return <article className="rounded-lg border border-[var(--border-soft)] bg-[var(--bg-inset)] p-3"><div className="flex items-center justify-between gap-2"><h3 className="text-xs font-semibold text-[var(--text-default)]">{step.label}</h3>{icon}</div><p className="mt-2 text-[11px] leading-4 text-[var(--text-muted)]">{step.detail}</p>{step.owner ? <p className="mt-2 font-mono text-[9px] text-[var(--text-muted)]">Owner · {step.owner}</p> : null}{step.remainingGap ? <p className="mt-2 text-[10px] leading-4 text-[var(--amber-text)]">Next: {step.remainingGap}</p> : null}{step.evidence.length ? (
+    <details className="mt-3">
+      <summary className="cursor-pointer py-1 text-xs font-medium text-[var(--terracotta-text)]">
+        Evidence ({step.evidence.length})
+      </summary>
+      <ul className="mt-2 space-y-3">
+        {step.evidence.map((record,index) => <TraceEvidence key={record.id+":"+index} record={record} />)}
+      </ul>
+    </details>
+  ) : null}<p className="mt-2 font-mono text-[8px] uppercase text-[var(--text-faint)]">{step.status.replace(/_/g, " ")}{step.occurredAt ? ` · ${new Date(step.occurredAt).toLocaleString()}` : ""}</p></article>;
+}
+
+function TraceEvidence({record}:{record:DeliveryEvidence}) {
+  const target = record.openTarget;
+  const url = target?.targetType === "external_url" ? safeExternalUrl(target.targetRef?.url) : null;
+  const resolved = url ? {href:url, external:true, label:"Open provider evidence"}
+    : target && resolveOpenTarget({id:record.id,sourceType:"delivery",...target});
+  return <li className="border-t border-[var(--border-soft)] pt-2 text-xs [overflow-wrap:anywhere]">
+    <p className="font-medium">{record.label}</p>
+    {record.status && <p className="mt-1 text-[var(--text-muted)]">{record.status.replace(/_/g," ")}</p>}
+    {record.detail && <p className="mt-1 whitespace-pre-wrap">{record.detail}</p>}
+    {resolved && (resolved.external
+      ? <a href={resolved.href} target="_blank" rel="noreferrer" className="desk-link inline-flex min-h-8 items-center gap-1">
+          {resolved.label}<ExternalLink size={12} aria-hidden="true" />
+        </a>
+      : <Link to={resolved.href} className="desk-link inline-flex min-h-8 items-center">{resolved.label}</Link>)}
+  </li>;
 }
 
 function ReceiptCard({ receipt }: { receipt: NonNullable<DecisionDeliveryTrace["receipt"]> }) {
-  return <details className="mt-3 rounded-lg bg-[var(--bg-elevated)] p-3"><summary className="cursor-pointer text-xs font-medium text-[var(--terracotta-text)]">Open immutable receipt</summary><div className="mt-3 grid gap-3 md:grid-cols-2"><StatementGroup title="Accepted wording" items={[receipt.content.acceptedWording]} /><StatementGroup title="Approval" items={[`${receipt.content.approvedBy ?? "Authorized approver"} · ${receipt.content.approvedAt ? new Date(receipt.content.approvedAt).toLocaleString() : "time unavailable"}`]} /><StatementGroup title="Affected scope" items={receipt.content.affectedScope} /><StatementGroup title="Responsible owners" items={receipt.content.responsibleOwners} /><StatementGroup title="Known limitations" items={receipt.content.knownLimitations} /><StatementGroup title="Remaining follow-up" items={receipt.content.remainingFollowUp} /></div><p className="mt-3 break-all font-mono text-[8px] text-[var(--text-faint)]">SHA-256 {receipt.contentHash}</p></details>;
+  return <details className="mt-3 rounded-lg bg-[var(--bg-elevated)] p-3"><summary className="cursor-pointer text-xs font-medium text-[var(--terracotta-text)]">Open immutable receipt</summary><div className="mt-3 grid gap-3 md:grid-cols-2"><StatementGroup title="Wording recorded on this receipt" items={[receipt.content.acceptedWording]} /><StatementGroup title="Approval" items={[`${receipt.content.approvedBy ?? "Authorized approver"} · ${receipt.content.approvedAt ? new Date(receipt.content.approvedAt).toLocaleString() : "time unavailable"}`]} /><StatementGroup title="Affected scope" items={receipt.content.affectedScope} /><StatementGroup title="Responsible owners" items={receipt.content.responsibleOwners} /><StatementGroup title="Known limitations" items={receipt.content.knownLimitations} /><StatementGroup title="Remaining follow-up" items={receipt.content.remainingFollowUp} /></div><p className="mt-3 break-all font-mono text-[8px] text-[var(--text-faint)]">SHA-256 {receipt.contentHash}</p></details>;
 }
 
 function ImpactMapPanel({ impactMap }: { impactMap: TruthImpactMap }) {
@@ -316,6 +467,25 @@ function EmptyState({ children }: { children: React.ReactNode }) {
   return <p className="mt-2 rounded-lg bg-[var(--bg-inset)] p-3 text-xs leading-5 text-[var(--text-muted)]">{children}</p>;
 }
 
-function DecisionComposer({ mode, note, until, busy, onNote, onUntil, onCancel, onConfirm }: { mode: Exclude<ComposerMode, null>; note: string; until: string; busy: boolean; onNote: (value: string) => void; onUntil: (value: string) => void; onCancel: () => void; onConfirm: () => void }) {
-  return <div className="mt-3 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-inset)] p-3" role="group" aria-label={`${actionLabel(mode)} confirmation`}><p className="text-xs font-medium text-[var(--text-default)]">{mode === "accept" ? "Confirm this evidence-backed proposal as accepted truth?" : mode === "reject" ? "Reject this proposed change?" : mode === "request_clarification" ? "What evidence or decision is missing?" : "Defer this decision until when?"}</p>{mode === "request_clarification" ? <textarea autoFocus value={note} onChange={(event) => onNote(event.target.value)} aria-label="Clarification request" className="mt-2 min-h-20 w-full rounded-lg border border-[var(--border-soft)] bg-[var(--bg-elevated)] p-2 text-xs text-[var(--text-default)]" /> : null}{mode === "defer" ? <label className="mt-2 block text-[10px] uppercase text-[var(--text-muted)]">Until<input type="datetime-local" value={until} onChange={(event) => onUntil(event.target.value)} className="mt-1 block w-full rounded-lg border border-[var(--border-soft)] bg-[var(--bg-elevated)] p-2 text-xs text-[var(--text-default)]" /></label> : null}<div className="mt-3 flex gap-2"><button type="button" disabled={busy || (mode === "request_clarification" && !note.trim()) || (mode === "defer" && !until)} onClick={onConfirm} className="rounded-lg bg-[var(--terracotta)] px-3 py-2 text-xs text-white disabled:opacity-50">{busy ? "Saving…" : "Confirm"}</button><button type="button" disabled={busy} onClick={onCancel} className="rounded-lg border border-[var(--border-soft)] px-3 py-2 text-xs text-[var(--text-default)]">Cancel</button></div></div>;
+function DecisionComposer({ mode, wording, note, until, busy, onNote, onUntil, review, onConfirm }: {
+  mode: Exclude<ComposerMode, null>; wording?: string[]; note: string; until: string; busy: boolean; review: ReviewDisclosure;
+  onNote: (value: string) => void; onUntil: (value: string) => void; onConfirm: () => void;
+}) {
+  return <ReviewConfirmation review={review} label={`${actionLabel(mode)} confirmation`}
+    wording={wording} busy={busy} destructive={mode === "reject"} onConfirm={onConfirm}
+    disabled={(mode === "request_clarification" && !note.trim()) || (mode === "defer" && !until)}>
+    <p className="text-xs font-medium text-[var(--text-default)]">
+      {mode === "accept" ? "Confirm this evidence-backed proposal as accepted truth?"
+        : mode === "reject" ? "Reject this proposed change?"
+        : mode === "request_clarification" ? "What evidence or decision is missing?"
+        : "Defer this decision until when?"}
+    </p>
+    {mode === "request_clarification" && <textarea autoFocus value={note}
+      onChange={event => onNote(event.target.value)} aria-label="Clarification request"
+      className="mt-2 min-h-20 w-full rounded-lg border border-[var(--border-soft)] bg-[var(--bg-elevated)] p-2 text-xs text-[var(--text-default)]" />}
+    {mode === "defer" && <label className="mt-2 block text-[10px] uppercase text-[var(--text-muted)]">Until
+      <input type="datetime-local" value={until} onChange={event => onUntil(event.target.value)}
+        className="mt-1 block w-full rounded-lg border border-[var(--border-soft)] bg-[var(--bg-elevated)] p-2 text-xs text-[var(--text-default)]" />
+    </label>}
+  </ReviewConfirmation>;
 }

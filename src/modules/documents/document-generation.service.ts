@@ -1,7 +1,10 @@
+import { withAiDispatch } from "../../lib/ai/dispatch.js";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { PrismaClient } from "@prisma/client";
 import type { AppEnv } from "../../config/env.js";
+import { sealLineage, sealProjectLineage, unavailableEvidence, type Lineage, type LineageRef } from "../../lib/retrieval/lineage.js";
+import { lineageDigest, responsibilityDigest } from "../../lib/retrieval/lineage-digest.js";
 import { AppError } from "../../app/errors.js";
 import type { GenerationProvider } from "../../lib/ai/provider.js";
 import { enqueueProjectDashboardRefreshByProjectId } from "../../lib/dashboard/refresh.js";
@@ -29,6 +32,7 @@ const generatedDocumentSchema = z.object({
 });
 
 type GenerationContextItem = {
+  source: LineageRef;
   ref: string;
   label: string;
   text: string;
@@ -69,6 +73,12 @@ export class ProjectDocumentGenerationService {
     }
 
     const context = await this.resolveGenerationContext(projectId, input.contextIds);
+    const refs = [
+      { kind: "project", id: projectId, hash: lineageDigest({ name: project.name, description: project.description }) },
+      ...context.map(item => item.source)
+    ];
+    const lineage = await sealLineage(this.prisma, projectId, actorUserId, refs);
+    await sealProjectLineage(this.prisma, projectId, lineage.refs);
     const fallbackTitle = input.title ?? `${template.kind === "prd" ? "Generated PRD" : "Generated SRS"} - ${project.name}`;
     const fallbackMarkdown = buildFallbackGeneratedMarkdown({
       kind: input.kind,
@@ -79,28 +89,36 @@ export class ProjectDocumentGenerationService {
       contextSummary: context.map((item) => item.label)
     });
 
-    const generated = await this.generationProvider.generateObject({
-      task: "mvp_generated_prd_srs",
-      schema: generatedDocumentSchema,
-      systemPrompt: [
-        "Return valid JSON only with title and markdown fields.",
-        "Generate a basic markdown PRD or SRS from the supplied prompt and project evidence.",
-        "Separate assumptions from facts. Put unknowns in Open Questions.",
-        "Do not include HTML, script tags, Mermaid diagrams, or fake certainty."
-      ].join(" "),
-      prompt: this.buildGenerationPrompt(project, input, context),
-      fallback: () => ({
-        title: fallbackTitle,
-        markdown: fallbackMarkdown,
-        model: "deterministic_fallback"
-      }),
-      maxOutputTokens: 5000,
-      timeoutMs: this.env.SOCRATES_GENERATION_TIMEOUT_MS
-    });
+    const generated = await withAiDispatch(async () => {
+      await sealLineage(this.prisma, projectId, actorUserId, lineage.refs);
+      await sealProjectLineage(this.prisma, projectId, lineage.refs);
+    }, () =>
+      this.generationProvider.generateObject({
+        task: "mvp_generated_prd_srs",
+        schema: generatedDocumentSchema,
+        systemPrompt: [
+          "Return valid JSON only with title and markdown fields.",
+          "Generate a basic markdown PRD or SRS from the supplied prompt and project evidence.",
+          "Separate assumptions from facts. Put unknowns in Open Questions.",
+          "Do not include HTML, script tags, Mermaid diagrams, or fake certainty."
+        ].join(" "),
+        prompt: this.buildGenerationPrompt(project, input, context),
+        fallback: () => ({
+          title: fallbackTitle,
+          markdown: fallbackMarkdown,
+          model: "deterministic_fallback"
+        }),
+        maxOutputTokens: 5000,
+        timeoutMs: this.env.SOCRATES_GENERATION_TIMEOUT_MS
+      }));
 
     const title = sanitizeGeneratedTitle(input.title ?? generated.title ?? fallbackTitle, fallbackTitle);
     const markdown = this.validateGeneratedPrdSrs(input.kind, input.template, generated.markdown, input.includeCodingHints);
+    // Recheck hashes and permission after the model returns. A later upload
+    // transaction checks the same pinned inputs before inserting the version.
+    await sealLineage(this.prisma, projectId, actorUserId, lineage.refs);
     const persisted = await this.persistGeneratedDocument(projectId, actorUserId, {
+      lineage,
       kind: input.kind,
       title,
       markdown,
@@ -182,10 +200,11 @@ export class ProjectDocumentGenerationService {
     return validateGeneratedPrdSrsMarkdown(kind, template, markdown, includeCodingHints);
   }
 
-  async persistGeneratedDocument(
+  private async persistGeneratedDocument(
     projectId: string,
     actorUserId: string,
     generated: {
+      lineage: Lineage;
       kind: DocumentGenerationKind;
       title: string;
       markdown: string;
@@ -199,6 +218,7 @@ export class ProjectDocumentGenerationService {
       title: generated.title,
       visibility: "internal",
       sourceLabel: "generated_by_socrates",
+      lineage: generated.lineage,
       makePrimaryLiveDoc: generated.makePrimaryLiveDoc,
       fileName: `${safeMarkdownFileName(generated.title)}.md`,
       contentType: "text/markdown",
@@ -221,7 +241,7 @@ export class ProjectDocumentGenerationService {
     return { brainRebuildQueued };
   }
 
-  async resolveGenerationContext(projectId: string, contextIds: string[]) {
+  private async resolveGenerationContext(projectId: string, contextIds: string[]) {
     const items: GenerationContextItem[] = [];
     for (const ref of contextIds) {
       const parsed = parseContextRef(ref);
@@ -241,21 +261,26 @@ export class ProjectDocumentGenerationService {
 
   private async resolveDocumentContext(projectId: string, ref: string, documentId: string) {
     const document = await this.prisma.document.findFirst({
-      where: { id: documentId, projectId },
+      where: { id: documentId, projectId, archivedAt: null },
       select: { id: true, title: true, kind: true, currentVersionId: true }
     });
     if (!document) {
       throw new AppError(422, "Document context ref was not found in this project", "invalid_generation_context_ref", { ref });
     }
-    const sections = document.currentVersionId
-      ? await this.prisma.documentSection.findMany({
-          where: { projectId, documentVersionId: document.currentVersionId },
-          orderBy: { orderIndex: "asc" },
-          take: 6
-        })
-      : [];
+    if (!document.currentVersionId) throw unavailableEvidence();
+    const version = await this.prisma.documentVersion.findFirst({
+      where: { projectId, documentId, id: document.currentVersionId, status: { in: ["ready", "partial"] } },
+      select: { id: true, parseRevision: true, checksumSha256: true }
+    });
+    if (!version) throw unavailableEvidence();
+    const sections = await this.prisma.documentSection.findMany({
+      where: { projectId, documentVersionId: version.id, parseRevision: version.parseRevision },
+      orderBy: { orderIndex: "asc" },
+      take: 6
+    });
     return {
       ref,
+      source: { kind: "document_version", id: version.id, hash: version.checksumSha256, revision: version.parseRevision },
       label: `Document: ${document.title} (${document.kind})`,
       text: sections.length > 0
         ? sections.map((section) => `${section.headingPath.join(" > ")}: ${section.normalizedText.slice(0, 800)}`).join("\n")
@@ -272,6 +297,7 @@ export class ProjectDocumentGenerationService {
     }
     return {
       ref,
+      source: { kind: "responsibility", id: responsibility.id, hash: responsibilityDigest(responsibility) },
       label: `Responsibility: ${responsibility.title}`,
       text: [
         `Area: ${responsibility.area}`,
@@ -284,12 +310,13 @@ export class ProjectDocumentGenerationService {
 
   private async resolveManualContext(projectId: string, ref: string, contextId: string) {
     const context = await this.prisma.projectContextEntry.findFirst({
-      where: { id: contextId, projectId, status: "active" },
+      where: { id: contextId, projectId, status: "active", deletedAt: null },
       select: {
         id: true,
         type: true,
         title: true,
         body: true,
+        bodyHash: true,
         participantsJson: true,
         tagsJson: true,
         sourceDate: true,
@@ -307,6 +334,7 @@ export class ProjectDocumentGenerationService {
       : [];
     return {
       ref,
+      source: { kind: "project_context", id: context.id, hash: context.bodyHash },
       label: `Manual context: ${context.title} (${context.type})`,
       text: [
         participants.length ? `Participants: ${participants.join(", ")}` : null,

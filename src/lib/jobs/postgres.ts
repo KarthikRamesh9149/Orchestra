@@ -31,7 +31,8 @@ export class PostgresJobDispatcher implements JobDispatcher {
     if (!rows.length) throw new Error("Job idempotency key reused with a different payload");
   }
 
-  async claim(): Promise<DesktopClaim | null> {
+  async claim(shutdown?: AbortSignal, beforeClaim?: () => Promise<void>): Promise<DesktopClaim | null> {
+    if (shutdown?.aborted) return null;
     const owner = randomUUID();
     // Do not silently restart an abandoned legacy handler: not every imported
     // service is effect-fenced yet. Reconciliation makes it explicitly retryable.
@@ -39,10 +40,30 @@ export class PostgresJobDispatcher implements JobDispatcher {
       UPDATE desktop_jobs SET status='failed', owner_token=NULL, lease_until=NULL,
         failure_code='worker_lease_expired', updated_at=now()
       WHERE id IN (SELECT id FROM desktop_jobs WHERE status='running' AND lease_until < now() FOR UPDATE SKIP LOCKED)`;
+    if (shutdown?.aborted) return null;
+    // Repair the expired jobs before taking any new lease. A reconciler
+    // error or a stop during that work must cost the next job no attempts.
+    if (beforeClaim) await beforeClaim();
+    if (shutdown?.aborted) return null;
     const jobs = await this.db.$queryRaw<DesktopClaim[]>`
       WITH candidate AS (
-        SELECT id FROM desktop_jobs WHERE status='queued' AND available_at<=now() AND attempts<max_attempts
-        ORDER BY available_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
+        SELECT j.id FROM desktop_jobs j
+        WHERE j.status='queued' AND j.available_at<=now() AND j.attempts<j.max_attempts
+        -- A new source package supersedes the evidence required by every
+        -- downstream stage. Let an earlier pipeline finish for this project.
+        -- Do not delay independent projects or the actual document indexing.
+        AND (j.name<>'generate_source_package' OR NOT EXISTS (
+          SELECT 1 FROM desktop_jobs p
+          WHERE p.payload->>'projectId'=j.payload->>'projectId'
+            AND p.name IN ('generate_source_package','generate_clarified_brief',
+              'generate_brain_graph','generate_product_brain','generate_live_doc')
+            AND (p.status='running' OR (
+              p.status='queued' AND p.available_at<=now() AND p.attempts<p.max_attempts AND
+              (p.name<>'generate_source_package' OR
+                (p.available_at,p.created_at,p.id)<(j.available_at,j.created_at,j.id))
+            ))
+        ))
+        ORDER BY j.available_at,j.created_at,j.id FOR UPDATE OF j SKIP LOCKED LIMIT 1
       ) UPDATE desktop_jobs j SET status='running',owner_token=${owner}::uuid,fence=fence+1,
         lease_until=now()+${this.leaseMs}*interval '1 millisecond',attempts=attempts+1,updated_at=now()
       FROM candidate c WHERE j.id=c.id RETURNING j.id,j.name,j.payload,j.owner_token,j.fence,j.attempts`;
@@ -81,12 +102,16 @@ export class PostgresJobDispatcher implements JobDispatcher {
     return this.db.$transaction(async tx=>{
     const changed=await tx.$executeRaw`UPDATE desktop_jobs SET status='queued',failure_code=NULL,
       available_at=now()+LEAST(30000,1000*power(2,attempts))*interval '1 millisecond',updated_at=now()
-      WHERE id=${id}::uuid AND status='failed' AND attempts<max_attempts`;
+      WHERE id=${id}::uuid AND status='failed' AND attempts<max_attempts
+        AND (name <> 'deep_research_run' OR NOT EXISTS (
+          SELECT 1 FROM deep_research_runs r WHERE r.id::text=desktop_jobs.payload->>'runId'
+            AND r.project_id::text=desktop_jobs.payload->>'projectId' AND r.progress_stage='cancelled'
+        ))`;
     if(changed!==1)return false;
     await tx.$executeRaw`DELETE FROM desktop_job_cancellations WHERE job_id=${id}::uuid`;
     await tx.$executeRaw`UPDATE deep_research_runs r SET status='queued',progress_stage='queued',error_message=NULL,completed_at=NULL
       FROM desktop_jobs j WHERE j.id=${id}::uuid AND j.name='deep_research_run' AND r.id::text=j.payload->>'runId'
-      AND r.project_id::text=j.payload->>'projectId' AND r.status='failed'`;
+      AND r.project_id::text=j.payload->>'projectId' AND r.status='failed' AND r.progress_stage<>'cancelled'`;
     await tx.$executeRaw`UPDATE document_versions v SET status='pending',processed_at=NULL
       FROM desktop_jobs j WHERE j.id=${id}::uuid AND j.name IN ('parse_document','chunk_document','embed_document_chunks')
       AND v.id::text=j.payload->>'documentVersionId' AND v.parse_revision::text=j.payload->>'parseRevision' AND v.status='failed'`;

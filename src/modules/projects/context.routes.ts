@@ -95,7 +95,8 @@ export const registerProjectContextRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/context/:contextId/attachments/:attachmentId/signed-url",
-    authGuard(async (request) => {
+    authGuard(async (request, reply) => {
+      reply.header("Cache-Control", "private, no-store");
       const params = projectContextAttachmentParamsSchema.parse(request.params);
       const result = await request.appContext.services.projectContextService.getContextAttachmentSignedUrl(
         params.projectId,
@@ -111,12 +112,16 @@ export const registerProjectContextRoutes: FastifyPluginAsync = async (app) => {
     "/projects/:projectId/context/:contextId/attachments/:attachmentId/content",
     authGuard(async (request, reply) => {
       const params = projectContextAttachmentParamsSchema.parse(request.params);
+      const stop = new AbortController();
+      const cancel = () => stop.abort();
+      reply.raw.once("close", cancel);
       const result = await request.appContext.services.projectContextService.getContextAttachmentFile(
-        params.projectId,
-        params.contextId,
-        params.attachmentId,
-        request.authUser!.userId
-      );
+        params.projectId, params.contextId, params.attachmentId, request.authUser!.userId, stop.signal
+      ).finally(() => reply.raw.off("close", cancel));
+      if (stop.signal.aborted || reply.raw.destroyed) { result.stream.destroy(); return; }
+      reply.header("Cache-Control", "private, no-store");
+      reply.header("X-Content-Type-Options", "nosniff");
+      reply.header("Content-Security-Policy", "default-src 'none'; sandbox");
       reply.header("Content-Type", result.mimeType ?? "application/octet-stream");
       if (result.size !== undefined) reply.header("Content-Length", result.size);
       reply.header(

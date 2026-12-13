@@ -1,3 +1,4 @@
+import { workerErrorCode } from "../../lib/jobs/worker-errors.js";
 import { randomUUID } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import type { CommunicationSyncStatus } from "@prisma/client";
@@ -19,11 +20,10 @@ import type {
 } from "./providers/provider.interface.js";
 import { MessageIngestionService } from "./message-ingestion.service.js";
 import type { TelemetryService } from "../../lib/observability/telemetry.js";
-import { errorMessageForPersistence } from "./redaction.js";
 import { isMvpBetaMode } from "../../lib/beta/policy.js";
 import { isProviderEnabledForMvp } from "../../lib/mvp/policy.js";
 import { getProviderReadiness } from "./provider-readiness.js";
-import type { DocumentService } from "../documents/service.js";
+import { connectorDocumentId, type DocumentService } from "../documents/service.js";
 import { ConnectorLeaseLostError, ConnectorLeaseService, type ConnectorLease } from "./connector-lease.service.js";
 
 const ACTIVE_SYNC_RUN_WINDOW_MS = 2 * 60 * 1000;
@@ -496,7 +496,7 @@ export class SyncService {
         skip: isMvpBetaMode(this.env)
       });
     } catch (error) {
-      const persistedErrorMessage = errorMessageForPersistence(error, "Unknown communication sync error");
+      const persistedErrorMessage = workerErrorCode(error);
       const leaseLost = error instanceof ConnectorLeaseLostError;
       const jobFailureStatus =
         input.idempotencyKey && jobRunAttemptCount >= getJobExecutionPolicy(JobNames.syncCommunicationConnector, this.env).attempts
@@ -591,7 +591,7 @@ export class SyncService {
   }
 
   private async persistDocumentWorkspaceResources(input: {
-    connector: { id: string; provider: string; projectId: string; createdBy: string };
+    connector: { id: string; provider: string; projectId: string; createdBy: string; configJson?: Prisma.JsonValue };
     projectId: string;
     resources: NormalizedDocumentWorkspaceResource[];
     skippedResources: SkippedDocumentWorkspaceResource[];
@@ -625,28 +625,12 @@ export class SyncService {
           }
         }
       });
-      if (
-        existing?.contentHash === resource.contentHash &&
-        existing.documentId &&
-        existing.documentVersionId &&
-        ["pending", "parsing", "ready", "partial", "indexed"].includes(existing.indexStatus)
-      ) {
-        await this.prisma.projectNotionResource.update({
-          where: { id: existing.id },
-          data: {
-            lastEditedAt: parseResourceDate(resource.lastEditedAt),
-            lastIndexedAt: existing.lastIndexedAt ?? new Date(),
-            lastError: null,
-            updatedAt: new Date()
-          }
-        });
-        counts.notionDocumentsUnchanged += 1;
-        continue;
-      }
-
+      const sourceDocumentId = await connectorDocumentId(this.prisma, existing, input.projectId, "notion",
+        resource.providerResourceId, input.connector.id);
       const uploaded = await this.documentService.uploadFile({
         projectId: input.projectId,
         actorUserId: input.connector.createdBy,
+        sourceDocumentId,
         kind: "reference",
         title: resource.title,
         visibility: "internal",
@@ -654,55 +638,38 @@ export class SyncService {
         makePrimaryLiveDoc: false,
         fileName: resource.fileName ?? `${safeResourceFileName(resource.title)}.md`,
         contentType: "text/markdown",
-        buffer: Buffer.from(resource.content, "utf8")
-      });
-
-      await this.prisma.projectNotionResource.upsert({
-        where: {
-          projectId_connectorId_notionResourceId: {
-            projectId: input.projectId,
-            connectorId: input.connector.id,
-            notionResourceId: resource.providerResourceId
+        buffer: Buffer.from(resource.content, "utf8"),
+        bindSource: async (tx, revision) => {
+          // A sync may outlive its selected pages or account. Require the
+          // exact grant snapshot used to fetch this resource at publication.
+          await tx.communicationConnector.findFirstOrThrow({
+            where: { id: input.connector.id, projectId: input.projectId, provider: "notion",
+              createdBy: input.connector.createdBy, status: { in: ["connected", "syncing"] },
+              configJson: { equals: input.connector.configJson ?? Prisma.DbNull } },
+            select: { id: true }
+          });
+          const identity = { projectId: input.projectId, connectorId: input.connector.id, notionResourceId: resource.providerResourceId };
+          const data = {
+            orgId: project.orgId, resourceType: resource.resourceType, parentResourceId: resource.parentResourceId ?? null,
+            title: resource.title, url: resource.url ?? null,
+            selectedResourceId: resource.selectedResourceId ?? null, selectedResourceLabel: resource.selectedResourceLabel ?? null,
+            lastEditedAt: parseResourceDate(resource.lastEditedAt),
+            documentId: revision.documentId, documentVersionId: revision.documentVersionId,
+            indexStatus: revision.status === "processing" ? "parsing" : revision.status,
+            lastIndexedAt: revision.status === "ready" ? existing?.lastIndexedAt ?? new Date() : null,
+            lastError: null, contentHash: resource.contentHash, metadataJson: safeNotionResourceMetadata(resource.metadata)
+          };
+          if (existing) {
+            await tx.projectNotionResource.update({ where: { id: existing.id, ...identity, updatedAt: existing.updatedAt }, data });
+          } else {
+            await tx.projectNotionResource.create({ data: { ...identity, ...data } });
           }
-        },
-        update: {
-          orgId: project.orgId,
-          resourceType: resource.resourceType,
-          parentResourceId: resource.parentResourceId ?? null,
-          title: resource.title,
-          url: resource.url ?? null,
-          selectedResourceId: resource.selectedResourceId ?? null,
-          selectedResourceLabel: resource.selectedResourceLabel ?? null,
-          lastEditedAt: parseResourceDate(resource.lastEditedAt),
-          documentId: uploaded.documentId,
-          documentVersionId: uploaded.documentVersionId,
-          indexStatus: uploaded.status,
-          lastIndexedAt: new Date(),
-          lastError: null,
-          contentHash: resource.contentHash,
-          metadataJson: safeNotionResourceMetadata(resource.metadata)
-        },
-        create: {
-          orgId: project.orgId,
-          projectId: input.projectId,
-          connectorId: input.connector.id,
-          notionResourceId: resource.providerResourceId,
-          resourceType: resource.resourceType,
-          parentResourceId: resource.parentResourceId ?? null,
-          title: resource.title,
-          url: resource.url ?? null,
-          selectedResourceId: resource.selectedResourceId ?? null,
-          selectedResourceLabel: resource.selectedResourceLabel ?? null,
-          lastEditedAt: parseResourceDate(resource.lastEditedAt),
-          documentId: uploaded.documentId,
-          documentVersionId: uploaded.documentVersionId,
-          indexStatus: uploaded.status,
-          lastIndexedAt: new Date(),
-          lastError: null,
-          contentHash: resource.contentHash,
-          metadataJson: safeNotionResourceMetadata(resource.metadata)
         }
       });
+      if (existing && existing.documentVersionId === uploaded.documentVersionId && existing.contentHash === resource.contentHash) {
+        counts.notionDocumentsUnchanged += 1;
+        continue;
+      }
       if (existing) {
         counts.notionDocumentsUpdated += 1;
       } else {
@@ -915,9 +882,5 @@ function redactSecretLikeJson(value: unknown): unknown {
 }
 
 function sanitizeWorkspaceResourceError(value: string | null | undefined) {
-  if (!value) return null;
-  return value
-    .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, "$1[redacted]")
-    .replace(/(access[_-]?token[\"'=:\s]+)[A-Za-z0-9._-]+/gi, "$1[redacted]")
-    .slice(0, 500);
+  return value ? "The source could not be indexed. Check the connection and try again." : null;
 }

@@ -1,10 +1,14 @@
+import { provenRunApprovals } from "../agent-context/run-approval.js";
 import { createHash } from "node:crypto";
-import type { Prisma, PrismaClient } from "@prisma/client";
+import type { AgentRun, Prisma, PrismaClient } from "@prisma/client";
 import { AppError } from "../../app/errors.js";
 import type { AppEnv } from "../../config/env.js";
 import type { AuditService } from "../audit/service.js";
 import type { ProjectService } from "../projects/service.js";
 import type { ListEngineeringEvidenceQuery, ManualEngineeringEvidenceInput, RefreshEngineeringEvidenceInput } from "./schemas.js";
+
+import { agentRef, githubRef, manualRef, registryRef, visibleEngineering } from "./access.js";
+import { sealLineage, withoutLineage, type LineageRef } from "../../lib/retrieval/lineage.js";
 
 type Actor = { userId: string; orgId: string };
 
@@ -106,22 +110,26 @@ export class EngineeringEvidenceService {
       const normalized: NormalizedEvidence[] = [];
       const counts = { github: 0, agentRuns: 0, routeRegistry: 0, normalized: 0 };
       if (input.sourceTypes.includes("github")) {
-        const githubRows = await this.prisma.gitHubEngineeringEvidence.findMany({
+        const candidates = await this.prisma.gitHubEngineeringEvidence.findMany({
+          include: {repository:{select:{installationId:true}},repositoryLink:{select:{installationId:true,repositoryId:true}}},
           where: { orgId: actor.orgId, projectId, evidenceStatus: "active", repositoryLink: { status: "active", archivedAt: null } },
           orderBy: { updatedAt: "desc" },
           take: 1000
         });
+        const githubRows = await visibleEngineering(this.prisma,projectId,actor.userId,candidates,row=>[githubRef(row)]);
         counts.github = githubRows.length;
-        normalized.push(...githubRows.map((row) => this.fromGitHubEvidence(row)));
+        normalized.push(...githubRows.map((row) => withOrigin(this.fromGitHubEvidence(row),githubRef(row))));
       }
       if (input.sourceTypes.includes("agent_run")) {
-        const runs = await this.prisma.agentRun.findMany({
-          where: { orgId: actor.orgId, projectId, deletedAt: null },
+        const candidates = await this.prisma.agentRun.findMany({
+          where: { orgId: actor.orgId, projectId, deletedAt: null, archivedAt:null, visibility:"internal" },
           orderBy: { updatedAt: "desc" },
           take: 250
         });
+        const runs = await visibleEngineering(this.prisma,projectId,actor.userId,candidates,row=>[agentRef(row)]);
         counts.agentRuns = runs.length;
-        normalized.push(...runs.map((run) => this.fromAgentRun(run)));
+        const proven = new Set(await provenRunApprovals(this.prisma, actor.orgId, projectId, runs));
+        normalized.push(...runs.map((run) => withOrigin(this.fromAgentRun(run, proven.has(run)),agentRef(run))));
       }
       if (input.sourceTypes.includes("route_registry")) {
         counts.routeRegistry = ROUTE_EVIDENCE.length;
@@ -146,8 +154,8 @@ export class EngineeringEvidenceService {
         readOnly: true,
         truthMutationAllowed: false
       };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Engineering evidence refresh failed";
+    } catch {
+      const message = "Engineering evidence refresh failed";
       await this.prisma.engineeringEvidenceRefreshRun.update({
         where: { id: refreshRun.id },
         data: { status: "failed", finishedAt: new Date(), errorsJson: [{ message: message.slice(0, 500) }] }
@@ -173,13 +181,15 @@ export class EngineeringEvidenceService {
       orderBy: [{ occurredAt: "desc" }, { updatedAt: "desc" }],
       take: query.limit
     });
-    return this.collection(projectId, items.map((item) => this.toEvidenceDto(item)));
+    const visible = await visibleEngineering(this.prisma,projectId,actor.userId,items,row=>[registryRef(row)]);
+    return this.collection(projectId, visible.map((item) => this.toEvidenceDto(item)));
   }
 
   async getEvidence(projectId: string, evidenceId: string, actor: Actor) {
     await this.projectService.ensureProjectAccess(projectId, actor.userId);
     const item = await this.prisma.engineeringEvidenceItem.findFirst({ where: { id: evidenceId, orgId: actor.orgId, projectId, archivedAt: null } });
-    if (!item) throw new AppError(404, "Engineering evidence item not found", "engineering_evidence_not_found");
+    if (!item || !(await visibleEngineering(this.prisma,projectId,actor.userId,[item],row=>[registryRef(row)])).length)
+      throw new AppError(404, "Engineering evidence item not found", "engineering_evidence_not_found");
     return { ...this.toEvidenceDto(item), readOnly: true, truthMutationAllowed: false };
   }
 
@@ -211,10 +221,10 @@ export class EngineeringEvidenceService {
         severity: normalizedInput.severity ?? null,
         citationJson: redactJson({ citations: normalizedInput.citations, manual: true }),
         openTargetJson: redactJson({ openTargets: normalizedInput.openTargets, manual: true }),
-        metadataJson: redactJson(normalizedInput.metadata)
+        metadataJson: redactJson(withoutLineage(normalizedInput.metadata))
       }
     });
-    await this.upsertEvidence(project, {
+    await this.upsertEvidence(project, withOrigin({
       provider: "manual",
       sourceType: "manual_registry",
       sourceSubType: normalizedInput.entryType,
@@ -228,7 +238,7 @@ export class EngineeringEvidenceService {
       citationJson: entry.citationJson,
       openTargetJson: entry.openTargetJson,
       metadataJson: { ...normalizedInput.metadata, targetKind: normalizedInput.targetKind, targetRef: normalizedInput.targetRef ?? null, manual: true }
-    });
+    }, manualRef(entry)));
     await this.audit(`${manualAuditPrefix(normalizedInput.entryType)}.manual_created`, projectId, actor, { manualEntryId: entry.id, entryType: normalizedInput.entryType });
     return { ...this.toManualDto(entry), manual: true, readOnly: true, truthMutationAllowed: false };
   }
@@ -326,25 +336,28 @@ export class EngineeringEvidenceService {
 
   private async loadProject(projectId: string, actor: Actor) {
     await this.projectService.ensureProjectAccess(projectId, actor.userId);
+    await sealLineage(this.prisma,projectId,actor.userId,[{kind:"project",id:projectId}]);
     return this.prisma.project.findFirstOrThrow({ where: { id: projectId, orgId: actor.orgId }, select: { id: true, orgId: true } });
   }
 
   private async listRawEvidence(projectId: string, actor: Actor) {
     await this.projectService.ensureProjectAccess(projectId, actor.userId);
-    return this.prisma.engineeringEvidenceItem.findMany({
+    const rows = await this.prisma.engineeringEvidenceItem.findMany({
       where: { orgId: actor.orgId, projectId, archivedAt: null },
       orderBy: [{ occurredAt: "desc" }, { updatedAt: "desc" }],
       take: 500
     });
+    return visibleEngineering(this.prisma,projectId,actor.userId,rows,row=>[registryRef(row)]);
   }
 
   private async listManual(projectId: string, actor: Actor, entryType: string) {
     await this.projectService.ensureProjectAccess(projectId, actor.userId);
-    return this.prisma.engineeringEvidenceManualEntry.findMany({
+    const rows = await this.prisma.engineeringEvidenceManualEntry.findMany({
       where: { orgId: actor.orgId, projectId, entryType, archivedAt: null },
       orderBy: { updatedAt: "desc" },
       take: 200
     });
+    return visibleEngineering(this.prisma,projectId,actor.userId,rows,row=>[manualRef(row)]);
   }
 
   private async upsertEvidence(project: { id: string; orgId: string }, item: NormalizedEvidence) {
@@ -388,8 +401,14 @@ export class EngineeringEvidenceService {
         if (!active.length) return null;
         const key = { projectId: project.id, evidenceKey: item.evidenceKey };
         await tx.engineeringEvidenceItem.upsert({ where: { projectId_evidenceKey: key }, create: data, update: {} });
-        if (item.occurredAt) await tx.engineeringEvidenceItem.updateMany({
-          where: { ...key, OR: [{ occurredAt: null }, { occurredAt: { lt: item.occurredAt } }] },
+        // A provider can revise a check or deployment without changing its
+        // original occurrence time. Refresh a changed pin at the same time,
+        // while keeping identical observations stable and older ones out.
+        await tx.engineeringEvidenceItem.updateMany({
+          where: { ...key, OR: [
+            ...(item.occurredAt ? [{occurredAt:null},{occurredAt:{lt:item.occurredAt}}] : []),
+            {occurredAt:item.occurredAt ?? null,OR:[{archivedAt:{not:null}},{metadataJson:{not:data.metadataJson}}]}
+          ] },
           data: { ...data, archivedAt: null }
         });
         return tx.engineeringEvidenceItem.findUnique({ where: { projectId_evidenceKey: key } });
@@ -432,7 +451,7 @@ export class EngineeringEvidenceService {
     };
   }
 
-  private fromAgentRun(run: any): NormalizedEvidence {
+  private fromAgentRun(run: AgentRun, proven: boolean): NormalizedEvidence {
     return {
       provider: "orchestra",
       sourceType: "agent_activity",
@@ -440,8 +459,8 @@ export class EngineeringEvidenceService {
       evidenceKey: `agent_run:${run.id}`,
       branch: run.branchName,
       sha: run.commitSha,
-      status: run.unverifiedClaims ? "unverified" : String(run.status),
-      confidence: run.humanReviewResult === "unreviewed" ? "low" : "medium",
+      status: proven ? "accepted" : "unverified",
+      confidence: proven ? "medium" : "low",
       sourceUrl: run.prUrl,
       providerRawId: run.id,
       title: run.taskTitle,
@@ -454,7 +473,7 @@ export class EngineeringEvidenceService {
         filesChanged: run.filesChangedJson,
         risks: run.risksFoundJson,
         followUps: run.followUpQuestionsJson,
-        humanReviewResult: run.humanReviewResult,
+        humanReviewResult: !proven && run.humanReviewResult === "accepted" ? "unreviewed" : run.humanReviewResult,
         evidenceNotice: "Agent activity is implementation evidence, not Product Brain truth."
       }
     };
@@ -505,7 +524,7 @@ export class EngineeringEvidenceService {
       summary: item.summary,
       citations: item.citationJson,
       openTargets: item.openTargetJson,
-      metadata: item.metadataJson,
+      metadata: withoutLineage(item.metadataJson),
       notice: "Engineering evidence is evidence, not Product Brain truth."
     };
   }
@@ -584,6 +603,12 @@ export class EngineeringEvidenceService {
   private async audit(eventType: string, projectId: string, actor: Actor, payload: Record<string, unknown>) {
     await this.auditService.record({ orgId: actor.orgId, projectId, actorUserId: actor.userId, eventType, entityType: "engineering_evidence", payload });
   }
+}
+
+function withOrigin(item:NormalizedEvidence, ref:LineageRef): NormalizedEvidence {
+  const metadata = item.metadataJson && typeof item.metadataJson === "object" && !Array.isArray(item.metadataJson)
+    ? item.metadataJson : {};
+  return {...item,metadataJson:{...metadata,__lineage:{v:1,refs:[ref]}}};
 }
 
 function githubSubType(type: string) {

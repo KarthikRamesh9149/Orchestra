@@ -1,3 +1,4 @@
+import { verifyAiDispatch } from "../src/lib/ai/dispatch.js";
 import { describe, expect, it, vi } from "vitest";
 import { rerankWithProvider } from "../src/lib/retrieval/rerank-provider.js";
 import type { GenerationProvider } from "../src/lib/ai/provider.js";
@@ -68,6 +69,10 @@ describe("rerank provider layer", () => {
         llmModel: "gpt-5.4-nano",
         llmMaxOutputTokens: 222,
         timeoutMs: 1234,
+        authorizedDispatch: async rows => {
+          expect(rows.map(row => row.id)).toEqual(["safe"]);
+          return async () => {};
+        },
         llmEnabledForIntents: ["comparison_or_diff"],
         failOpenToDeterministic: true,
         generationProvider: provider
@@ -113,5 +118,28 @@ describe("rerank provider layer", () => {
     expect(generate).not.toHaveBeenCalled();
     expect(result.telemetry.fallbackUsed).toBe(true);
     expect(result.telemetry.error).toBe("no_provider_safe_candidates");
+  });
+
+  it.each(["missing", "withdrawn"])("makes no external request for %s reranking authority", async state => {
+    const wire = vi.fn();
+    const generateObject: GenerationProvider["generateObject"] = async input => {
+      await verifyAiDispatch();
+      wire();
+      return input.schema.parse({ ranked: [] });
+    };
+    const check = vi.fn(async () => { throw new Error("private reason"); });
+    const result = await rerankWithProvider({
+      deterministicInput: { ...deterministicInput, intent: "comparison_or_diff" }, query: "Compare these",
+      config: {
+        provider: "llm", maxCandidates: 10, topK: 2, minScore: 0, llmMaxCandidates: 5,
+        llmEnabledForIntents: ["comparison_or_diff"], failOpenToDeterministic: true,
+        generationProvider: { generateObject },
+        authorizedDispatch: state === "withdrawn" ? async () => check : undefined,
+      }
+    });
+    expect(check).toHaveBeenCalledTimes(state === "missing" ? 0 : 1);
+    expect(wire).not.toHaveBeenCalled();
+    expect(result.telemetry.fallbackUsed).toBe(true);
+    expect(result.telemetry.error).not.toContain("private reason");
   });
 });

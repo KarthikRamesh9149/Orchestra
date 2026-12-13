@@ -13,6 +13,20 @@ const directories:string[]=[];
 async function setup(){const root=await mkdtemp(join(tmpdir(),'orchestra-settings-test-'));directories.push(root);return {root,store:new ProtectedSettingsStore(root,protection)};}
 afterEach(async()=>{await Promise.all(directories.splice(0).map(path=>rm(path,{recursive:true,force:true})));});
 describe('OS-protected desktop settings',()=>{
+ it('replays an encrypted complete inventory before reading the older state, then retires the receipt',async()=>{
+  const {root,store}=await setup();await store.write(value);
+  const visibleResourceIds=Array.from({length:2000},(_,i)=>'C'+String(i).padStart(26,'0'));
+  const pending={...value,pendingSourceAccess:{operation:'desktop.source.access' as const,action:'withdraw' as const,provider:'slack' as const,teamId:'TTEST',visibleResourceIds}};
+  await store.write(pending);
+  const restarted=new ProtectedSettingsStore(root,protection);
+  expect(await restarted.read()).toEqual(pending);
+  expect((await readFile(join(root,'provider-change.enc'))).includes(Buffer.from(visibleResourceIds[0]!))).toBe(false);
+  await restarted.write(value);expect(await store.read()).toEqual(value);
+  await expect(readFile(join(root,'provider-change.enc'))).rejects.toMatchObject({code:'ENOENT'});
+  await store.recordUnconfirmed(pending);expect(await restarted.read()).toEqual(pending);
+  await writeFile(join(root,'provider-change.enc'),'partial');
+  await expect(restarted.read()).rejects.toThrow();
+ });
  it('defaults offline, persists encrypted, reloads and revokes',async()=>{const {root,store}=await setup();expect(await store.read()).toEqual({version:1,ai:null});await store.write(value);expect((await readFile(join(root,'provider-settings.enc'))).includes(Buffer.from(value.ai!.apiKey))).toBe(false);expect(await new ProtectedSettingsStore(root,protection).read()).toEqual(value);await store.write({version:1,ai:null});expect((await store.read()).ai).toBeNull();});
  it('refuses plaintext fallback',async()=>{const {root}=await setup();const store=new ProtectedSettingsStore(root,{...protection,isEncryptionAvailable:()=>false});await expect(store.read()).rejects.toThrow('OS credential');await expect(store.write(value)).rejects.toThrow('OS credential');});
  it('rejects symlink envelopes without modifying the target',async()=>{const {root,store}=await setup();const target=join(root,'target');await writeFile(target,'unchanged');await symlink(target,join(root,'provider-settings.enc'));await expect(store.read()).rejects.toThrow();await expect(store.write(value)).rejects.toThrow();expect(await readFile(target,'utf8')).toBe('unchanged');});

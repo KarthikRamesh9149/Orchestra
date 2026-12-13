@@ -6,7 +6,7 @@ import {
   MessageSquare,
   Search,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { getDocViewer } from "../../lib/api/documents";
 import {
@@ -24,10 +24,13 @@ import type { Doc } from "../../lib/types";
 type Topic = {
   id: string;
   label: string;
-  kind: "proposal" | "document" | "conversation";
   detail: string;
   state?: string;
-};
+} & (
+  | { kind: "proposal"; source: TruthInboxItem }
+  | { kind: "document"; source: Doc }
+  | { kind: "conversation"; source: CommunicationThreadSummary }
+);
 type RecordRow = {
   id: string;
   label: string;
@@ -39,16 +42,21 @@ type RecordRow = {
 type Selection = {
   id: string;
   records: RecordRow[];
-  wording?: { label: "Recorded decision" | "Accepted change"; text: string };
+  decision?: string;
+  acceptedChange?: string;
   error?: string;
   more?: boolean;
 };
+export type MemorySourceState = "loading" | "ready" | "partial" | "denied" | "unavailable";
+
 type Props = {
   projectId: string;
   projectName: string;
   documents: Doc[];
   threads: CommunicationThreadSummary[];
-  loading: boolean;
+  documentState: MemorySourceState;
+  conversationState: MemorySourceState;
+  canRetry: boolean;
   onSources: () => void;
 };
 
@@ -57,6 +65,7 @@ function topicFromProposal(item: TruthInboxItem): Topic {
     id: item.id,
     label: item.title,
     kind: "proposal",
+    source: item,
     detail: item.description,
     state: item.comparison?.status ?? item.status,
   };
@@ -69,9 +78,12 @@ export function MemoryBranches({
   projectName,
   documents,
   threads,
-  loading,
+  documentState,
+  conversationState,
+  canRetry,
   onSources,
 }: Props) {
+  const searchId = useId();
   const board = useRef<HTMLDivElement>(null);
   const wire = useRef<SVGSVGElement>(null);
   const [queue, setQueue] = useState<{
@@ -82,8 +94,9 @@ export function MemoryBranches({
   const [selected, setSelected] = useState("");
   const [picked, setPicked] = useState("");
   const [query, setQuery] = useState("");
-  const [selection, setSelection] = useState<Selection | null>(null);
+  const [selection, setSelection] = useState<{ request: object; data: Selection } | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [queueAttempt, setQueueAttempt] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
     const load = (status: string) =>
@@ -114,19 +127,21 @@ export function MemoryBranches({
       },
     );
     return () => controller.abort();
-  }, [projectId, attempt]);
+  }, [projectId, queueAttempt]);
   const topics = useMemo<Topic[]>(
     () => [
       ...(queue?.items ?? []),
-      ...documents.map((doc) => ({
+      ...(documentState === "ready" || documentState === "partial" ? documents : []).map((doc) => ({
         id: doc.id,
+        source: doc,
         label: doc.name,
         kind: "document" as const,
         detail: doc.excerpt,
         state: doc.status,
       })),
-      ...threads.map((t) => ({
+      ...(conversationState === "ready" || conversationState === "partial" ? threads : []).map((t) => ({
         id: t.threadId,
+        source: t,
         label: t.subject || t.accountLabel,
         kind: "conversation" as const,
         detail: [
@@ -138,7 +153,7 @@ export function MemoryBranches({
           .join(" · "),
       })),
     ],
-    [queue, documents, threads],
+    [queue, documents, threads, documentState, conversationState],
   );
   const filtered = useMemo(
     () =>
@@ -149,14 +164,17 @@ export function MemoryBranches({
       ),
     [topics, query],
   );
-  const topic = filtered.find((t) => t.id === selected) ?? filtered[0];
-  const thread =
-    topic?.kind === "conversation"
-      ? threads.find((t) => t.threadId === topic.id)
-      : undefined;
+  const topic = filtered.find((t) => `${t.kind}:${t.id}` === selected) ?? filtered[0];
+  const thread = topic?.kind === "conversation" ? topic.source : undefined;
   const topicId = topic?.id,
     kind = topic?.kind,
     state = topic?.state;
+  const expectedVersion = topic?.kind === "document" ? topic.source.currentVersionId : undefined;
+  // A refreshed row can keep its id and status. Do not let a previous read
+  // supply passages while a new source, version or retry is being verified.
+  const source = topic?.source;
+  const request = useMemo(() => ({ projectId, topicId, source, kind, state, expectedVersion, attempt }),
+    [projectId, topicId, source, kind, state, expectedVersion, attempt]);
   useEffect(() => {
     if (!topicId || !kind) return;
     const controller = new AbortController();
@@ -211,8 +229,8 @@ export function MemoryBranches({
         return {
           id: topicId!,
           records,
-          wording: decision ? { label: "Recorded decision", text: decision.detail }
-            : acceptedWording ? { label: "Accepted change", text: acceptedWording } : undefined,
+          decision: decision?.detail ?? undefined,
+          acceptedChange: acceptedWording && acceptedWording !== decision?.detail ? acceptedWording : undefined,
         };
       }
       if (kind === "conversation" && thread) {
@@ -241,17 +259,23 @@ export function MemoryBranches({
       const doc = await getDocViewer(
         projectId,
         topicId!,
-        undefined,
+        expectedVersion ? { versionId: expectedVersion } : undefined,
         controller.signal,
       );
-      const versionId =
-        doc.version && typeof doc.version === "object"
-          ? doc.version.id
-          : doc.document?.currentVersionId;
+      const version = typeof doc.version === "object" ? doc.version : undefined;
+      const versionId = version?.id ?? doc.document?.currentVersionId;
+      if (doc.withheld || doc.available === false || doc.document?.withheld || doc.document?.available === false ||
+          version?.withheld || version?.available === false || version?.isCurrent === false ||
+          (doc.document && (doc.document.id !== topicId || doc.document.projectId !== projectId ||
+            doc.document.currentVersionId !== versionId)) ||
+          (version?.status && !["ready", "partial"].includes(version.status)) ||
+          (expectedVersion && version?.id !== expectedVersion)) {
+        throw new Error("This source has changed or is no longer available.");
+      }
       return {
         id: topicId!,
         more: doc.meta?.hasMore,
-        records: doc.sections.map((section, i) => ({
+        records: doc.sections.flatMap((section, i) => section.withheld || section.available === false ? [] : [{
           id: section.sectionId || section.id || section.anchorId,
           label:
             section.headingPath?.join(" / ") ||
@@ -262,28 +286,28 @@ export function MemoryBranches({
           meta: "Document passage",
           excerpt: section.text || section.content || "",
           href: `/memory/docs/${encodeURIComponent(topicId!)}/view${versionId ? "?versionId=" + encodeURIComponent(versionId) : ""}#${encodeURIComponent(section.anchorId)}`,
-        })),
+        }]),
       };
     }
     void read().then(
       (result) => {
-        if (!controller.signal.aborted) setSelection(result);
+        if (!controller.signal.aborted) setSelection({ request, data: result });
       },
       (err) => {
         if (!controller.signal.aborted)
           setSelection({
-            id: topicId,
-            records: [],
-            error:
-              err instanceof Error
-                ? err.message
-                : "Could not open these records.",
+            request,
+            data: {
+              id: topicId,
+              records: [],
+              error: err instanceof Error ? err.message : "Could not open these records.",
+            },
           });
       },
     );
     return () => controller.abort();
-  }, [projectId, topicId, kind, state, thread, attempt]);
-  const data = selection?.id === topicId ? selection : null;
+  }, [projectId, topicId, kind, state, thread, expectedVersion, request]);
+  const data = selection?.request === request ? selection.data : null;
   const record = data?.records.find((r) => r.id === picked) ?? data?.records[0];
   // Endpoints follow visible rows, including keyboard/scroll selection; on narrow
   // windows the same ordered controls form an indented tree without SVG.
@@ -356,35 +380,42 @@ export function MemoryBranches({
       cancelAnimationFrame(frame);
     };
   }, [filtered, topicId, data]);
+  const states = [documentState, conversationState];
+  const loading = !queue || states.includes("loading");
+  const unavailable = Boolean(queue?.error) || states.includes("denied") || states.includes("unavailable");
+  const partial = queue?.partial || states.includes("partial");
+  // Failed reads already have a specific warning and recovery action.
+  const emptyMessage = unavailable && !topics.length ? null
+    : loading ? "Loading project memory…"
+    : query.trim() ? "No matching branches in this view."
+    : partial ? "No branches in the loaded sources."
+    : "No sources yet. Add a project document to trace its passages here.";
   return (
     <div className="memory-branches">
+      <label className="branch-search-label" htmlFor={searchId}>Find a topic, source or person</label>
       <div className="branch-search">
-        <Search size={16} />
+        <Search size={16} aria-hidden="true" />
         <input
-          aria-label="Find a topic, source or person"
-          placeholder="Find a topic, source or person"
+          id={searchId}
+          placeholder="Search by name or keyword"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
-        <small>
-          {filtered.length} {filtered.length === 1 ? "branch" : "branches"}{" "}
-          shown
-        </small>
+        {(filtered.length > 0 || (!loading && !unavailable && !partial)) && (
+          <small>{filtered.length} {filtered.length === 1 ? "branch" : "branches"} shown</small>
+        )}
       </div>
       {queue?.error && (
         <p className="desk-alert" role="status">
           {queue.error}{" "}
-          <button onClick={() => setAttempt((n) => n + 1)}>Retry</button>
+          <button type="button" onClick={() => {
+            setQueue(null);
+            setQueueAttempt(n => n + 1);
+          }}>Retry</button>
         </p>
       )}
       {!filtered.length ? (
-        <p className="desk-empty" role="status">
-          {loading || !queue
-            ? "Loading project memory…"
-            : query
-              ? "No matching branches in this view."
-              : "No sources yet. Add a project document to trace its passages here."}
-        </p>
+        emptyMessage && <p className="desk-empty" role="status">{emptyMessage}</p>
       ) : (
         <div className="branch-board" ref={board}>
           <svg
@@ -407,10 +438,10 @@ export function MemoryBranches({
               {filtered.map((t) => (
                 <button
                   type="button"
-                  key={t.id}
-                  aria-pressed={topicId === t.id}
+                  key={`${t.kind}:${t.id}`}
+                  aria-pressed={topic === t}
                   onClick={() => {
-                    setSelected(t.id);
+                    setSelected(`${t.kind}:${t.id}`);
                     setPicked("");
                   }}
                 >
@@ -450,7 +481,9 @@ export function MemoryBranches({
                   {state === "processing"
                     ? "Processing this document…"
                     : state === "failed"
-                      ? "Document processing failed. Open the source list to retry."
+                      ? canRetry
+                        ? "Document processing failed. Open the source list to retry."
+                        : "Document processing failed. Ask a project manager to retry processing."
                       : "No linked passages are available."}
                 </p>
               ) : (
@@ -479,10 +512,16 @@ export function MemoryBranches({
       )}
       {topic && (
         <div className="branch-reading">
-          {data?.wording && (
+          {data?.acceptedChange && (
             <p className="branch-wording">
-              <small>{data.wording.label}</small>
-              {data.wording.text}
+              <small>Accepted change</small>
+              {data.acceptedChange}
+            </p>
+          )}
+          {data?.decision && (
+            <p className="branch-wording">
+              <small>Recorded decision</small>
+              {data.decision}
             </p>
           )}
           {record && (
@@ -524,8 +563,9 @@ export function MemoryBranches({
         </div>
       )}
       <footer className="branch-foot">
-        {queue?.partial ? "Recent review topics are shown. " : ""}Find more
-        documents and conversations in the{" "}
+        {queue?.partial && "Recent review topics are shown. "}
+        {documentState === "partial" && "Only loaded documents are shown. "}
+        Open the{" "}
         <button type="button" className="desk-link" onClick={onSources}>
           source list
         </button>

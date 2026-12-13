@@ -1,3 +1,4 @@
+import { authorizeLineage, sealLineage, readLineage, withoutLineage } from "../../lib/retrieval/lineage.js";
 import type { Prisma, PrismaClient, SocratesAction, SocratesActionType } from "@prisma/client";
 import { AppError } from "../../app/errors.js";
 import { enqueueProjectDashboardRefreshByProjectId } from "../../lib/dashboard/refresh.js";
@@ -35,6 +36,15 @@ type StoredActionResult = {
   };
 };
 
+// Shared documents cannot retain a private conversation as an authority.
+// Keep independently authored document requests available.
+function assertDocumentOrigin(actionType: SocratesActionType, messageId?: string | null) {
+  if (messageId && (actionType === "generate_prd" || actionType === "generate_srs")) {
+    throw new AppError(409, "A private answer cannot generate a shared document. Start an independent document request.",
+      "socrates_private_document_origin");
+  }
+}
+
 export class SocratesActionService {
   constructor(
     private readonly prisma: PrismaClient,
@@ -52,13 +62,16 @@ export class SocratesActionService {
   async createAction(projectId: string, sessionId: string, actorUserId: string, input: CreateActionBodyInput) {
     await this.projectService.ensureProjectMemberCanManageTeamContext(projectId, actorUserId);
     const project = await this.loadProject(projectId);
-    await this.ensureSession(projectId, sessionId);
+    await this.ensureSession(projectId, sessionId, actorUserId);
     if (input.proposedByMessageId) {
-      await this.ensureMessage(projectId, sessionId, input.proposedByMessageId);
+      await this.ensureMessage(projectId, sessionId, input.proposedByMessageId, actorUserId);
     }
+    assertDocumentOrigin(input.actionType, input.proposedByMessageId);
     const payload = this.parsePayload(input.actionType, input.payload);
     await this.validateActionReferences(projectId, input.actionType, payload);
 
+    const lineage = input.proposedByMessageId ? await sealLineage(this.prisma, projectId, actorUserId,
+      [{ kind: "socrates_message", id: input.proposedByMessageId }]) : null;
     const row = await this.prisma.socratesAction.create({
       data: {
         orgId: project.orgId,
@@ -67,7 +80,7 @@ export class SocratesActionService {
         proposedByMessageId: input.proposedByMessageId ?? null,
         actionType: input.actionType,
         label: input.label,
-        payloadJson: payload as Prisma.InputJsonValue,
+        payloadJson: lineage ? { ...(payload as object), __lineage: lineage } : payload as Prisma.InputJsonValue,
         status: "proposed",
         createdByUserId: actorUserId
       }
@@ -119,28 +132,40 @@ export class SocratesActionService {
     const pageSize = Math.min(Math.max(query.pageSize, 1), 100);
     const where: Prisma.SocratesActionWhereInput = {
       projectId,
+      createdByUserId: actorUserId, session: { projectId, userId: actorUserId },
       ...(query.status ? { status: query.status } : {}),
       ...(query.actionType ? { actionType: query.actionType } : {}),
       ...(query.sessionId ? { sessionId: query.sessionId } : {})
     };
-    const [totalCount, rows] = await Promise.all([
-      this.prisma.socratesAction.count({ where }),
-      this.prisma.socratesAction.findMany({
-        where,
-        orderBy: { createdAt: "desc" },
-        skip: (page - 1) * pageSize,
-        take: pageSize
-      })
-    ]);
+    // A hidden action must not affect pagination or disclose its existence.
+    // Keep only one bounded batch and the requested page in memory.
+    const offset = (page - 1) * pageSize;
+    const items: ReturnType<SocratesActionService["toDto"]>[] = [];
+    let totalCount = 0;
+    let cursor: string | undefined;
+    for (;;) {
+      const rows: SocratesAction[] = await this.prisma.socratesAction.findMany({
+        where, take: 128, orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {})
+      });
+      const allowed = await authorizeLineage(this.prisma, projectId, actorUserId, rows.map(row => this.actionParents(row)));
+      rows.forEach((row, i) => {
+        if (!allowed[i] || row.createdByUserId !== actorUserId) return;
+        if (totalCount >= offset && items.length < pageSize) items.push(this.toDto(row));
+        totalCount++;
+      });
+      if (rows.length < 128) break;
+      cursor = rows[rows.length - 1].id;
+    }
     return {
-      items: rows.map((row) => this.toDto(row)),
+      items,
       meta: { page, pageSize, totalCount, totalPages: Math.max(1, Math.ceil(totalCount / pageSize)) }
     };
   }
 
   async getAction(projectId: string, actionId: string, actorUserId: string) {
     await this.projectService.ensureProjectMemberCanUseSocrates(projectId, actorUserId);
-    const row = await this.loadAction(projectId, actionId);
+    const row = await this.loadAction(this.prisma, projectId, actionId, actorUserId);
     return this.toDto(row);
   }
 
@@ -154,7 +179,7 @@ export class SocratesActionService {
     const row = claim.row;
     let payload: unknown;
     try {
-      payload = this.parsePayload(row.actionType, row.payloadJson);
+      payload = this.parsePayload(row.actionType, withoutLineage(row.payloadJson));
       await this.validateActionReferences(projectId, row.actionType, payload);
     } catch (error) {
       const outcome = await this.finalizeFailedAction(projectId, row.id, actorUserId, error);
@@ -165,7 +190,7 @@ export class SocratesActionService {
 
     let result: ActionResult;
     try {
-      result = await this.executeAction(projectId, actorUserId, row.actionType, payload);
+      result = await this.executeAction(projectId, actorUserId, row.actionType, payload, row);
     } catch (error) {
       const outcome = await this.finalizeFailedAction(projectId, row.id, actorUserId, error);
       await this.invalidateSuggestions(projectId, outcome.row.sessionId);
@@ -184,9 +209,8 @@ export class SocratesActionService {
   async rejectAction(projectId: string, actionId: string, actorUserId: string, input: RejectActionBodyInput) {
     await this.projectService.ensureProjectMemberCanManageTeamContext(projectId, actorUserId);
     const outcome = await this.prisma.$transaction(async (tx) => {
-      await this.lockActionRow(tx, projectId, actionId);
-      const row = await tx.socratesAction.findFirst({ where: { id: actionId, projectId } });
-      if (!row) throw new AppError(404, "Socrates action not found", "socrates_action_not_found");
+      await this.lockActionRow(tx, projectId, actionId, actorUserId);
+      const row = await this.loadAction(tx, projectId, actionId, actorUserId);
       if (row.status === "applied") {
         throw new AppError(409, "Applied Socrates actions cannot be rejected", "socrates_action_already_applied");
       }
@@ -268,8 +292,13 @@ export class SocratesActionService {
     projectId: string,
     actorUserId: string,
     actionType: SocratesActionType,
-    payload: unknown
+    payload: unknown,
+    row: SocratesAction
   ): Promise<ActionResult> {
+    // A referenced payload can change while validating the action. Preserve
+    // the original pins instead of rebinding the action to a replacement.
+    const origin = row.proposedByMessageId ? { lineage: await sealLineage(this.prisma, projectId, actorUserId,
+      [{ kind: "socrates_message", id: row.proposedByMessageId }, ...(readLineage(row.payloadJson) ?? [])]) } : undefined;
     switch (actionType) {
       case "generate_prd": {
         const input = payload as { prompt: string; template: "basic_mvp"; title?: string; includeCodingHints: boolean; contextIds: string[]; rebuildBrain: boolean };
@@ -300,14 +329,16 @@ export class SocratesActionService {
         return { entityType: "document", entityId: result.documentId, data: result, openTargets: [{ targetType: "document", targetRef: { projectId, documentId: result.documentId, documentVersionId: result.documentVersionId } }] };
       }
       case "create_context_note": {
-        const result = await this.projectContextService.createContext(projectId, actorUserId, payload as never);
+        const result = origin
+          ? await this.projectContextService.createContext(projectId, actorUserId, payload as never, origin)
+          : await this.projectContextService.createContext(projectId, actorUserId, payload as never);
         return { entityType: "project_context", entityId: result.id, data: result, openTargets: [{ targetType: "project_context", targetRef: { projectId, contextId: result.id } }] };
       }
       case "create_diagram": {
         const input = payload as { mode: "generate" | "save" };
         const result = input.mode === "generate"
-          ? await this.projectDiagramService.generateDiagram(projectId, actorUserId, { ...(payload as object), save: true } as never)
-          : await this.projectDiagramService.createDiagram(projectId, actorUserId, { ...(payload as object), source: "socrates_generated" } as never);
+          ? await this.projectDiagramService.generateDiagram(projectId, actorUserId, { ...(payload as object), save: true } as never, origin)
+          : await this.projectDiagramService.createDiagram(projectId, actorUserId, { ...(payload as object), source: "socrates_generated" } as never, origin);
         if (!("id" in result)) {
           throw new AppError(500, "Diagram action did not persist a diagram", "socrates_action_diagram_not_persisted");
         }
@@ -319,11 +350,11 @@ export class SocratesActionService {
         return { entityType: "live_doc_section_diagram", entityId: input.diagramId, data: result, openTargets: [{ targetType: "live_doc_section", targetRef: { sectionKey: input.sectionKey, diagramId: input.diagramId } }] };
       }
       case "generate_coding_requirements": {
-        const result = await this.codingRequirementsService.generate(projectId, actorUserId, payload as never);
+        const result = await this.codingRequirementsService.generate(projectId, actorUserId, payload as never, origin);
         return { entityType: "coding_requirements", entityId: result.id, data: result, openTargets: [{ targetType: "coding_requirements", targetRef: { projectId, codingRequirementsId: result.id, artifactVersionId: result.artifactVersionId } }] };
       }
       case "create_responsibility": {
-        const result = await this.projectResponsibilitiesService.createResponsibility(projectId, actorUserId, { ...(payload as object), source: "socrates" } as never);
+        const result = await this.projectResponsibilitiesService.createResponsibility(projectId, actorUserId, { ...(payload as object), source: "socrates" } as never, origin);
         return { entityType: "project_responsibility", entityId: result.id, data: result, openTargets: [{ targetType: "project_responsibility", targetRef: { projectId, responsibilityId: result.id } }] };
       }
       case "assign_task": {
@@ -333,13 +364,13 @@ export class SocratesActionService {
           title: input.taskTitle,
           description: input.taskDescription ?? null,
           source: "socrates"
-        } as never);
+        } as never, origin);
         return { entityType: "project_responsibility", entityId: result.id, data: result, openTargets: [{ targetType: "project_responsibility", targetRef: { projectId, responsibilityId: result.id } }] };
       }
       case "update_team_member_responsibility": {
         const input = payload as { responsibilityId: string };
         const { responsibilityId, ...update } = input;
-        const result = await this.projectResponsibilitiesService.updateResponsibility(projectId, responsibilityId, actorUserId, update as never);
+        const result = await this.projectResponsibilitiesService.updateResponsibility(projectId, responsibilityId, actorUserId, update as never, origin);
         return { entityType: "project_responsibility", entityId: result.id, data: result, openTargets: [{ targetType: "project_responsibility", targetRef: { projectId, responsibilityId: result.id } }] };
       }
       case "create_calendar_event": {
@@ -350,9 +381,9 @@ export class SocratesActionService {
           eventType: "meeting",
           startsAt: input.startsAt,
           endsAt: input.endsAt ?? null,
-          source: input.source === "manual" ? "manual" : "manual",
-          linkedRefType: "socrates_action"
-        });
+          source: "manual",
+          ...(origin ? { linkedRefType: "socrates_action" } : {})
+        }, origin);
         return { entityType: "project_event", entityId: result.id, data: result, openTargets: [{ targetType: "project_event", targetRef: { projectId, eventId: result.id } }] };
       }
     }
@@ -372,21 +403,35 @@ export class SocratesActionService {
     return project;
   }
 
-  private async loadAction(projectId: string, actionId: string) {
-    const row = await this.prisma.socratesAction.findFirst({ where: { id: actionId, projectId } });
-    if (!row) throw new AppError(404, "Socrates action not found", "socrates_action_not_found");
+  private actionParents(row: SocratesAction) {
+    const pinned = readLineage(row.payloadJson);
+    if (!row.sessionId || (pinned && !row.proposedByMessageId)) return null;
+    return row.proposedByMessageId
+      ? [{ kind: "socrates_message", id: row.proposedByMessageId }, ...(pinned ?? [])] : [];
+  }
+
+  private async loadAction(tx: Prisma.TransactionClient, projectId: string, actionId: string, actorUserId: string) {
+    const row = await tx.socratesAction.findFirst({ where: {
+      id: actionId, projectId, createdByUserId: actorUserId, session: { projectId, userId: actorUserId }
+    } });
+    if (!row || row.createdByUserId !== actorUserId ||
+        !(await authorizeLineage(tx, projectId, actorUserId, [this.actionParents(row)]))[0]) {
+      throw new AppError(404, "Socrates action not found", "socrates_action_not_found");
+    }
     return row;
   }
 
-  private async lockActionRow(tx: Prisma.TransactionClient, projectId: string, actionId: string) {
-    await tx.$queryRaw`SELECT "id" FROM "socrates_actions" WHERE "id" = ${actionId}::uuid AND "project_id" = ${projectId}::uuid FOR UPDATE`;
+  private async lockActionRow(tx: Prisma.TransactionClient, projectId: string, actionId: string, actorUserId: string) {
+    await tx.$queryRaw`SELECT a.id FROM socrates_actions a
+      JOIN socrates_sessions s ON s.id=a.session_id AND s.project_id=a.project_id AND s.user_id=a.created_by_user_id
+      WHERE a.id=${actionId}::uuid AND a.project_id=${projectId}::uuid AND s.user_id=${actorUserId}::uuid
+      FOR UPDATE OF a FOR SHARE OF s`;
   }
 
   private async claimActionForApply(projectId: string, actionId: string, actorUserId: string) {
     return this.prisma.$transaction(async (tx) => {
-      await this.lockActionRow(tx, projectId, actionId);
-      const row = await tx.socratesAction.findFirst({ where: { id: actionId, projectId } });
-      if (!row) throw new AppError(404, "Socrates action not found", "socrates_action_not_found");
+      await this.lockActionRow(tx, projectId, actionId, actorUserId);
+      const row = await this.loadAction(tx, projectId, actionId, actorUserId);
       if (row.status === "applied") {
         return { kind: "already_applied" as const, row };
       }
@@ -400,6 +445,9 @@ export class SocratesActionService {
         throw new AppError(409, "Socrates action is already being applied", "socrates_action_applying");
       }
 
+      // Existing proposals predate the creation-time guard. Block them before
+      // claiming or invoking the document generator.
+      assertDocumentOrigin(row.actionType, row.proposedByMessageId);
       const claimed = await tx.socratesAction.update({
         where: { id: row.id },
         data: {
@@ -419,9 +467,8 @@ export class SocratesActionService {
     storedResult: StoredActionResult
   ) {
     return this.prisma.$transaction(async (tx) => {
-      await this.lockActionRow(tx, projectId, actionId);
-      const row = await tx.socratesAction.findFirst({ where: { id: actionId, projectId } });
-      if (!row) throw new AppError(404, "Socrates action not found", "socrates_action_not_found");
+      await this.lockActionRow(tx, projectId, actionId, actorUserId);
+      const row = await this.loadAction(tx, projectId, actionId, actorUserId);
       if (row.status !== "applying") {
         throw new AppError(409, "Socrates action is no longer applying", `socrates_action_${row.status}`);
       }
@@ -448,11 +495,10 @@ export class SocratesActionService {
   }
 
   private async finalizeFailedAction(projectId: string, actionId: string, actorUserId: string, error: unknown) {
-    const failureReason = error instanceof AppError || error instanceof Error ? error.message : "Action failed";
+    const failure = actionFailure(error instanceof AppError ? error.code : null);
     return this.prisma.$transaction(async (tx) => {
-      await this.lockActionRow(tx, projectId, actionId);
-      const row = await tx.socratesAction.findFirst({ where: { id: actionId, projectId } });
-      if (!row) throw new AppError(404, "Socrates action not found", "socrates_action_not_found");
+      await this.lockActionRow(tx, projectId, actionId, actorUserId);
+      const row = await this.loadAction(tx, projectId, actionId, actorUserId);
       if (row.status !== "applying") {
         throw new AppError(409, "Socrates action is no longer applying", `socrates_action_${row.status}`);
       }
@@ -460,8 +506,8 @@ export class SocratesActionService {
         where: { id: row.id },
         data: {
           status: "failed",
-          failureReason: failureReason.slice(0, 1000),
-          resultJson: { errorCode: error instanceof AppError ? error.code : "socrates_action_apply_failed" },
+          failureReason: failure.message,
+          resultJson: { errorCode: failure.errorCode },
           appliedByUserId: actorUserId,
           appliedAt: new Date()
         }
@@ -472,20 +518,21 @@ export class SocratesActionService {
         auditPayload: {
           ...this.baseAuditPayload(failed, actorUserId),
           appliedByUserId: actorUserId,
-          failureReason: failed.failureReason
+          errorCode: failure.errorCode,
+          failureReason: failure.message
         }
       };
     });
   }
 
-  private async ensureSession(projectId: string, sessionId: string) {
-    const session = await this.prisma.socratesSession.findFirst({ where: { id: sessionId, projectId }, select: { id: true } });
+  private async ensureSession(projectId: string, sessionId: string, actorUserId: string) {
+    const session = await this.prisma.socratesSession.findFirst({ where: { id: sessionId, projectId, userId: actorUserId }, select: { id: true } });
     if (!session) throw new AppError(404, "Socrates session not found", "socrates_session_not_found");
   }
 
-  private async ensureMessage(projectId: string, sessionId: string, messageId: string) {
+  private async ensureMessage(projectId: string, sessionId: string, messageId: string, actorUserId: string) {
     const message = await this.prisma.socratesMessage.findFirst({
-      where: { id: messageId, sessionId, session: { projectId } },
+      where: { id: messageId, sessionId, role: "assistant", session: { projectId, userId: actorUserId } },
       select: { id: true }
     });
     if (!message) throw new AppError(422, "proposedByMessageId must belong to this Socrates session", "invalid_socrates_action_reference");
@@ -670,7 +717,11 @@ export class SocratesActionService {
   }
 
   private toDto(row: SocratesAction) {
-    const result = row.resultJson as (Record<string, unknown> | null);
+    const stored = row.resultJson as Record<string, unknown> | null;
+    const failure = row.status === "failed" ? actionFailure(stored?.errorCode) : null;
+    const result: Record<string, unknown> | null = failure
+      ? { errorCode: failure.errorCode }
+      : row.status === "applied" ? stored : null;
     return {
       id: row.id,
       projectId: row.projectId,
@@ -678,10 +729,10 @@ export class SocratesActionService {
       proposedByMessageId: row.proposedByMessageId,
       actionType: row.actionType,
       label: row.label,
-      payload: row.payloadJson,
+      payload: withoutLineage(row.payloadJson),
       status: row.status,
       result,
-      failureReason: row.failureReason,
+      failureReason: row.status === "rejected" ? row.failureReason : failure?.message ?? null,
       createdByUserId: row.createdByUserId,
       appliedByUserId: row.appliedByUserId,
       rejectedByUserId: row.rejectedByUserId,
@@ -692,4 +743,22 @@ export class SocratesActionService {
       openTargets: Array.isArray(result?.openTargets) ? result.openTargets : []
     };
   }
+}
+
+// Older failures can contain provider response bodies in both diagnostic
+// fields. Reconstruct the outgoing state from an exact application code.
+const actionFailures = new Map([
+  ["bad_assignee", "Bad assignee"],
+  ["invalid_socrates_action_payload", "Review the action details and create a new request."],
+  ["invalid_socrates_action_reference", "A referenced item is unavailable. Review the action and create a new request."],
+  ["socrates_action_diagram_not_persisted", "The diagram could not be saved."],
+  ["source_access_changed", "Source access changed. Review the source before creating a new request."],
+  ["ai_request_budget_exceeded", "The AI request exceeds the available budget."],
+  ["ai_not_configured", "Configure AI before creating a new request."],
+  ["socrates_action_apply_failed", "The action could not be applied. Review the request and try again."]
+]);
+
+function actionFailure(value: unknown) {
+  const errorCode = typeof value === "string" && actionFailures.has(value) ? value : "socrates_action_apply_failed";
+  return { errorCode, message: actionFailures.get(errorCode)! };
 }

@@ -60,9 +60,11 @@ const WEBSEARCH_SCAFFOLD_TERMS = new Set([
  * The normal lexical ranker still orders and filters the retrieved candidates.
  */
 export function buildRecallPreservingWebsearchQuery(value: string, maxTerms = 12) {
-  const terms = Array.from(
-    new Set(tokenizeQuery(value).filter((term) => !WEBSEARCH_SCAFFOLD_TERMS.has(term)))
-  ).slice(0, Math.max(1, maxTerms));
+  // Preserve issue and control IDs as one websearch phrase, including the
+  // short prefix and number that ordinary word tokenisation would discard.
+  const identifiers = value.toLowerCase().match(/\b[a-z]{1,16}[-_]\d{1,12}\b/g) ?? [];
+  const words = tokenizeQuery(value).filter((term) => !WEBSEARCH_SCAFFOLD_TERMS.has(term));
+  const terms = Array.from(new Set([...identifiers, ...words])).slice(0, Math.max(1, maxTerms));
   return terms.join(" OR ");
 }
 

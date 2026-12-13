@@ -1,4 +1,6 @@
 import { AnimatePresence, motion } from "framer-motion";
+import { useMotionPreference } from "../hooks/useMotionPreference";
+import { suggestQuestion } from "../store/chatStore";
 import {copyText} from '../lib/clipboard';
 import {useToastStore} from '../components/ui/Toaster';
 import {
@@ -11,29 +13,31 @@ import {
   MessageSquare,
   MoreHorizontal,
   RefreshCw,
-  Sparkles,
   UploadCloud,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { SiSlack } from "react-icons/si";
 import { GitBranch, List, Plus } from "lucide-react";
-import { MemoryBranches } from "../components/memory/MemoryBranches";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { LiveDocSection } from "../components/memory/LiveDocSection";
+import { MemoryBranches, type MemorySourceState } from "../components/memory/MemoryBranches";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import Avatar from "../components/ui/Avatar";
 import { OperationalStateNotice } from "../components/ui/OperationalStateNotice";
 import { SavedResearchSection } from "../components/memory/SavedResearchSection";
 import { useAuth } from "../context/AuthContext";
 import { useAccessibleDialog } from "../hooks/useAccessibleDialog";
-import { clearApiReadCache } from "../lib/api/client";
+import { operationalError } from "../lib/api/operationalState";
+import { ApiError, clearApiReadCache } from "../lib/api/client";
 import { createDocumentUploadOperationId, reconcileDocumentUpload } from "../lib/api";
-import {isDesktop,saveDesktopDocument} from '../lib/desktop';
+import { DesktopDocumentUnavailableError, isDesktop, isSharedDesktop, saveDesktopDocument } from '../lib/desktop';
 import {
   archiveDocument,
   connectSlack,
   getCommunicationReadiness,
   getCommunicationThreads,
-  getDocs,
+  getDocumentPage,
   getDocumentStatus,
   retryDocumentProcessing,
   getDocFileBlob,
@@ -59,15 +63,16 @@ const isEvidenceConnector = (connector: CommunicationConnector) => !(
 // ─── Toast ────────────────────────────────────────────────────────────────────
 
 function Toast({ message, visible, type = "teal", onClose }: { message: string; visible: boolean; type?: "teal" | "terracotta"; onClose: () => void }) {
+  const reduceMotion = useMotionPreference();
   return (
     <AnimatePresence>
       {visible && (
         <motion.div
           role={type === "terracotta" ? "alert" : "status"}
           aria-live={type === "terracotta" ? "assertive" : "polite"}
-          initial={{ opacity: 0, y: -12 }}
+          initial={reduceMotion ? false : { opacity: 0, y: -12 }}
           animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, y: -12 }}
+          exit={reduceMotion ? undefined : { opacity: 0, y: -12 }}
           className="fixed right-6 top-6 z-[600] flex items-center gap-2 rounded-xl px-4 py-3 shadow-[0_8px_24px_rgba(0,0,0,0.12)]"
           style={{ background: type === "teal" ? "var(--tint-teal)" : "var(--tint-red)", color: type === "teal" ? "var(--teal-text)" : "var(--red-text)" }}
         >
@@ -96,25 +101,60 @@ function useToast() {
 
 type UploadState = "idle" | "selected" | "uploading" | "success";
 
+function deniedRead(error: unknown) {
+  if (!error || typeof error !== "object") return false;
+  const { status, code } = error as { status?: number; code?: string };
+  return [401, 403, 404, 410].includes(status ?? 0) || code === "source_access_changed";
+}
+
+function projectDenied(error: unknown) {
+  if (!error || typeof error !== "object") return false;
+  const { status, code } = error as { status?: number; code?: string };
+  return status === 401 || (deniedRead(error) && /^(project_|workspace_|membership_|session_)/.test(code ?? ""));
+}
+
 function DropZone({
   onUploaded,
+  onReadDenied,
+  focusPicker,
+  retryAdvice,
   showToast,
 }: {
-  onUploaded: (doc: Doc) => void;
+  onUploaded: (doc: Doc, follow: boolean) => void;
+  retryAdvice: string;
+  onReadDenied: (error: unknown, id?: string) => void;
+  focusPicker: boolean;
   showToast: (msg: string, type?: "teal" | "terracotta") => void;
 }) {
   const { activeProject } = useAuth();
+  const reduceMotion = useMotionPreference();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploadState, setUploadState] = useState<UploadState>("idle");
   const [uploadProgress, setUploadProgress] = useState<{ percent: number | null; phase: "uploading" | "processing" } | null>(null);
   const [needsReconciliation, setNeedsReconciliation] = useState(false);
+  const stopUploadRef = useRef<HTMLButtonElement>(null);
+  const startUploadRef = useRef<HTMLButtonElement>(null);
+  const returnToUpload = useRef(false);
+  const ownsFocus = () => document.activeElement === stopUploadRef.current ||
+    document.activeElement === startUploadRef.current;
   const uploadControllerRef = useRef<AbortController | null>(null);
   const uploadOperationRef = useRef<{ projectId: string; operationId: string } | null>(null);
   const activeProjectIdRef = useRef(activeProject?.id ?? null);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
+
+  // Upload disappears when the transfer starts. Keep its replacement in reach
+  // without stealing focus on every progress event.
+  useLayoutEffect(() => {
+    const target = uploadState === "uploading" ? stopUploadRef.current :
+      uploadState === "selected" && returnToUpload.current ? startUploadRef.current : null;
+    returnToUpload.current = false;
+    if (!target || document.activeElement !== document.body) return;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [uploadState]);
 
   const setOperation = (value: { projectId: string; operationId: string } | null) => {
     uploadOperationRef.current = value;
@@ -155,6 +195,7 @@ function DropZone({
     const ok = file.name.toLowerCase().endsWith(".pdf") || file.name.toLowerCase().endsWith(".docx");
     if (!ok) { showToast("Only PDF or DOCX files are supported.", "terracotta"); return; }
     if (file.size > 25 * 1024 * 1024) { showToast("File must be under 25 MB.", "terracotta"); return; }
+    if (resetTimerRef.current) clearTimeout(resetTimerRef.current);
     setSelectedFile(file);
     if (activeProject?.id) setOperation({ projectId: activeProject.id, operationId: createDocumentUploadOperationId() });
     else setOperation(null);
@@ -198,30 +239,51 @@ function DropZone({
 
     try {
       if (needsReconciliation) {
+        const stillHere = () => mountedRef.current && activeProjectIdRef.current === projectId && uploadControllerRef.current === controller;
+        let receipt;
         try {
-          const reconciled = await reconcileDocumentUpload(projectId, operation.operationId, controller.signal);
-          if (!mountedRef.current || activeProjectIdRef.current !== projectId) return;
+          receipt = await reconcileDocumentUpload(projectId, operation.operationId, controller.signal);
+          if (!receipt || typeof receipt.documentId !== "string" || !receipt.documentId.trim()) {
+            throw new Error("The upload receipt could not be verified. Check the upload again.");
+          }
+        } catch (error) {
+          if (!stillHere()) return;
           if (controller.signal.aborted) throw controller.signal.reason;
+          // Only a missing operation can authorize a second POST. A missing
+          // document on the subsequent exact lookup is a different outcome.
+          if (!(error instanceof ApiError && error.status === 404 && error.code === "upload_operation_not_found")) {
+            if (deniedRead(error)) { onReadDenied(error); return; }
+            throw error;
+          }
+          setNeedsReconciliation(false);
+        }
+        if (!stillHere()) return;
+        if (controller.signal.aborted) throw controller.signal.reason;
+        if (receipt) {
           clearApiReadCache();
-          const documents = await getDocs(projectId);
-          const completedDocument = documents.find((document) => document.id === reconciled.documentId);
-          if (!completedDocument) throw new Error("The upload completed, but its document is not available yet. Refresh Memory before trying again.");
-          if (reconciled.status === "failed") {
-            onUploaded(completedDocument);
-            setUploadState("selected");
-            showToast("The file was received but processing failed. Remove the failed document before uploading it again.", "terracotta");
+          const id = receipt.documentId;
+          let completed: Doc;
+          try {
+            completed = await getDocumentStatus(projectId, id, controller.signal);
+          } catch (error) {
+            if (!stillHere()) return;
+            if (controller.signal.aborted) throw controller.signal.reason;
+            if (!deniedRead(error)) throw error;
+            onReadDenied(error, id);
+            setOperation(null);
+            setSelectedFile(null);
+            setUploadState("idle");
             return;
           }
+          if (!stillHere()) return;
+          if (controller.signal.aborted) throw controller.signal.reason;
+          if (completed.id !== id) throw new Error("The document could not be verified. Check the upload again.");
           setUploadState("success");
-          onUploaded(completedDocument);
-          showToast(reconciled.status === "ready" ? "Document upload confirmed." : "Document uploaded — processing…");
+          onUploaded(completed, ownsFocus());
+          if (completed.status === "failed") showToast(`The file was received but processing failed. ${retryAdvice}`, "terracotta");
+          else showToast(completed.status === "processing" ? "Document uploaded — processing…" : "Document upload confirmed.");
           resetSoon();
           return;
-        } catch (err) {
-          const code = err && typeof err === "object" && "code" in err ? (err as { code?: string }).code : undefined;
-          if (!mountedRef.current || activeProjectIdRef.current !== projectId) return;
-          if (code !== "upload_operation_not_found") throw err;
-          setNeedsReconciliation(false);
         }
       }
       const newDoc = await uploadDoc(projectId, selectedFile, {
@@ -232,11 +294,14 @@ function DropZone({
       if (!mountedRef.current || activeProjectIdRef.current !== projectId) return;
       if (controller.signal.aborted) throw controller.signal.reason;
       setUploadState("success");
-      onUploaded(newDoc);
-      showToast("Document uploaded — processing…");
+      onUploaded(newDoc, ownsFocus());
+      if (newDoc.status === "failed") showToast(`Processing failed. ${retryAdvice}`, "terracotta");
+      else if (newDoc.status === "processing") showToast("Document uploaded — processing…");
       resetSoon();
     } catch (err) {
       if (!mountedRef.current || activeProjectIdRef.current !== projectId) return;
+      if (projectDenied(err)) { onReadDenied(err); return; }
+      returnToUpload.current = ownsFocus();
       setUploadState("selected");
       const code = err && typeof err === "object" && "code" in err ? (err as { code?: string }).code : undefined;
       setNeedsReconciliation(true);
@@ -255,35 +320,35 @@ function DropZone({
         onDragOver={(e) => { e.preventDefault(); if (uploadState !== "uploading") setIsDragging(true); }}
         onDragLeave={() => setIsDragging(false)}
         onDrop={handleDrop}
-        className="relative flex h-[148px] flex-col items-center justify-center overflow-hidden rounded-xl border-2 border-dashed transition-all duration-150"
+        className="relative flex min-h-[148px] flex-col items-center justify-center overflow-hidden rounded-xl border-2 border-dashed transition-colors duration-150"
         style={{
           borderColor: isDragging ? "#C84A1F" : uploadState === "success" ? "#2A9D8F" : "var(--border-stronger)",
           background: isDragging ? "var(--tint-terracotta)" : uploadState === "success" ? "rgba(42,157,143,0.04)" : "var(--bg-inset)",
         }}
       >
         {uploadState === "uploading" ? (
-          <div className="flex w-full flex-col items-center gap-3 px-3 sm:px-8">
-            <RefreshCw size={24} strokeWidth={1.7} className="animate-spin text-[var(--terracotta-text)]" />
-            <p className="font-sans text-[13px] font-medium text-[var(--text-default)]">Uploading {selectedFile?.name}</p>
+          <div className="flex w-full min-w-0 flex-col items-center gap-3 px-3 py-3 sm:px-8">
+            <RefreshCw size={24} strokeWidth={1.7} className="motion-safe:animate-spin text-[var(--terracotta-text)]" />
+            <p className="max-w-full font-sans text-[13px] font-medium text-[var(--text-default)] [overflow-wrap:anywhere]">Uploading {selectedFile?.name}</p>
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--border-soft)]">
               <motion.div
                 className="h-full rounded-full bg-[#C84A1F]"
                 animate={{ width: uploadProgress?.percent === null || uploadProgress?.percent === undefined ? "100%" : `${uploadProgress.percent}%` }}
-                transition={{ ease: "linear", duration: 0.1 }}
+                transition={{ ease: "linear", duration: reduceMotion ? 0 : 0.1 }}
               />
             </div>
-            <div className="flex items-center gap-3">
+            <div className="flex w-full flex-wrap items-center justify-center gap-x-3 gap-y-1">
               <p role="status" className="font-mono text-[10px] text-[var(--text-muted)]">
                 {uploadProgress?.phase === "processing" ? "Upload complete — waiting for processing confirmation…" : `${uploadProgress?.percent ?? 0}% uploaded`}
               </p>
-              <button type="button" onClick={() => uploadControllerRef.current?.abort()} className="font-mono text-[10px] uppercase tracking-[0.1em] text-[#C84A1F] hover:underline">
+              <button ref={stopUploadRef} type="button" onClick={() => uploadControllerRef.current?.abort()} className="min-h-7 shrink-0 font-mono text-[11px] uppercase tracking-[0.1em] text-[var(--terracotta-text)] hover:underline">
                 Stop upload
               </button>
             </div>
             <p className="font-mono text-[9px] text-[var(--text-faint)]">Stopping this browser request may not undo an upload already received by the server.</p>
           </div>
         ) : uploadState === "selected" && selectedFile ? (
-          <div className="flex items-center gap-4 px-6">
+          <div className="flex w-full items-center gap-4 px-6">
             <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-lg bg-[rgba(200,74,31,0.08)]">
               <FileText size={20} strokeWidth={1.7} className="text-[var(--terracotta-text)]" />
             </div>
@@ -293,7 +358,7 @@ function DropZone({
                 {formatBytes(selectedFile.size)} · {selectedFile.name.toLowerCase().endsWith(".pdf") ? "PDF" : "DOCX"}
               </p>
             </div>
-            <button type="button" onClick={() => { setSelectedFile(null); setOperation(null); setNeedsReconciliation(false); setUploadState("idle"); }} className="font-mono text-[10px] uppercase tracking-[0.12em] text-[var(--text-muted)] hover:text-[#C84A4A]">
+            <button type="button" onClick={() => { setSelectedFile(null); setOperation(null); setNeedsReconciliation(false); setUploadState("idle"); }} className="font-mono text-[10px] uppercase tracking-[0.12em] text-[var(--text-muted)] hover:text-[var(--red-text)]">
               Remove ✕
             </button>
           </div>
@@ -313,8 +378,9 @@ function DropZone({
             <p className="font-sans text-[11px] text-[var(--text-muted)]">or</p>
             <button
               type="button"
+              autoFocus={focusPicker}
               onClick={() => fileInputRef.current?.click()}
-              className="rounded-full border border-[var(--text-default)] bg-transparent px-4 py-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--text-default)] transition-colors hover:bg-[var(--bg-inset)]"
+              className="desk-primary min-h-10"
             >
               Choose File
             </button>
@@ -325,36 +391,60 @@ function DropZone({
       <p className="mt-2 text-center font-mono text-[10px] text-[var(--text-faint)]">Max 25 MB · PDF or DOCX only</p>
 
       {/* Upload button row */}
-      <AnimatePresence>
-        {uploadState === "selected" && (
-          <motion.div
-            initial={{ opacity: 0, height: 0 }}
-            animate={{ opacity: 1, height: "auto" }}
-            exit={{ opacity: 0, height: 0 }}
-            className="mt-4 flex items-center justify-between overflow-hidden"
+      {uploadState === "selected" && (
+        <motion.div
+          initial={reduceMotion ? false : { opacity: 0, height: 0 }}
+          animate={{ opacity: 1, height: "auto" }}
+          className="mt-4 flex items-center justify-between overflow-hidden"
+        >
+          <p className="mr-4 text-xs text-[var(--text-muted)]">This file becomes evidence in this project. Approval is a separate step.</p>
+          <button
+            ref={startUploadRef}
+            type="button"
+            onClick={() => { void handleUpload(); }}
+            className="rounded-full bg-[#A83D1C] px-6 py-2.5 font-mono text-[11px] uppercase tracking-[0.14em] text-white transition-opacity hover:opacity-90"
           >
-            <p className="font-mono text-[10px] text-[var(--text-muted)]">Stored as immutable project memory evidence.</p>
-            <button
-              type="button"
-              onClick={() => { void handleUpload(); }}
-              className="rounded-full bg-[#C84A1F] px-6 py-2.5 font-mono text-[11px] uppercase tracking-[0.14em] text-white transition-opacity hover:opacity-90"
-            >
-              Upload
-            </button>
-          </motion.div>
-        )}
-      </AnimatePresence>
+            Upload
+          </button>
+        </motion.div>
+      )}
     </div>
   );
 }
 
 // ─── Doc Context Menu ─────────────────────────────────────────────────────────
 
-function DocMenu({ doc, onRemove, onDownload, onRetry }: { doc: Doc; onRemove: () => void; onDownload: () => void; onRetry:()=>void }) {
-  const [open, setOpen] = useState(false);
+// A processing hint only requests a fresh status check. The server still
+// decides whether the document is readable in the selected workspace.
+function useOpenDocument(doc: Doc) {
   const navigate = useNavigate();
+  return () => navigate(`/memory/docs/${doc.id}/view`, {
+    state: { checkProcessing: doc.status === "processing" || doc.status === "failed" },
+  });
+}
+
+function DocMenu({ doc, onRemove, onDownload, onRetry }: { doc: Doc; onRemove: () => void; onDownload: () => void; onRetry?: () => void }) {
+  const [open, setOpen] = useState(false);
+  const openDocument = useOpenDocument(doc);
   const ref = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const actionsRef = useRef<HTMLDivElement>(null);
+
+  const closeActions = (group = actionsRef.current) => {
+    // A delayed clipboard result must not close a reopened menu or undo Tab.
+    if (!group || group !== actionsRef.current) return;
+    if (group.contains(document.activeElement)) triggerRef.current?.focus();
+    setOpen(false);
+  };
+  const copyId = async () => {
+    const group = actionsRef.current;
+    try {
+      await copyText(doc.id);
+      closeActions(group);
+    } catch {
+      useToastStore.getState().add("Document ID could not be copied.", "error");
+    }
+  };
 
   useEffect(() => {
     const h = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false); };
@@ -364,74 +454,73 @@ function DocMenu({ doc, onRemove, onDownload, onRetry }: { doc: Doc; onRemove: (
 
   return (
     <div ref={ref} className="relative" onClick={(e) => e.stopPropagation()} onKeyDown={(event) => { if (event.key === "Escape") { setOpen(false); triggerRef.current?.focus(); } }}>
-      <button ref={triggerRef} type="button" aria-label={`Open actions for ${doc.name}`} aria-expanded={open} onClick={() => setOpen((o) => !o)} className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-inset)] hover:text-[var(--text-default)]">
+      <button ref={triggerRef} data-document-trigger={doc.id} type="button" aria-label={`Open actions for ${doc.name}`} aria-expanded={open} onClick={() => setOpen((o) => !o)} className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-inset)] hover:text-[var(--text-default)]">
         <MoreHorizontal size={16} strokeWidth={1.8} />
       </button>
-      <AnimatePresence>
-        {open && (
-          <motion.div role="group" aria-label={`Actions for ${doc.name}`} initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 4 }} transition={{ duration: 0.1 }}
-            className="absolute right-0 top-full z-50 mt-1 min-w-[160px] overflow-hidden rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] shadow-[0_8px_24px_rgba(0,0,0,0.08)]">
-            {[
-              { label: "Open", icon: FileText, action: () => { navigate(`/memory/docs/${doc.id}/view`); setOpen(false); } },
-              { label: "Download original", icon: Download, action: () => { onDownload(); setOpen(false); } },
-              ...(isDesktop()&&doc.status==='failed'?[{label:'Retry processing',icon:RefreshCw,action:()=>{onRetry();setOpen(false);}}]:[]),
-              { label: "Copy doc ID", icon: Copy, action: () => { void copyText(doc.id).then(()=>setOpen(false)).catch(()=>useToastStore.getState().add('Document ID could not be copied.', 'error')); } },
-            ].map(({ label, icon: Icon, action }) => (
-              <button key={label} type="button" onClick={action} className="flex w-full items-center gap-3 px-4 py-2.5 font-sans text-[13px] text-[var(--text-default)] hover:bg-[var(--bg-inset)]">
-                <Icon size={14} strokeWidth={1.7} className="text-[var(--text-muted)]" /> {label}
-              </button>
-            ))}
-            <div className="h-px bg-[var(--border-soft)]" />
-            <button type="button" onClick={() => { onRemove(); setOpen(false); }} className="flex w-full items-center gap-3 px-4 py-2.5 font-sans text-[13px] text-[#C84A4A] hover:bg-[rgba(200,74,74,0.04)]">
-              <X size={14} strokeWidth={1.7} /> Remove from memory
+      {open && (
+        <div ref={actionsRef} role="group" aria-label={`Actions for ${doc.name}`}
+          className="absolute right-0 top-full z-50 mt-1 min-w-[160px] overflow-hidden rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] shadow-[0_8px_24px_rgba(0,0,0,0.08)]">
+          {[
+            { label: "Open", icon: FileText, action: () => { openDocument(); setOpen(false); } },
+            { label: "Download original", icon: Download, action: () => { closeActions(); onDownload(); } },
+            ...(onRetry && doc.status === "failed" ? [
+              { label: "Retry processing", icon: RefreshCw, action: () => { closeActions(); onRetry(); } }
+            ] : []),
+            { label: "Copy doc ID", icon: Copy, action: () => void copyId() },
+          ].map(({ label, icon: Icon, action }) => (
+            <button key={label} type="button" onClick={action} className="flex w-full items-center gap-3 px-4 py-2.5 font-sans text-[13px] text-[var(--text-default)] hover:bg-[var(--bg-inset)]">
+              <Icon size={14} strokeWidth={1.7} className="text-[var(--text-muted)]" /> {label}
             </button>
-          </motion.div>
-        )}
-      </AnimatePresence>
+          ))}
+          <div className="h-px bg-[var(--border-soft)]" />
+          <button type="button" onClick={() => { triggerRef.current?.focus(); setOpen(false); onRemove(); }} className="flex w-full items-center gap-3 px-4 py-2.5 font-sans text-[13px] text-[var(--red-text)] hover:bg-[rgba(200,74,74,0.04)]">
+            <X size={14} strokeWidth={1.7} /> Remove from memory
+          </button>
+        </div>
+      )}
     </div>
   );
 }
 
 // ─── Doc Card ─────────────────────────────────────────────────────────────────
 
-function DocCard({ doc, onRemove, onDownload, onRetry }: { doc: Doc; onRemove: (id: string) => Promise<void>; onDownload: (doc: Doc) => Promise<void>; onRetry:(id:string)=>Promise<void> }) {
-  const navigate = useNavigate();
+function DocCard({ doc, onRemove, onDownload, onRetry }: { doc: Doc; onRemove: (id: string) => Promise<void>; onDownload: (doc: Doc) => Promise<void>; onRetry?: (id: string) => Promise<void> }) {
+  const openDocument = useOpenDocument(doc);
+  const reduceMotion = useMotionPreference();
   const [showConfirm, setShowConfirm] = useState(false);
   const [removing, setRemoving] = useState(false);
   const [removeError, setRemoveError] = useState<string | null>(null);
   const closeRemoveDialog = () => { if (!removing) setShowConfirm(false); };
   const removeDialogRef = useAccessibleDialog<HTMLDivElement>(closeRemoveDialog, removing, showConfirm);
-  const indexed = doc.status === "ready";
 
   return (
     <>
       <motion.div
-        layout
-        initial={{ opacity: 0, y: 8 }}
+        layout={!reduceMotion}
+        initial={reduceMotion ? false : { opacity: 0, y: 8 }}
         animate={{ opacity: 1, y: 0 }}
-        exit={{ opacity: 0, scale: 0.97 }}
-        transition={{ duration: 0.18 }}
-        className="group cursor-pointer rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] p-5 transition-all duration-150 hover:-translate-y-px hover:border-[#D4CABA] hover:shadow-[0_4px_16px_rgba(0,0,0,0.04)]"
-        onClick={() => navigate(`/memory/docs/${doc.id}/view`)}
+        exit={reduceMotion ? undefined : { opacity: 0, scale: 0.97 }}
+        transition={{ duration: reduceMotion ? 0 : 0.18 }}
+        className="group cursor-pointer rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] p-5 motion-safe:transition-all motion-safe:duration-150 motion-safe:hover:-translate-y-px hover:border-[#D4CABA] hover:shadow-[0_4px_16px_rgba(0,0,0,0.04)]"
+        onClick={openDocument}
       >
-        <div className="flex items-start gap-4">
+        <div className="grid grid-cols-1 items-start gap-3 sm:grid-cols-[auto_minmax(0,1fr)_auto] sm:gap-4">
           {/* Icon */}
-          <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-lg bg-[rgba(200,74,31,0.08)]">
+          <div className="hidden h-10 w-10 items-center justify-center rounded-lg bg-[rgba(200,74,31,0.08)] sm:flex">
             <FileText size={20} strokeWidth={1.7} className="text-[var(--terracotta-text)]" />
           </div>
 
           {/* Content */}
-          <div className="min-w-0 flex-1">
+          <div className="row-start-2 min-w-0 [overflow-wrap:anywhere] sm:col-start-2 sm:row-start-1">
             <p className="font-sans text-[15px] font-medium text-[var(--text-default)]">{doc.name}</p>
-            <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10px] text-[var(--text-muted)]">
-              <span>{doc.fileName ?? doc.name}</span>
-              <span>·</span>
+            <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+              {doc.fileName && doc.fileName !== doc.name && <span className="min-w-0">{doc.fileName}</span>}
               <span>{doc.uploadedAt}</span>
             </div>
-            <p className="mt-2 line-clamp-2 font-sans text-[12px] leading-relaxed text-[var(--text-default)]">{doc.excerpt}</p>
+            <p className="mt-2 line-clamp-3 font-sans text-[12px] leading-relaxed text-[var(--text-default)] sm:line-clamp-2">{doc.excerpt}</p>
             <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[10px] text-[var(--text-muted)]">
               <span>{doc.size}</span>
-              {doc.pages > 0 && <><span>·</span><span>{doc.pages} pages</span></>}
+              {doc.pages !== undefined && doc.pages > 0 && <><span>·</span><span>{doc.pages} {doc.pages === 1 ? "page" : "pages"}</span></>}
               <span>·</span>
               <span className="flex items-center gap-1">
                 <Avatar seed={doc.uploadedBy} size={14} name={doc.uploadedBy} />
@@ -440,61 +529,56 @@ function DocCard({ doc, onRemove, onDownload, onRetry }: { doc: Doc; onRemove: (
             </div>
           </div>
 
-          {/* Right column */}
-          <div className="flex flex-col items-end gap-2 flex-shrink-0" onClick={(e) => e.stopPropagation()}>
+          {/* Keep the status and menu above the title on narrow screens. */}
+          <div className="row-start-1 flex items-center justify-between gap-2 sm:col-start-3 sm:flex-col sm:items-end" onClick={(e) => e.stopPropagation()}>
             {/* Status */}
             {doc.status === "processing" ? (
               <div className="flex items-center gap-1.5 rounded-full bg-[rgba(229,166,99,0.1)] px-2.5 py-1">
-                <motion.span className="h-1.5 w-1.5 rounded-full bg-[#E5A663]" animate={{ opacity: [0.5, 1, 0.5] }} transition={{ duration: 1.2, repeat: Infinity }} />
-                <span className="font-mono text-[9px] uppercase tracking-[0.12em] text-[#E5A663]">Processing</span>
+                <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-[#E5A663] motion-safe:animate-pulse" />
+                <span className="font-mono text-[9px] uppercase tracking-[0.12em] text-[var(--amber-text)]">Processing</span>
               </div>
             ) : doc.status === "partial" ? (
-              <span title="Extracted content is available. Some processing, such as semantic indexing, is unavailable or incomplete." className="rounded-full bg-[rgba(200,74,31,0.08)] px-2.5 py-1 font-mono text-[9px] uppercase tracking-[0.12em] text-[var(--terracotta-text)]">Partially processed</span>
+              <span title="Text extraction or semantic indexing may be incomplete." className="rounded-full bg-[rgba(200,74,31,0.08)] px-2.5 py-1 font-mono text-[9px] uppercase tracking-[0.12em] text-[var(--terracotta-text)]">Partially processed</span>
             ) : doc.status === "failed" ? (
               <span className="rounded-full bg-[rgba(200,74,31,0.08)] px-2.5 py-1 font-mono text-[9px] uppercase tracking-[0.12em] text-[var(--terracotta-text)]">Failed</span>
             ) : (
               <span className="rounded-full bg-[rgba(42,157,143,0.08)] px-2.5 py-1 font-mono text-[9px] uppercase tracking-[0.12em] text-[var(--teal-text)]">Ready</span>
             )}
-            {/* Socrates indexed */}
-            {indexed && (
-              <div title="Indexed by Socrates" className="flex items-center gap-1 text-[var(--terracotta-text)] opacity-80 hover:opacity-100">
-                <Sparkles size={12} strokeWidth={1.8} />
-              </div>
-            )}
             {/* Menu */}
-            <DocMenu doc={doc} onRemove={() => { setRemoveError(null); setShowConfirm(true); }} onDownload={() => { void onDownload(doc); }} onRetry={()=>{void onRetry(doc.id);}} />
+            <DocMenu doc={doc} onRemove={() => { setRemoveError(null); setShowConfirm(true); }} onDownload={() => { void onDownload(doc); }} onRetry={onRetry && (() => void onRetry(doc.id))} />
           </div>
         </div>
       </motion.div>
 
       {/* Remove confirmation */}
-      <AnimatePresence>
-        {showConfirm && (
-          <div className="fixed inset-0 z-[500] flex items-center justify-center">
-            <div className="absolute inset-0 bg-[#1A1714]/40" onClick={closeRemoveDialog} />
-            <motion.div ref={removeDialogRef} role="alertdialog" aria-modal="true" aria-labelledby={`remove-document-${doc.id}-title`} aria-describedby={`remove-document-${doc.id}-description`} tabIndex={-1} initial={{ opacity: 0, scale: 0.97 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0 }} className="relative z-10 w-full max-w-[400px] rounded-2xl bg-[var(--bg-card)] p-8 shadow-[0_24px_64px_rgba(0,0,0,0.12)]">
-              <h2 id={`remove-document-${doc.id}-title`} className="font-mono text-[11px] uppercase tracking-[0.18em] text-[var(--terracotta-text)]">Remove Document</h2>
-              <p id={`remove-document-${doc.id}-description`} className="mt-3 font-sans text-[14px] leading-relaxed text-[var(--text-default)]">
-                Remove <strong>{doc.name}</strong> from project memory? Socrates will no longer be able to reference it.
-              </p>
-              {removeError ? <p role="alert" className="mt-3 font-sans text-[12px] text-[var(--terracotta-text)]">{removeError}</p> : null}
-              <div className="mt-6 flex items-center justify-end gap-3">
-                <button data-dialog-initial-focus type="button" disabled={removing} onClick={() => setShowConfirm(false)} className="font-mono text-[11px] uppercase tracking-[0.14em] text-[var(--text-muted)] hover:text-[var(--text-default)] disabled:opacity-50">Cancel</button>
-                <button type="button" disabled={removing} onClick={() => {
-                  setRemoving(true);
-                  setRemoveError(null);
-                  void onRemove(doc.id)
-                    .then(() => setShowConfirm(false))
-                    .catch((error) => setRemoveError(error instanceof Error ? error.message : "Could not remove this document."))
-                    .finally(() => setRemoving(false));
-                }} className="rounded-full bg-[#C84A4A] px-5 py-2.5 font-mono text-[11px] uppercase tracking-[0.14em] text-white hover:opacity-90 disabled:opacity-60">
-                  {removing ? "Removing…" : "Remove"}
-                </button>
-              </div>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
+      {showConfirm && createPortal(
+        <div className="fixed inset-0 z-[800] flex items-center justify-center p-3">
+          <div className="absolute inset-0 bg-[#1A1714]/40" onClick={closeRemoveDialog} />
+          <motion.div ref={removeDialogRef} role="alertdialog" aria-modal="true" aria-labelledby={`remove-document-${doc.id}-title`} aria-describedby={`remove-document-${doc.id}-description`} tabIndex={-1} initial={reduceMotion ? false : { opacity: 0, scale: 0.97 }}
+            animate={{ opacity: 1, scale: 1 }} exit={reduceMotion ? undefined : { opacity: 0 }}
+            transition={reduceMotion ? { duration: 0 } : undefined} className="relative z-10 max-h-full w-full max-w-[400px] overflow-y-auto overscroll-contain rounded-2xl bg-[var(--bg-card)] p-5 [overflow-wrap:anywhere] sm:p-8 shadow-[0_24px_64px_rgba(0,0,0,0.12)]">
+            <h2 id={`remove-document-${doc.id}-title`} className="font-mono text-[11px] uppercase tracking-[0.18em] text-[var(--terracotta-text)]">Remove Document</h2>
+            <p id={`remove-document-${doc.id}-description`} className="mt-3 font-sans text-[14px] leading-relaxed text-[var(--text-default)]">
+              Remove <strong>{doc.name}</strong> from project memory? Socrates will no longer be able to reference it.
+            </p>
+            {removeError ? <p role="alert" className="mt-3 font-sans text-[12px] text-[var(--terracotta-text)]">{removeError}</p> : null}
+            <div className="sticky -bottom-5 mt-6 flex flex-wrap items-center justify-end gap-3 bg-[var(--bg-card)] py-2 sm:-bottom-8">
+              <button data-dialog-initial-focus type="button" disabled={removing} onClick={() => setShowConfirm(false)} className="min-h-9 font-mono text-[11px] uppercase tracking-[0.14em] text-[var(--text-muted)] hover:text-[var(--text-default)] disabled:opacity-50">Cancel</button>
+              <button type="button" disabled={removing} onClick={() => {
+                setRemoving(true);
+                setRemoveError(null);
+                void onRemove(doc.id)
+                  .then(() => setShowConfirm(false))
+                  .catch((error) => setRemoveError(error instanceof Error ? error.message : "Could not remove this document."))
+                  .finally(() => setRemoving(false));
+              }} className="rounded-full bg-[#9F3333] px-5 py-2.5 font-mono text-[11px] uppercase tracking-[0.14em] text-white hover:opacity-90 disabled:opacity-60">
+                {removing ? "Removing…" : "Remove"}
+              </button>
+            </div>
+          </motion.div>
+        </div>,
+        document.body,
+      )}
     </>
   );
 }
@@ -535,7 +619,7 @@ function CommunicationsPanel({
   if (loading) {
     return (
       <div className="flex flex-col items-center gap-3 py-10">
-        <RefreshCw size={22} strokeWidth={1.6} className="animate-spin text-[var(--terracotta-text)]" />
+        <RefreshCw size={22} strokeWidth={1.6} className="motion-safe:animate-spin text-[var(--terracotta-text)]" />
         <p className="font-sans text-[13px] text-[var(--text-muted)]">Loading communications…</p>
       </div>
     );
@@ -565,7 +649,7 @@ function CommunicationsPanel({
                 disabled={connecting}
                 className="flex flex-shrink-0 items-center gap-2 rounded-full bg-[#C84A1F] px-4 py-2 font-mono text-[10px] uppercase tracking-[0.12em] text-white hover:opacity-90 disabled:opacity-60"
               >
-                {connecting ? <RefreshCw size={11} className="animate-spin" /> : null}
+                {connecting ? <RefreshCw size={11} className="motion-safe:animate-spin" /> : null}
                 {connecting ? "Connecting…" : "Connect Slack →"}
               </button>
             ) : (
@@ -689,18 +773,57 @@ function CommunicationsPanel({
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
 export function MemoryPage() {
-  const { activeProject } = useAuth();
-  return <MemoryWorkspace key={activeProject?.id ?? "no-project"}/>;
+  const { activeProject, user } = useAuth();
+  return <MemoryWorkspace key={JSON.stringify([user?.id, activeProject?.id, activeProject?.projectRole])}/>;
+}
+
+function memorySourceState<T>(value: OperationalState<T>, loading: boolean, partial = false): MemorySourceState {
+  if (loading) return "loading";
+  if (value.state === "forbidden") return "denied";
+  if (!("data" in value)) return "unavailable";
+  return partial ? "partial" : "ready";
+}
+
+function documentState(rows: Doc[]): OperationalState<Doc[]> {
+  return { state: rows.length ? "ready" : "empty", data: rows, receivedAt: new Date().toISOString() };
+}
+
+function appendDocuments(current: Doc[], incoming: Doc[]) {
+  const ids = new Set(current.map(row => row.id));
+  return [...current, ...incoming.filter(row => !ids.has(row.id))];
 }
 
 function MemoryWorkspace() {
+  const reduceMotion = useMotionPreference();
   const navigate = useNavigate();
-  const { activeProject, projects, selectProject } = useAuth();
+  const { activeProject, projects, selectProject, workspaceBusy } = useAuth();
   const projectId = activeProject?.id;
+  // Only the manager role guarantees shared access to the reprocess route.
+  // The server rechecks the current grant when the action is submitted.
+  const canRetry = activeProject?.projectRole === "manager" || (isDesktop() && activeProject?.projectRole !== "client");
+  const retryAdvice = canRetry
+    ? "Open the document menu and choose Retry processing."
+    : "Ask a project manager to retry processing.";
+  const [switchError, setSwitchError] = useState<string | null>(null);
+  const [switchingProject, setSwitchingProject] = useState(false);
+  const chooseProject = async (nextId: string) => {
+    if (switchingProject || workspaceBusy || nextId === projectId) return;
+    setSwitchError(null);
+    setSwitchingProject(true);
+    try {
+      const selected = await selectProject(nextId);
+      if (!selected || selected.id !== nextId) throw new Error("The selected workspace is unavailable.");
+      // Drop any previous project's cited identifiers when changing scope.
+      navigate(selected.projectRole === "client" ? "/client-workspace" : "/memory", {replace:true});
+    } catch (caught) {
+      setSwitchError(caught instanceof Error ? caught.message : "The workspace could not be opened. Try again.");
+    } finally { setSwitchingProject(false); }
+  };
   const searchRef = useRef<HTMLInputElement>(null);
-  const [docs, setDocs] = useState<Doc[]>([]);
+  const sourceListButton = useRef<HTMLButtonElement>(null);
   const [docsLoading, setDocsLoading] = useState(true);
   const [docsState, setDocsState] = useState<OperationalState<Doc[]>>({ state: "loading" });
+  const docs = "data" in docsState ? docsState.data : [];
   const [connectors, setConnectors] = useState<CommunicationConnector[]>([]);
   const [slackReadiness, setSlackReadiness] = useState<CommunicationConnectorReadiness | null>(null);
   const [threads, setThreads] = useState<CommunicationThreadSummary[]>([]);
@@ -711,80 +834,180 @@ function MemoryWorkspace() {
   const [searchQuery, setSearchQuery] = useState("");
   const [searchFocused, setSearchFocused] = useState(false);
   const [params, setParams] = useSearchParams();
-  const sourceView = params.get("view") === "sources" || params.has("thread") || params.has("message") || params.has("file") || params.has("section");
+  const sectionKey = params.get("section");
+  const revisionId = params.get("revision");
+  const addingEvidence = useLocation().state?.addEvidenceTo === projectId && Boolean(projectId);
+  const [latestUpload, setLatestUpload] = useState<string | null>(null);
+  const uploaded = docs.find(doc => doc.id === latestUpload);
+  const followUpload = useRef<string | null>(null);
+  const openUpload = useRef<HTMLAnchorElement>(null);
+  const uploadStatus = useRef<HTMLParagraphElement>(null);
+  useLayoutEffect(() => {
+    if (!followUpload.current) return;
+    const id = followUpload.current;
+    followUpload.current = null;
+    if (uploaded?.id !== id || document.activeElement !== document.body) return;
+    const target = openUpload.current ?? uploadStatus.current;
+    target?.focus({preventScroll:true});
+    target?.scrollIntoView?.({block:"nearest", inline:"nearest"});
+  }, [uploaded]);
+  const sourceView = addingEvidence || params.get("view") === "sources" || params.has("thread") || params.has("message") || params.has("file") || params.has("section");
   const selectView = (sources: boolean) => {
     const next = new URLSearchParams(params);
-    if (sources) next.set("view","sources"); else { next.delete("view"); next.delete("thread"); next.delete("message"); next.delete("file"); next.delete("section"); }
+    next.delete("section");
+    next.delete("revision");
+    if (sources) next.set("view","sources"); else { next.delete("view"); next.delete("thread"); next.delete("message"); next.delete("file"); }
     setParams(next, {replace:true});
   };
   const { toastState, showToast, dismissToast } = useToast();
   const [nextDocumentPage, setNextDocumentPage] = useState(2);
   const [hasMoreDocuments, setHasMoreDocuments] = useState(false);
   const [loadingMoreDocuments, setLoadingMoreDocuments] = useState(false);
-  const activeProjectRef = useRef(projectId);
-  const retryingDocuments=useRef(new Set<string>());
-  activeProjectRef.current = projectId;
-  const processingKey=JSON.stringify(docs.filter(doc=>doc.status==='processing').map(doc=>doc.id).sort());
-  const toastRef=useRef(showToast);toastRef.current=showToast;
-  useEffect(()=>{
-    if(!isDesktop()||!projectId)return;
-    const ids:string[]=JSON.parse(processingKey);if(!ids.length)return;
-    const controller=new AbortController();let timer:ReturnType<typeof setTimeout>,attempts=0,cursor=0;
-    const poll=async()=>{
-      try{
-        const batch=ids.slice(cursor,cursor+4);cursor=(cursor+batch.length)%ids.length;
-        const rows=await Promise.all(batch.map(id=>getDocumentStatus(projectId,id,AbortSignal.any([controller.signal,AbortSignal.timeout(10000)]))));
-        if(controller.signal.aborted||activeProjectRef.current!==projectId)return;
-        const byId=new Map(rows.map(row=>[row.id,row]));
-        const reconcile=(prior:Doc[])=>prior.map(doc=>byId.get(doc.id)??doc);
-        setDocs(reconcile);
-        setDocsState(prior=>prior.state==='ready'||prior.state==='empty'?{...prior,data:reconcile(prior.data)}:prior);
-        if(++attempts<60)timer=setTimeout(()=>void poll(),2000);
-        else toastRef.current('Document processing is taking longer than expected. Reload Memory to check its latest status.','terracotta');
-      }catch{
-        if(!controller.signal.aborted)toastRef.current('Document status could not be refreshed. Your uploaded file is retained; reload Memory to retry.','terracotta');
-      }
-    };
-    timer=setTimeout(()=>void poll(),2000);
-    return()=>{controller.abort();clearTimeout(timer);};
-  },[projectId,processingKey]);
-  const loadMoreDocuments = async () => {
-    if (!projectId || loadingMoreDocuments) return;
-    setLoadingMoreDocuments(true);
-    try {
-      const rows = await getDocs(projectId, nextDocumentPage);
-      if (activeProjectRef.current !== projectId) return;
-      setDocs((current) => [...current, ...rows.filter((row) => !current.some((item) => item.id === row.id))]);
-      setNextDocumentPage((page) => page + 1);
-      setHasMoreDocuments(rows.length === 25);
-    } catch (error) { if (activeProjectRef.current === projectId) showToast(error instanceof Error ? error.message : "Could not load more documents", "terracotta"); }
-    finally { if (activeProjectRef.current === projectId) setLoadingMoreDocuments(false); }
+  const retryingDocuments = useRef(new Set<string>());
+  const documentEpoch = useRef(0);
+  const withdrawn = useRef(new Set<string>());
+  const pageRequest = useRef<AbortController | null>(null);
+  const [reload, setReload] = useState(0);
+  const [unavailable, setUnavailable] = useState(false);
+  const [staleStatus, setStaleStatus] = useState<string[]>([]);
+  const [statusAttempt, setStatusAttempt] = useState(0);
+  const [listWarning, setListWarning] = useState(false);
+  const sourceCards = useRef<HTMLDivElement>(null);
+  const moveFocus = useRef<string | null>(null);
+  const blocked = docsState.state === "forbidden";
+  const retryList = () => setReload(n => n + 1);
+  const updateRows = (update: (rows: Doc[]) => Doc[]) => {
+    setDocsState(state => "data" in state ? documentState(update(state.data)) : state);
   };
-
-  // Load documents
-  useEffect(() => {
-    if (!projectId) {
-      setDocs([]);
-      setDocsLoading(false);
+  const onReadDenied = (error: unknown, id?: string) => {
+    clearApiReadCache();
+    if (id && !projectDenied(error)) {
+      // A list or a status refresh that began earlier cannot restore a withdrawn record.
+      withdrawn.current.add(id);
+      setUnavailable(true);
+      setLatestUpload(previous => previous === id ? null : previous);
+      updateRows(rows => rows.filter(row => row.id !== id));
+      setStaleStatus(ids => ids.filter(key => key !== id));
       return;
     }
-    let cancelled = false;
-    setNextDocumentPage(2); setHasMoreDocuments(false); setLoadingMoreDocuments(false);
-    setDocs([]);
+    documentEpoch.current++;
+    pageRequest.current?.abort();
+    dismissToast();
+    setLatestUpload(null);
+    setStaleStatus([]);
+    setSearchQuery("");
+    setHasMoreDocuments(false);
+    setLoadingMoreDocuments(false);
+    setListWarning(false);
+    setUnavailable(false);
+    setDocsLoading(false);
+    setDocsState({ state: "forbidden", error: {
+      status: null, code: "document_access_changed", message: "Document access changed. Retry to check this workspace.",
+    } });
+  };
+
+  // A document may disappear while others in the same batch are still processing.
+  // Check each result separately and keep polling the other pending records.
+  const pending = useRef<string[]>([]);
+  pending.current = docs.filter(doc => doc.status === "processing" && !staleStatus.includes(doc.id)).map(doc => doc.id);
+  const hasPending = pending.current.length > 0;
+  useEffect(() => {
+    if (!projectId || !hasPending) return;
+    const controller = new AbortController();
+    const epoch = documentEpoch.current;
+    const current = () => !controller.signal.aborted && epoch === documentEpoch.current;
+    let timer: ReturnType<typeof setTimeout>;
+    let attempts = 0, cursor = 0;
+    const poll = async () => {
+      if (!current()) return;
+      const ids = pending.current;
+      if (!ids.length) return;
+      if (cursor >= ids.length) cursor = 0;
+      const batch = ids.slice(cursor, cursor + 4);
+      cursor = (cursor + batch.length) % ids.length;
+      await Promise.all(batch.map(async id => {
+        try {
+          const row = await getDocumentStatus(projectId, id, AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]));
+          if (!current() || withdrawn.current.has(id)) return;
+          if (row.id !== id) throw new Error("Document mismatch");
+          updateRows(rows => rows.map(doc => doc.id === id && doc.status === "processing" ? row : doc));
+        } catch (error) {
+          if (!current() || withdrawn.current.has(id)) return;
+          if (deniedRead(error)) onReadDenied(error, id);
+          else setStaleStatus(previous => [...new Set([...previous, id])]);
+        }
+      }));
+      if (!current()) return;
+      if (++attempts < 60) timer = setTimeout(() => void poll(), 2000);
+      else setStaleStatus(previous => [...new Set([...previous, ...pending.current])]);
+    };
+    timer = setTimeout(() => void poll(), statusAttempt ? 0 : 2000);
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [projectId, hasPending, statusAttempt, reload]);
+
+  const loadMoreDocuments = async () => {
+    if (!projectId || loadingMoreDocuments || pageRequest.current || blocked) return;
+    const controller = new AbortController();
+    pageRequest.current = controller;
+    setLoadingMoreDocuments(true);
+    try {
+      const { rows, hasMore } = await getDocumentPage(projectId, nextDocumentPage, controller.signal);
+      if (controller.signal.aborted) return;
+      const allowed = rows.filter(row => !withdrawn.current.has(row.id));
+      updateRows(current => appendDocuments(current, allowed));
+      setNextDocumentPage(page => page + 1);
+      setHasMoreDocuments(hasMore);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (deniedRead(error)) onReadDenied(error);
+      else showToast("Could not load more documents. Try again.", "terracotta");
+    } finally {
+      if (pageRequest.current === controller) {
+        pageRequest.current = null;
+        setLoadingMoreDocuments(false);
+      }
+    }
+  };
+
+  // Identity and membership changes remount this workspace. Explicit retries
+  // start a fresh page and invalidate every read from the previous list.
+  useEffect(() => {
+    if (!projectId) { setDocsLoading(false); return; }
+    const controller = new AbortController();
+    pageRequest.current = controller;
+    withdrawn.current.clear();
+    setUnavailable(false);
+    setStaleStatus([]);
+    setListWarning(false);
+    setNextDocumentPage(2);
+    setHasMoreDocuments(false);
+    setLoadingMoreDocuments(false);
     setDocsState({ state: "loading" });
     setDocsLoading(true);
-    loadOperationalState(() => getDocs(projectId), (rows) => rows.length === 0)
-      .then((state) => {
-        if (cancelled) return;
-        setDocsState(state);
-        if (state.state === "ready" || state.state === "empty") {
-          setDocs(state.data);
-          setHasMoreDocuments(state.data.length === 25);
-        }
-      })
-      .finally(() => { if (!cancelled) setDocsLoading(false); });
-    return () => { cancelled = true; };
-  }, [projectId]);
+    void getDocumentPage(projectId, 1, controller.signal).then(({ rows, hasMore }) => {
+      if (controller.signal.aborted) return;
+      const allowed = rows.filter(row => !withdrawn.current.has(row.id));
+      // Upload acknowledgements and newer processing statuses take precedence
+      // over the snapshot from an earlier first-page request.
+      setDocsState(state => documentState(appendDocuments("data" in state ? state.data : [], allowed)));
+      setHasMoreDocuments(hasMore);
+    }).catch(error => {
+      if (controller.signal.aborted) return;
+      if (deniedRead(error)) { onReadDenied(error); return; }
+      setListWarning(true);
+      setDocsState(state => "data" in state ? state : operationalError(error));
+    }).finally(() => {
+      if (pageRequest.current === controller) {
+        pageRequest.current = null;
+        setDocsLoading(false);
+      }
+    });
+    return () => {
+      documentEpoch.current++;
+      pageRequest.current?.abort();
+      pageRequest.current = null;
+    };
+  }, [projectId, reload]);
 
   // Load communications (connectors + recent threads)
   useEffect(() => {
@@ -828,63 +1051,118 @@ function MemoryWorkspace() {
   // CMD+K focus
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === "k") { e.preventDefault(); (searchRef.current ?? document.querySelector<HTMLInputElement>(".branch-search input"))?.focus(); }
+      if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "k") return;
+      e.preventDefault();
+      if (document.querySelector('[aria-modal="true"], dialog[open]')) return;
+      (searchRef.current ?? document.querySelector<HTMLInputElement>(".branch-search input"))?.focus();
     };
     document.addEventListener("keydown", h);
     return () => document.removeEventListener("keydown", h);
   }, []);
 
   const handleSearchKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (document.querySelector('[aria-modal="true"], dialog[open]')) return;
     if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229 && searchQuery.trim()) {
-      navigate(`/socrates?prefill=${encodeURIComponent(searchQuery.trim())}`);
+      e.preventDefault();
+      const error = suggestQuestion(projectId, searchQuery.trim(), "All");
+      if (error) showToast(error, "terracotta");
+      else navigate("/chat");
     }
   };
 
-  const handleUploaded = (newDoc: Doc) => {
-    setDocs((prev) => [newDoc, ...prev.filter((d) => d.id !== newDoc.id)]);
-    setDocsState((previous) => {
-      const priorRows = previous.state === "ready" || previous.state === "empty" ? previous.data : [];
-      return {
-        state: "ready",
-        data: [newDoc, ...priorRows.filter((doc) => doc.id !== newDoc.id)],
-        receivedAt: new Date().toISOString(),
-      };
-    });
+  const handleUploaded = (newDoc: Doc, follow: boolean) => {
+    if (withdrawn.current.has(newDoc.id) || blocked) return;
+    followUpload.current = follow ? newDoc.id : null;
+    setLatestUpload(newDoc.id);
+    setDocsState(state => state.state === "forbidden" ? state :
+      documentState([newDoc, ...("data" in state ? state.data.filter(doc => doc.id !== newDoc.id) : [])]));
   };
 
-  const handleRetryDoc=async(documentId:string)=>{
-    if(!projectId)return;
-    const key=projectId+':'+documentId;if(retryingDocuments.current.has(key))return;
-    retryingDocuments.current.add(key);
-    try{
-      await retryDocumentProcessing(projectId,documentId);
-      const updated=await getDocumentStatus(projectId,documentId);
-      if(activeProjectRef.current!==projectId)return;
-      setDocs(prior=>prior.map(doc=>doc.id===documentId?updated:doc));
-      setDocsState(prior=>prior.state==='ready'||prior.state==='empty'?{...prior,data:prior.data.map(doc=>doc.id===documentId?updated:doc)}:prior);
-      showToast('Document processing retry confirmed.');
-    }catch(error){if(activeProjectRef.current===projectId)showToast(error instanceof Error?error.message:'Retry could not be confirmed. Reload before trying again.','terracotta');}
-    finally{retryingDocuments.current.delete(key);}
+  const handleRetryDoc = async (id: string) => {
+    if (!canRetry || !projectId || retryingDocuments.current.has(id)) return;
+    const epoch = documentEpoch.current;
+    retryingDocuments.current.add(id);
+    dismissToast();
+    try {
+      await retryDocumentProcessing(projectId, id);
+      if (epoch !== documentEpoch.current) return;
+      const row = await getDocumentStatus(projectId, id);
+      if (epoch !== documentEpoch.current || withdrawn.current.has(id)) return;
+      if (row.id !== id) throw new Error("Document mismatch");
+      updateRows(rows => rows.map(doc => doc.id === id ? row : doc));
+      if (row.status === "failed") showToast(`Processing failed again. ${retryAdvice}`, "terracotta");
+      else showToast("Document processing retry confirmed.");
+    } catch (error) {
+      if (epoch !== documentEpoch.current) return;
+      if (deniedRead(error)) onReadDenied(error, id);
+      else showToast("Retry could not be confirmed. Reload before trying again.", "terracotta");
+    } finally { retryingDocuments.current.delete(id); }
   };
 
   const handleRemoveDoc = async (docId: string) => {
     if (!projectId) throw new Error("Select a workspace first.");
-    await archiveDocument(projectId, docId);
-    const authoritativeDocs = await getDocs(projectId);
-    setNextDocumentPage(2); setHasMoreDocuments(authoritativeDocs.length === 25);
-    setDocs(authoritativeDocs);
-    const receivedAt = new Date().toISOString();
-    setDocsState(authoritativeDocs.length === 0
-      ? { state: "empty", data: [], receivedAt }
-      : { state: "ready", data: authoritativeDocs, receivedAt });
-    showToast("Document removed from project memory.", "terracotta");
+    const epoch = documentEpoch.current;
+    try {
+      await archiveDocument(projectId, docId);
+    } catch (error) {
+      if (epoch !== documentEpoch.current) return;
+      if (projectDenied(error)) onReadDenied(error);
+      else if (deniedRead(error)) onReadDenied(error, docId);
+      else throw error;
+      return;
+    }
+    if (epoch !== documentEpoch.current) return;
+    const index = docsInAll.findIndex(doc => doc.id === docId);
+    moveFocus.current = docsInAll[index + 1]?.id ?? docsInAll[index - 1]?.id ?? "";
+    withdrawn.current.add(docId);
+    setLatestUpload(previous => previous === docId ? null : previous);
+    updateRows(rows => rows.filter(row => row.id !== docId));
+    setStaleStatus(ids => ids.filter(id => id !== docId));
+    pageRequest.current?.abort();
+    const controller = new AbortController();
+    pageRequest.current = controller;
+    setLoadingMoreDocuments(false);
+    setHasMoreDocuments(false);
+    setDocsLoading(false);
+    showToast("Document removed from project memory.");
+    const previousIds = new Set(docs.map(row => row.id));
+    try {
+      const { rows, hasMore } = await getDocumentPage(projectId, 1, controller.signal);
+      if (controller.signal.aborted) return;
+      const allowed = rows.filter(row => !withdrawn.current.has(row.id));
+      updateRows(current => appendDocuments(current.filter(doc => !previousIds.has(doc.id)), allowed));
+      setNextDocumentPage(2);
+      setHasMoreDocuments(hasMore);
+      setListWarning(false);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (deniedRead(error)) onReadDenied(error);
+      else setListWarning(true);
+    } finally {
+      if (pageRequest.current === controller) pageRequest.current = null;
+    }
   };
+
+  useEffect(() => {
+    if (moveFocus.current === null) return;
+    const next = Array.from(sourceCards.current?.querySelectorAll<HTMLButtonElement>("[data-document-trigger]") ?? []);
+    (next.find(button => button.dataset.documentTrigger === moveFocus.current) ?? next[0] ?? sourceListButton.current)?.focus();
+    moveFocus.current = null;
+  }, [docs]);
 
   const handleDownloadDoc = async (doc: Doc) => {
     if (!projectId) { showToast("Select a workspace first.", "terracotta"); return; }
+    const epoch = documentEpoch.current;
+    const current = () => epoch === documentEpoch.current && !withdrawn.current.has(doc.id);
     try {
-      if(isDesktop()){const result=await saveDesktopDocument(projectId,doc.id);if(!result.cancelled)showToast('Original document saved.');return;}
-      const blob = await getDocFileBlob(projectId, doc.id);
+      if (!doc.currentVersionId) throw new DesktopDocumentUnavailableError();
+      if (isDesktop()) {
+        const result = await saveDesktopDocument(projectId, doc.id, doc.currentVersionId);
+        if (current() && !result.cancelled) showToast("Original document saved.");
+        return;
+      }
+      const blob = await getDocFileBlob(projectId, doc.id, doc.currentVersionId);
+      if (!current()) return;
       const href = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = href;
@@ -893,7 +1171,9 @@ function MemoryWorkspace() {
       URL.revokeObjectURL(href);
       showToast("Download requested. Complete the save dialog to keep the file.");
     } catch (error) {
-      showToast(error instanceof Error ? error.message : "Could not download the original document.", "terracotta");
+      if (!current()) return;
+      if (deniedRead(error)) onReadDenied(error, doc.id);
+      else showToast(error instanceof Error ? error.message : "Could not download the original document.", "terracotta");
     }
   };
 
@@ -923,16 +1203,50 @@ function MemoryWorkspace() {
   };
 
   const filteredDocs = useMemo(() => docs.filter((d) => {
-    if (!searchQuery) return true;
-    const q = searchQuery.toLowerCase();
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return true;
     return [d.name, d.fileName ?? "", d.excerpt, d.uploadedBy].some((s) => s.toLowerCase().includes(q));
   }), [docs, searchQuery]);
 
   const showAll = activeTab === "all";
   const showDocs = activeTab === "source-docs" || showAll;
   const showComms = activeTab === "communications" || showAll;
-  const docsInAll = showAll ? filteredDocs.slice(0, 3) : filteredDocs;
-  const commsCount = connectors.length;
+  const searching = Boolean(searchQuery.trim());
+  const preview = showAll && !searching;
+  const docsInAll = preview ? filteredDocs.slice(0, 3) : filteredDocs;
+  const partial = hasMoreDocuments || docsLoading || listWarning || unavailable;
+  const documentNotice = (
+    <>
+      {unavailable && <p role="status" className="mb-4 text-sm text-[var(--text-default)]">
+        Some documents are no longer available.{" "}
+        <button className="desk-link min-h-9" onClick={retryList}>Check access again</button>
+      </p>}
+      {listWarning && "data" in docsState && <p role="alert" className="mb-4 text-sm">
+        The full list could not be refreshed.{" "}
+        <button className="desk-link min-h-9" onClick={retryList}>Reload documents</button>
+      </p>}
+      {staleStatus.length > 0 && <p role="alert" className="mb-4 text-sm">
+        Document status could not be refreshed. The last known status is shown.{" "}
+        <button className="desk-link min-h-9" onClick={() => { setStaleStatus([]); setStatusAttempt(n => n + 1); }}>Retry document status</button>
+      </p>}
+    </>
+  );
+  // A cleared list after denial or a failed read cannot establish an empty list.
+  const documentCoverage = memorySourceState(docsState, docsLoading, partial);
+  const conversationCoverage = memorySourceState(commsState, commsLoading);
+  const docCount = docsLoading ? "loading" :
+    documentCoverage === "ready" || (documentCoverage === "partial" && docs.length > 0) ? docs.length : "unavailable";
+  const commsCount = commsLoading ? "loading" : conversationCoverage === "ready" ? connectors.length : "unavailable";
+  const counts = {
+    all: docsLoading || commsLoading ? "loading" :
+      typeof docCount === "number" && typeof commsCount === "number" ? docCount + commsCount : "unavailable",
+    "source-docs": docCount,
+    communications: commsCount,
+  };
+  const docSummary = typeof docCount === "number"
+    ? `${docCount} ${docCount === 1 ? "doc" : "docs"}${partial ? " loaded" : ""}` : "Documents unavailable";
+  const commsSummary = typeof commsCount === "number"
+    ? `${commsCount} ${commsCount === 1 ? "connector" : "connectors"}` : "Connectors unavailable";
 
   return (
     <section className="desk-scroll" aria-labelledby="memory-title">
@@ -940,25 +1254,55 @@ function MemoryWorkspace() {
         <header className="desk-head desk-memory-head"><div><h1 id="memory-title">Project Memory</h1><p>Trace each change to the records behind it.</p></div>
           <div className="desk-switch" role="group" aria-label="Memory view">
             <button aria-pressed={!sourceView} onClick={()=>selectView(false)}><GitBranch size={14}/>Branches</button>
-            <button aria-pressed={sourceView} onClick={()=>selectView(true)}><List size={14}/>Source list</button>
+            <button ref={sourceListButton} aria-pressed={sourceView} onClick={()=>selectView(true)}><List size={14}/>Source list</button>
           </div>
         </header>
-        {projects.length > 1 && <label className="desk-project-picker">Project <select aria-label="Choose project" value={projectId || ""} onChange={event=>void selectProject(event.target.value)}>{projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>}
+        {projects.length > 1 && <label className="desk-project-picker">Project
+          <select aria-label="Choose project" disabled={switchingProject || workspaceBusy} value={projectId || ""}
+            onChange={event => void chooseProject(event.target.value)}>
+            {projects.map(p => <option key={p.id} value={p.id}>
+              {p.organizationName && (!isDesktop() || isSharedDesktop()) ? p.name + " · " + p.organizationName : p.name}
+            </option>)}
+          </select>
+        </label>}
+        {(switchingProject || workspaceBusy) && <p role="status">Opening workspace…</p>}
+        {switchError && <p role="alert" className="my-2 text-sm text-[var(--red-text)]">{switchError}</p>}
         {!sourceView && projectId && <>
-          {(docsState.state !== "ready" && docsState.state !== "empty" && docsState.state !== "loading") && <OperationalStateNotice value={docsState}/>}
+          {(docsState.state !== "ready" && docsState.state !== "empty" && docsState.state !== "loading") && <OperationalStateNotice value={docsState} onRetry={retryList}/>}
           {(commsState.state !== "ready" && commsState.state !== "empty" && commsState.state !== "loading") && <OperationalStateNotice value={commsState}/>}
-          <MemoryBranches key={projectId} projectId={projectId} projectName={activeProject?.name || "Project"} documents={docs} threads={threads} loading={docsLoading || commsLoading} onSources={()=>selectView(true)}/>
-          <button className="desk-secondary" type="button" onClick={()=>selectView(true)}><Plus size={14}/>Add documents</button>
+          {documentNotice}
+          <MemoryBranches key={JSON.stringify([projectId, withdrawn.current.size, reload, blocked])}
+            projectId={projectId} projectName={activeProject?.name || "Project"} documents={docs} threads={threads}
+            documentState={documentCoverage} conversationState={conversationCoverage} canRetry={canRetry}
+            onSources={() => selectView(true)} />
+          {!blocked && <button className="desk-secondary" type="button" onClick={()=>selectView(true)}><Plus size={14}/>Add documents</button>}
         </>}
         {sourceView && <div className="desk-sources">
-            <p className="desk-source-count">{docsLoading || commsLoading ? "Loading memory…" : `${docs.length} ${docs.length===1?"doc":"docs"} · ${commsCount} ${commsCount===1?"connector":"connectors"}`}</p>
+            {projectId && sectionKey !== null && <LiveDocSection
+              key={JSON.stringify([projectId, sectionKey, revisionId])}
+              projectId={projectId} sectionKey={sectionKey} revisionId={revisionId}
+              onClose={() => { selectView(true); sourceListButton.current?.focus(); }}
+            />}
+            <p className="desk-source-count">{docsLoading || commsLoading ? "Loading memory…" : `${docSummary} · ${commsSummary}`}</p>
+            {documentNotice}
+            {uploaded && <div className="mb-6 flex flex-wrap items-center justify-between gap-3 border-y border-[var(--desk-rule)] py-4">
+              <p ref={uploadStatus} tabIndex={-1} role="status" className="min-w-0 text-sm [overflow-wrap:anywhere]">
+                {uploaded.name} {uploaded.status === "ready" ? "is ready to read." : uploaded.status === "partial"
+                  ? "is partially processed. Text extraction or semantic indexing may be incomplete." : uploaded.status === "failed"
+                    ? `could not be processed. ${retryAdvice}` : "is processing. Open it now to wait for the text."}
+              </p>
+              {uploaded.status !== "failed" && <Link ref={openUpload} to={`/memory/docs/${encodeURIComponent(uploaded.id)}/view`}
+                state={{ checkProcessing: uploaded.status === "processing" }} className="desk-primary">Open document</Link>}
+            </div>}
             {/* Upload card */}
-            <div className="mb-8 desk-upload">
+            {!blocked && <div className="mb-8 desk-upload">
               <div className="mb-5 flex flex-col items-start gap-3 sm:flex-row sm:justify-between">
                 <div>
-                  <p className="mt-1.5 font-sans text-[18px] font-medium text-[var(--text-default)]">Add project documents</p>
+                  <h2 className="mt-1.5 font-sans text-[18px] font-medium text-[var(--text-default)]">{addingEvidence && !docs.length ? "Add your first document" : "Add project documents"}</h2>
                   <p className="mt-1.5 font-sans text-[13px] leading-relaxed text-[var(--text-muted)]">
-                    Socrates uses evidence from your selected, available project sources.
+                    {addingEvidence && !docs.length
+                      ? "Start with a brief or specification. Open the extracted text, then ask Socrates what the project requires and check its citations."
+                      : "Socrates uses evidence from your selected, available project sources."}
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -967,8 +1311,8 @@ function MemoryWorkspace() {
                   ))}
                 </div>
               </div>
-              <DropZone onUploaded={handleUploaded} showToast={showToast} />
-            </div>
+              <DropZone retryAdvice={retryAdvice} onReadDenied={onReadDenied} onUploaded={handleUploaded} showToast={showToast} focusPicker={addingEvidence && !docs.length} />
+            </div>}
 
             {/* Search bar */}
             <div className="mb-7 flex h-14 items-center gap-3 rounded-xl border px-5 transition-all duration-150"
@@ -980,24 +1324,31 @@ function MemoryWorkspace() {
               <input
                 ref={searchRef}
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  if (activeTab === "communications" && e.target.value.trim()) setActiveTab("source-docs");
+                }}
                 onFocus={() => setSearchFocused(true)}
                 onBlur={() => setSearchFocused(false)}
                 onKeyDown={handleSearchKey}
                 aria-label="Search sources or ask Socrates"
-                placeholder="Find a document, or press Enter to ask Socrates…"
+                placeholder="Find a document…"
+                aria-describedby="source-search-hint"
                 className="min-w-0 flex-1 bg-transparent font-sans text-[14px] text-[var(--text-default)] outline-none placeholder:text-[var(--text-faint)] placeholder:transition-all"
               />
               <kbd className="flex-shrink-0 rounded-md border border-[var(--border-soft)] bg-[var(--bg-inset)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-muted)]">⌘K</kbd>
             </div>
+            <p id="source-search-hint" className="mb-4 text-xs text-[var(--text-muted)]">
+              Search loaded document names, filenames, excerpts and uploaders. Press Enter to open your question in Socrates.
+            </p>
 
             <SavedResearchSection key={projectId ?? "no-project"} projectId={projectId} />
 
             {/* Tabs */}
-            <div role="tablist" aria-label="Memory sources" className="mb-7 grid grid-cols-3 border-b border-[var(--border-soft)]">
+            <div role="tablist" aria-label="Memory sources" className="mb-7 grid grid-cols-[.6fr_1fr_1.4fr] min-[480px]:grid-cols-3 border-b border-[var(--border-soft)]">
               {(["all", "source-docs", "communications"] as MemoryTab[]).map((tab) => {
                 const labels = { all: "All", "source-docs": "Source Docs", communications: "Communications" };
-                const counts = { all: docs.length + commsCount, "source-docs": docs.length, communications: commsCount };
+                const count = counts[tab];
                 const active = tab === activeTab;
                 return (
                   <div key={tab} className="relative min-w-0">
@@ -1016,13 +1367,17 @@ function MemoryWorkspace() {
                         const buttons = event.currentTarget.closest("[role='tablist']")?.querySelectorAll<HTMLElement>("[role='tab']");
                         buttons?.[tabs.indexOf(next)]?.focus();
                       }}
-                      className={`w-full px-1 py-3 font-mono text-[9px] uppercase tracking-[0.08em] transition-colors sm:px-5 sm:text-[11px] sm:tracking-[0.14em] ${active ? "text-[var(--text-default)]" : "text-[var(--text-muted)] hover:text-[var(--text-default)]"}`}
+                      className={`w-full px-1 py-3 font-mono text-[10px] leading-4 uppercase tracking-[0.03em] [overflow-wrap:anywhere] min-[480px]:tracking-[0.08em] transition-colors sm:px-5 sm:text-[11px] sm:tracking-[0.14em] ${active ? "text-[var(--text-default)]" : "text-[var(--text-muted)] hover:text-[var(--text-default)]"}`}
                     >
                       {labels[tab]}
-                      <span className={`ml-1.5 ${active ? "text-[var(--text-muted)]" : "text-[var(--text-faint)]"}`}>({counts[tab]})</span>
+                      <span className="block text-[var(--text-muted)] min-[480px]:ml-1.5 min-[480px]:inline">
+                        {typeof count === "number" ? `(${count}${tab !== "communications" && partial ? "+" : ""})` : (
+                          <><span aria-hidden="true">{count === "loading" ? "…" : "—"}</span><span className="sr-only">{count}</span></>
+                        )}
+                      </span>
                     </button>
                     {active && (
-                      <motion.div layoutId="tab-underline" className="absolute bottom-[-1px] left-0 right-0 h-[2px] rounded-full bg-[#C84A1F]" />
+                      <span aria-hidden="true" className="absolute bottom-[-1px] left-0 right-0 h-[2px] rounded-full bg-[var(--terracotta-text)]" />
                     )}
                   </div>
                 );
@@ -1033,42 +1388,48 @@ function MemoryWorkspace() {
             <AnimatePresence>
               {/* Source docs section */}
               {(showDocs) && (
-                <motion.div key="docs-section" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="mb-8">
+                <motion.div key="docs-section" initial={reduceMotion ? false : { opacity: 0 }} animate={{ opacity: 1 }} exit={reduceMotion ? undefined : { opacity: 0 }} className="mb-8">
                   {showAll && <p className="mb-3 font-mono text-[10px] uppercase tracking-[0.16em] text-[var(--text-muted)]">Source Documents</p>}
-                  <div className="flex flex-col gap-3">
+                  <div ref={sourceCards} className="flex flex-col gap-3">
+                    {searching && docs.length > 0 && <p role="status" className="text-sm text-[var(--text-muted)]">
+                      {filteredDocs.length ? `${filteredDocs.length} ${filteredDocs.length === 1 ? "match" : "matches"} in ${docs.length} loaded ${docs.length === 1 ? "document" : "documents"}.`
+                        : partial ? `No matches in ${docs.length} loaded ${docs.length === 1 ? "document" : "documents"}.`
+                        : "No matching documents."}
+                      {hasMoreDocuments && " Load more documents to search the next page."}
+                    </p>}
                     {!docsLoading && !["ready", "empty"].includes(docsState.state) ? (
-                      <OperationalStateNotice value={docsState} />
+                      <OperationalStateNotice value={docsState} onRetry={retryList} />
                     ) : null}
-                    {docsLoading ? (
+                    {docsLoading && docs.length === 0 ? (
                       <div className="flex flex-col items-center gap-3 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] px-6 py-10">
-                        <RefreshCw size={22} strokeWidth={1.6} className="animate-spin text-[var(--terracotta-text)]" />
+                        <RefreshCw size={22} strokeWidth={1.6} className="motion-safe:animate-spin text-[var(--terracotta-text)]" />
                         <p className="font-sans text-[13px] text-[var(--text-muted)]">Loading documents…</p>
                       </div>
                     ) : (
-                      <AnimatePresence>
+                      <>
                         {docsInAll.map((doc) => (
-                          <DocCard key={doc.id} doc={doc} onRemove={handleRemoveDoc} onDownload={handleDownloadDoc} onRetry={handleRetryDoc} />
+                          <DocCard key={doc.id} doc={doc} onRemove={handleRemoveDoc} onDownload={handleDownloadDoc} onRetry={canRetry ? handleRetryDoc : undefined} />
                         ))}
-                      </AnimatePresence>
+                      </>
                     )}
-                    {!docsLoading && docsState.state === "empty" && (
+                    {!partial && !unavailable && docsState.state === "empty" && (
                       <div className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] px-6 py-8 text-center">
                         <p className="font-sans text-[14px] text-[var(--text-muted)]">No documents uploaded yet. Drag a PDF or DOCX above to get started.</p>
                       </div>
                     )}
                   </div>
-                  {showAll && filteredDocs.length > 3 && (
+                  {preview && filteredDocs.length > 3 && (
                     <button type="button" onClick={() => setActiveTab("source-docs")} className="mt-4 font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--terracotta-text)] hover:underline">
-                      Show all {filteredDocs.length} docs →
+                      Show {filteredDocs.length} loaded docs →
                     </button>
                   )}
-                  {!showAll && hasMoreDocuments && <button type="button" disabled={loadingMoreDocuments} onClick={() => void loadMoreDocuments()} className="mt-4 font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--terracotta-text)] hover:underline">{loadingMoreDocuments ? "Loading…" : "Load more documents"}</button>}
+                  {hasMoreDocuments && <button type="button" disabled={loadingMoreDocuments} onClick={() => { if (preview) setActiveTab("source-docs"); void loadMoreDocuments(); }} className="mt-4 block min-h-9 font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--terracotta-text)] hover:underline">{loadingMoreDocuments ? "Loading…" : "Load more documents"}</button>}
                 </motion.div>
               )}
 
               {/* Communications section */}
               {showComms && (
-                <motion.div key="comms-section" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
+                <motion.div key="comms-section" initial={reduceMotion ? false : { opacity: 0 }} animate={{ opacity: 1 }} exit={reduceMotion ? undefined : { opacity: 0 }}>
                   {showAll && <p className="mb-3 font-mono text-[10px] uppercase tracking-[0.16em] text-[var(--text-muted)]">Communications</p>}
                   <div className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] p-4 sm:p-7">
                     {!commsLoading && !["ready", "empty"].includes(commsState.state) ? (

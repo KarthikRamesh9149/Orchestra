@@ -1,5 +1,11 @@
+import { lockInternalProjectActor } from "../changes/decision-authority.js";
+import { proposalEvidenceText } from "../changes/approval-wording.js";
+import { revisionRef } from "../../lib/retrieval/revision-identity.js";
 import type { PrismaClient, ProjectEventType, ProjectRole } from "@prisma/client";
 import { AppError } from "../../app/errors.js";
+import { authorizeLineage, sealLineage, sealProjectLineage, unavailableEvidence, type Lineage, type LineageRef } from "../../lib/retrieval/lineage.js";
+import { Prisma } from "@prisma/client";
+import { authorizeDocumentEvidence, hasRecordedApproval } from "../../lib/retrieval/source-access.js";
 import {
   getAggregateCache,
   invalidateProjectAggregateCaches,
@@ -7,6 +13,7 @@ import {
 } from "../../lib/dashboard/aggregate-cache.js";
 import { AuditService } from "../audit/service.js";
 import { ProjectService } from "../projects/service.js";
+import { eventParents, projectEventRef } from "../project-ops/event-access.js";
 import type { CreateTimelineEventInput, TimelineQuery } from "./schemas.js";
 import type {
   TimelineActor,
@@ -32,6 +39,7 @@ type TimelineListPayload = {
   emptyState: string | null;
   updatedAt: string;
 };
+type ManualCache = { payload: TimelineListPayload; notes: Prisma.ProjectEventWhereInput[] };
 
 type UserLike = {
   id?: string | null;
@@ -54,23 +62,32 @@ export class BetaTimelineService {
     const statusFilter = this.normalizeStatusFilter(query.status);
     const view = query.view ?? "detailed";
     const cacheKey = `${projectId}:${actorUserId}:${view}:${sourceFilter ?? "all"}:${statusFilter ?? "all"}:${limit}`;
-    const cached = getAggregateCache<TimelineListPayload>("timeline", cacheKey, TIMELINE_CACHE_TTL_MS);
+    const cached = getAggregateCache<ManualCache>("timeline", cacheKey, TIMELINE_CACHE_TTL_MS);
     if (cached) {
-      return cached;
+      // Only independent manual notes are cacheable. Recheck the precise
+      // versions and live session before returning even those notes.
+      const count = cached.notes.length ? await this.prisma.projectEvent.count({
+        where: { projectId, source: "manual", lineageJson: {equals:Prisma.DbNull}, linkedRefType: null, linkedRefId: null,
+          providerCalendarId:null,externalCalendarRef:null, OR: cached.notes }
+      }) : 0;
+      if (count === cached.notes.length && (await authorizeLineage(this.prisma, projectId, actorUserId, [[{kind:"project",id:projectId}]]))[0])
+        return cached.payload;
     }
     const perSourceLimit = Math.max(limit, 25);
     const driveFilesRead = this.prisma.projectDriveFile?.findMany({
-      where: { projectId },
+      where: { projectId, trashed: false, documentVersionId: { not: null } },
+      select: { id: true, documentId: true, documentVersionId: true },
       orderBy: [{ modifiedTime: "desc" }, { updatedAt: "desc" }],
       take: perSourceLimit
     }) ?? Promise.resolve([]);
     const driveSyncRunsRead = this.prisma.projectDriveSyncRun?.findMany({
-      where: { projectId },
+      where: { projectId, connection: { projectId, status: { in: ["connected", "syncing"] } } },
       orderBy: [{ createdAt: "desc" }],
       take: Math.min(perSourceLimit, 10)
     }) ?? Promise.resolve([]);
     const notionResourcesRead = this.prisma.projectNotionResource?.findMany({
-      where: { projectId },
+      where: { projectId, documentVersionId: { not: null } },
+      select: { id: true, documentId: true, documentVersionId: true },
       orderBy: [{ lastIndexedAt: "desc" }, { lastEditedAt: "desc" }, { updatedAt: "desc" }],
       take: perSourceLimit
     }) ?? Promise.resolve([]);
@@ -178,26 +195,64 @@ export class BetaTimelineService {
       })
     ]);
 
-    const revisionProposalIds = new Set(
-      revisions
-        .map((revision) => revision.proposalId)
-        .filter((proposalId): proposalId is string => Boolean(proposalId))
+    const bound = await authorizeDocumentEvidence(this.prisma, projectId, [...driveFiles, ...notionResources]);
+    const drive = bound.flatMap(row => row.driveFile?.id === row.id && row.documentId === row.driveFile.documentId ? [row.driveFile] : []);
+    const notion = bound.flatMap(row => row.notionResource?.id === row.id && row.documentId === row.notionResource.documentId ? [row.notionResource] : []);
+    const groups: (LineageRef[] | null)[] = [[{kind:"project",id:projectId}]];
+    function check<T>(rows: T[], sources: (row: T) => LineageRef[] | null) {
+      const start = groups.length;
+      groups.push(...rows.map(sources));
+      return (allowed: boolean[]) => rows.filter((_, i) => allowed[start + i]);
+    }
+    const projectEvents = check(manualEvents, event => event.source === "manual" && !event.linkedRefType && !event.linkedRefId &&
+      !event.providerCalendarId && !event.externalCalendarRef && event.lineageJson == null ? [] : [projectEventRef(event)]);
+    const conversations = check(communicationMessages, row => [{ kind: "message", id: row.id, hash: row.bodyHash }]);
+    const questions = check(socratesMessages, row => [{ kind: "socrates_message", id: row.id }]);
+    const github = check(githubEvidence, row => [{ kind: "github_evidence", id: row.id }]);
+    const driveEvidence = check(drive, row => row.documentVersionId ? [{ kind: "document_version", id: row.documentVersionId }] : null);
+    const notionEvidence = check(notion, row => row.documentVersionId ? [{ kind: "document_version", id: row.documentVersionId }] : null);
+    const editors = check(editorConnectors, row => [{ kind: "vscode", id: row.id }]);
+    const uploads = check(documents, row => row.currentVersionId && row.versions[0]?.id === row.currentVersionId
+      ? [{ kind: "document_version", id: row.currentVersionId }] : null);
+    const reviewed = check(proposals, row => [{ kind: "change_proposal", id: row.id }]);
+    const history = check(revisions, row => [revisionRef(row)]);
+    const allowed = await authorizeLineage(this.prisma, projectId, actorUserId, groups);
+    if (!allowed[0]) throw unavailableEvidence();
+    const visibleHistory = history(allowed)
+      .map(revision => this.fromLiveDocRevision(revision, projectId))
+      .filter((event): event is TimelineEventDto => event !== null);
+    const visibleProposals = new Set(reviewed(allowed).map(row => row.id));
+    // A creation marker records history. Only a matching decision marker
+    // replaces a proposal row. The proposal itself owns any pending action.
+    const recordedDecisions = new Set(
+      visibleHistory
+        .filter(event => event.status === "accepted" || event.status === "rejected")
+        .map(event => event.proposalId + ":" + event.status)
     );
 
     const events = [
-      ...manualEvents.map((event) => this.fromProjectEvent(event)),
-      ...communicationMessages.map((message) => this.fromCommunicationMessage(message)),
-      ...socratesMessages.map((message) => this.fromSocratesMessage(message)),
-      ...githubEvidence.map((evidence) => this.fromGithubEvidence(evidence)),
-      ...driveFiles.map((file) => this.fromDriveFile(file)),
+      ...projectEvents(allowed).map((event) => this.fromProjectEvent(event)),
+      ...conversations(allowed).map((message) => this.fromCommunicationMessage(message)),
+      ...questions(allowed).map((message) => this.fromSocratesMessage(message)),
+      ...github(allowed).map((evidence) => this.fromGithubEvidence(evidence)),
+      ...driveEvidence(allowed).map((file) => this.fromDriveFile(file)),
       ...driveSyncRuns.map((run) => this.fromDriveSyncRun(run)),
-      ...notionResources.map((resource) => this.fromNotionResource(resource)),
-      ...editorConnectors.map((connector) => this.fromEditorConnector(connector)),
-      ...documents.map((document) => this.fromDocument(document)),
+      ...notionEvidence(allowed).map((resource) => this.fromNotionResource(resource)),
+      ...editors(allowed).map((connector) => this.fromEditorConnector(connector)),
+      ...uploads(allowed).map((document) => this.fromDocument(document)),
       ...proposals
-        .filter((proposal) => !revisionProposalIds.has(proposal.id) || proposal.status === "detected" || proposal.status === "needs_review")
-        .map((proposal) => this.fromProposal(proposal)),
-      ...revisions.map((revision) => this.fromLiveDocRevision(revision))
+        .filter(proposal => !recordedDecisions.has(proposal.id + ":" + proposal.status))
+        .flatMap(proposal => {
+          if (visibleProposals.has(proposal.id)) return [this.fromProposal(proposal)];
+          if (!hasRecordedApproval(proposal)) return [];
+          // Retain the historical approval event. Neither the descriptive
+          // fields nor an inaccessible diff can establish accepted wording.
+          const safe = this.fromProposal({ ...proposal, links: [], sourceMessageCount: 0,
+            title: "Approved change", summary: "", oldUnderstandingJson: null, newUnderstandingJson: null });
+          return [{ ...safe, description: null, diff: null, openTarget: null, reviewItemId: null,
+            metadataSummary: "Approved history. Supporting evidence is unavailable." }];
+        }),
+      ...visibleHistory
     ]
       .filter((event) => (sourceFilter ? event.source === sourceFilter : true))
       .filter((event) => (statusFilter ? event.status === statusFilter : true))
@@ -207,7 +262,8 @@ export class BetaTimelineService {
       });
 
     const dedupedEvents = unique(events, (event) => {
-      if (event.proposalId && event.status !== "pending") return `proposal:${event.proposalId}:${event.status}`;
+      if (event.proposalId && (event.status === "accepted" || event.status === "rejected"))
+        return `proposal:${event.proposalId}:${event.status}`;
       return event.id;
     });
     const deduped =
@@ -225,7 +281,17 @@ export class BetaTimelineService {
       emptyState: deduped.length === 0 ? "No project timeline events are available for the selected filters." : null,
       updatedAt: new Date().toISOString()
     };
-    setAggregateCache("timeline", cacheKey, payload);
+    if (!communicationMessages.length && !socratesMessages.length && !githubEvidence.length && !driveFiles.length &&
+        !driveSyncRuns.length && !notionResources.length && !editorConnectors.length && !documents.length && !proposals.length &&
+        !revisions.length && manualEvents.every(event => event.source === "manual" && event.lineageJson == null && !event.linkedRefType &&
+          !event.linkedRefId && !event.providerCalendarId && !event.externalCalendarRef)) {
+      // Restores and imports can reuse a timestamp. Include the visible
+      // body and author, even if the event ID and updatedAt both survive.
+      const notes = manualEvents.map(({ id, updatedAt, title, description, eventType, startsAt, creator }) => ({
+        id, updatedAt, title, description, eventType, startsAt, creator: { is: creator }
+      }));
+      setAggregateCache<ManualCache>("timeline", cacheKey, { payload, notes });
+    }
     return payload;
   }
 
@@ -238,40 +304,48 @@ export class BetaTimelineService {
     return event;
   }
 
-  async createManualEvent(projectId: string, actorUserId: string, input: CreateTimelineEventInput) {
-    const member = await this.projectService.ensureProjectAccess(projectId, actorUserId);
-    if (!this.canCreateManualEvent(member.projectRole)) {
+  async createManualEvent(projectId: string, actorUserId: string, input: CreateTimelineEventInput,
+    origin?: { lineage: Lineage; tx?: Prisma.TransactionClient }) {
+    const member = origin?.tx ? null : await this.projectService.ensureProjectAccess(projectId, actorUserId);
+    if (!origin?.tx && (!member || !this.canCreateManualEvent(member.projectRole))) {
       throw new AppError(403, "Manager or developer access required", "timeline_event_create_denied");
     }
-
-    const project = await this.prisma.project.findUniqueOrThrow({
+    const project = await (origin?.tx ?? this.prisma).project.findUniqueOrThrow({
       where: { id: projectId },
       select: { orgId: true }
     });
+    if (origin?.tx) await lockInternalProjectActor(origin.tx, projectId, project.orgId, actorUserId);
     const startsAt = new Date(input.startsAt ?? input.timestamp ?? new Date().toISOString());
     const sourceHint = input.source ?? "manual";
     const linkedRefType = input.linkedRefType ?? (sourceHint !== "manual" ? `manual_${sourceHint}_reference` : null);
     const linkedRefId = input.linkedRefId ?? input.sourceRef ?? null;
 
-    const event = await this.prisma.projectEvent.create({
-      data: {
-        orgId: project.orgId,
-        projectId,
-        title: input.title,
-        description: input.description ?? null,
-        eventType: this.toProjectEventType(input.eventType, input.tier),
-        source: "manual",
-        startsAt,
-        timezone: "UTC",
-        createdBy: actorUserId,
-        linkedRefType,
-        linkedRefId,
-        isAllDay: false
-      },
-      include: { creator: { select: safeUserSelect } }
-    });
-
-    await this.auditService.record({
+    if (linkedRefType === "suggestion" && (!linkedRefId || !origin?.lineage.refs.length)) throw unavailableEvidence();
+    const refs = eventParents(linkedRefType,linkedRefId,origin ? {__lineage:origin.lineage} : null);
+    const create = async (tx: Prisma.TransactionClient) => {
+      const __lineage = await sealLineage(tx, projectId, actorUserId, refs);
+      if (refs.length) await sealProjectLineage(tx, projectId, __lineage.refs);
+      return tx.projectEvent.create({
+        data: {
+          orgId: project.orgId,
+          projectId,
+          title: input.title,
+          description: input.description ?? null,
+          eventType: this.toProjectEventType(input.eventType, input.tier),
+          source: "manual",
+          startsAt,
+          timezone: "UTC",
+          createdBy: actorUserId,
+          ...(refs.length ? {lineageJson:{__lineage}} : {}),
+          linkedRefType,
+          linkedRefId,
+          isAllDay: false
+        },
+        include: { creator: { select: safeUserSelect } }
+      });
+    };
+    const event = origin?.tx ? await create(origin.tx) : await this.prisma.$transaction(create);
+    const audit = {
       orgId: project.orgId,
       projectId,
       actorUserId,
@@ -279,16 +353,18 @@ export class BetaTimelineService {
       entityType: "project_event",
       entityId: event.id,
       payload: {
-        title: event.title,
         source: "manual",
         sourceHint,
         linkedRefType,
         linkedRefId,
         spoofingPolicy: sourceHint === "manual" ? "manual_event" : "stored_as_manual_reference"
       }
-    });
-
-    invalidateProjectAggregateCaches(projectId);
+    };
+    if (origin?.tx) await this.auditService.recordWithClient(origin.tx, audit);
+    else {
+      await this.auditService.record(audit);
+      invalidateProjectAggregateCaches(projectId);
+    }
 
     return this.fromProjectEvent(event, sourceHint !== "manual" ? sourceHint : null);
   }
@@ -507,7 +583,7 @@ export class BetaTimelineService {
       acceptedAt: null,
       rejectedBy: null,
       rejectedAt: null,
-      metadataSummary: run.errorMessage ? truncate(String(run.errorMessage), 160) : `Sync type: ${run.syncType}`
+      metadataSummary: run.errorMessage ? "Sync failed. A manager can review the connection." : `Sync type: ${run.syncType}`
     };
   }
 
@@ -629,7 +705,7 @@ export class BetaTimelineService {
   }
 
   private fromProposal(proposal: any): TimelineEventDto {
-    const status = this.proposalStatus(proposal.status);
+    const status = this.proposalStatus(proposal);
     const source = this.sourceFromProposal(proposal);
     const linkRefs = this.proposalRefs(proposal);
     const documentSectionId = linkRefs.documentSectionIds[0] ?? null;
@@ -639,9 +715,9 @@ export class BetaTimelineService {
       id: `proposal:${proposal.id}:${status}`,
       source,
       type: "change",
-      title: proposal.title,
-      description: proposal.summary,
-      timestamp: toIso(proposal.updatedAt ?? proposal.createdAt),
+      title: status === "accepted" && !proposalEvidenceText(proposal) ? "Approved change" : proposal.title,
+      description: status === "accepted" ? proposalEvidenceText(proposal) : proposal.summary,
+      timestamp: toIso(status === "accepted" ? proposal.acceptedAt : proposal.updatedAt ?? proposal.createdAt),
       status,
       author: null,
       sourceRef: sourceMessageId ?? sourceThreadId ?? documentSectionId,
@@ -652,34 +728,38 @@ export class BetaTimelineService {
         targetRef: { proposalId: proposal.id, documentSectionId, sourceMessageId, sourceThreadId }
       },
       proposalId: proposal.id,
-      reviewItemId: proposal.id,
+      reviewItemId: status === "pending" ? proposal.id : null,
       sectionKey: documentSectionId ? `doc:${documentSectionId}` : null,
       documentSectionId,
       sourceMessageId,
       sourceThreadId,
       sourceDocumentId: null,
-      acceptedBy: proposal.accepter ? toActor(proposal.accepter) : null,
-      acceptedAt: proposal.acceptedAt ? toIso(proposal.acceptedAt) : null,
+      acceptedBy: status === "accepted" && proposal.accepter?.id === proposal.acceptedBy ? toActor(proposal.accepter) : null,
+      acceptedAt: status === "accepted" ? toIso(proposal.acceptedAt) : null,
       rejectedBy: null,
       rejectedAt: null,
-      metadataSummary: `Proposal type: ${proposal.proposalType}. Pending proposals are evidence, not truth.`
+      metadataSummary: proposal.status === "accepted" && status !== "accepted"
+        ? "Approval attribution is incomplete." : `Proposal type is ${proposal.proposalType}.`
     };
   }
 
-  private fromLiveDocRevision(revision: any): TimelineEventDto {
+  private fromLiveDocRevision(revision: any, projectId: string): TimelineEventDto | null {
+    const proposal = revision.proposal;
+    if (!proposal || proposal.id !== revision.proposalId || proposal.projectId !== projectId) return null;
+    if (revision.eventType === "proposal_accepted" && !hasRecordedApproval(proposal)) return null;
+    if (revision.eventType === "proposal_rejected" && proposal.status !== "rejected") return null;
     const status: TimelineStatus =
       revision.eventType === "proposal_accepted"
         ? "accepted"
         : revision.eventType === "proposal_rejected"
           ? "rejected"
-          : "pending";
-    const proposal = revision.proposal;
+          : "informational";
     return {
       id: `livedoc:${revision.id}`,
       source: "approval",
       type: status === "accepted" ? "approval" : status === "rejected" ? "rejection" : "change",
       title: proposal?.title ?? revision.changeSummary ?? "LiveDoc review marker",
-      description: proposal?.summary ?? revision.changeSummary ?? null,
+      description: status === "accepted" ? proposalEvidenceText(proposal) : proposal.summary ?? revision.changeSummary ?? null,
       timestamp: toIso(revision.createdAt),
       status,
       author: toActor(revision.actor),
@@ -696,22 +776,22 @@ export class BetaTimelineService {
         }
       },
       proposalId: revision.proposalId,
-      reviewItemId: revision.proposalId,
+      reviewItemId: null,
       sectionKey: revision.sectionKey,
       documentSectionId: revision.documentSectionId,
       sourceMessageId: firstProposalRef(proposal, "message"),
       sourceThreadId: firstProposalRef(proposal, "thread"),
       sourceDocumentId: revision.sourceDocumentId,
-      acceptedBy: status === "accepted" ? toActor(proposal?.accepter ?? revision.actor) : null,
-      acceptedAt: status === "accepted" ? toIso(proposal?.acceptedAt ?? revision.createdAt) : null,
+      acceptedBy: status === "accepted" && proposal.accepter?.id === proposal.acceptedBy ? toActor(proposal.accepter) : null,
+      acceptedAt: status === "accepted" ? toIso(proposal.acceptedAt) : null,
       rejectedBy: status === "rejected" ? toActor(revision.actor) : null,
       rejectedAt: status === "rejected" ? toIso(revision.createdAt) : null,
       metadataSummary:
         status === "accepted"
           ? "Accepted by a manager or delegated truth approver."
           : status === "rejected"
-            ? "Rejected; truth was not mutated."
-            : "Pending review marker."
+            ? "Proposal rejected."
+            : "Proposal created."
     };
   }
 
@@ -722,9 +802,10 @@ export class BetaTimelineService {
     return status as TimelineStatus;
   }
 
-  private proposalStatus(status: string): TimelineStatus {
+  private proposalStatus(proposal: { status: string; acceptedBy?: string | null; acceptedAt?: Date | null }): TimelineStatus {
+    const { status } = proposal;
     if (status === "detected" || status === "needs_review") return "pending";
-    if (status === "accepted") return "accepted";
+    if (hasRecordedApproval(proposal)) return "accepted";
     if (status === "rejected") return "rejected";
     if (status === "superseded") return "superseded";
     return "informational";
@@ -849,7 +930,8 @@ function providerLabel(provider?: string | null) {
 
 function proposalDiff(proposal: any): TimelineDiff[] | null {
   const oldValue = summarizeJson(proposal.oldUnderstandingJson);
-  const newValue = summarizeJson(proposal.newUnderstandingJson);
+  const newValue = hasRecordedApproval(proposal) ? truncate(proposalEvidenceText(proposal), 500) :
+    summarizeJson(proposal.newUnderstandingJson);
   if (!oldValue && !newValue) return null;
   return [
     {

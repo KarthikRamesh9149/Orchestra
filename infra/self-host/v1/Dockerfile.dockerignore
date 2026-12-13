@@ -20,6 +20,9 @@
 !infra/self-host/v1
 !infra/self-host/v1/**
 !apps
+!apps/desktop
+!apps/desktop/assets
+!apps/desktop/assets/orchestra-logo.png
 !apps/beta-web
 !apps/beta-web/package.json
 !apps/beta-web/package-lock.json

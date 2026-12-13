@@ -46,6 +46,13 @@ export function safeMarkdownUrl(value: string) {
   return safeExternalUrl(value);
 }
 
+const liveDocNames = new Map([
+  ["overview", "Product Overview"], ["audience", "Who It Is For"], ["main-flows", "Main Flows"],
+  ["modules", "Modules"], ["constraints", "Constraints"], ["integrations", "Integrations"],
+  ["unresolved", "Unresolved Areas"], ["accepted-decisions", "Accepted Decisions"],
+  ["recent-changes", "Recent Accepted Changes"],
+]);
+
 export function resolveOpenTarget(target: OpenTarget | undefined): ResolvedOpenTarget | null {
   if (!target) return null;
   const ref = target.targetRef ?? {};
@@ -80,7 +87,7 @@ export function resolveOpenTarget(target: OpenTarget | undefined): ResolvedOpenT
     return { href: internalUrl("/memory", { panel: "timeline", event: id("eventId") }), label: "Open timeline event", external: false };
   }
   if (targetType === "change_proposal" && id("proposalId")) {
-    return { href: internalUrl("/dashboard", { review: id("proposalId") }), label: "Open review item", external: false };
+    return { href: `/truth-inbox/${encodeURIComponent("proposal:" + id("proposalId"))}`, label: "Open review item", external: false };
   }
   if (targetType === "product_brain" && (id("brainNodeId") || id("artifactVersionId"))) {
     return { href: internalUrl("/dashboard", { brainNode: id("brainNodeId"), brainVersion: id("artifactVersionId") }), label: "Open Product Brain", external: false };
@@ -89,7 +96,16 @@ export function resolveOpenTarget(target: OpenTarget | undefined): ResolvedOpenT
     return { href: internalUrl("/memory", { panel: "timeline", decision: id("decisionRecordId") }), label: "Open decision", external: false };
   }
   if (targetType === "live_doc_section" && id("sectionKey")) {
-    return { href: internalUrl("/memory", { section: id("sectionKey") }), label: "Open LiveDoc section", external: false };
+    const section = id("sectionKey")!;
+    // The Socrates evidence key carries the immutable revision for history rows.
+    const marker = target.id?.startsWith("livedoc:") ? target.id.slice("livedoc:".length) : undefined;
+    const revision = id("revisionId");
+    if (marker === "" || (marker && revision && marker !== revision)) return null;
+    return {
+      href: internalUrl("/memory", { section, revision: revision ?? marker }),
+      label: `Open ${liveDocNames.get(section) ?? "Live Doc section"}`,
+      external: false,
+    };
   }
   if (targetType === "dashboard_filter" && id("filter")) {
     return { href: internalUrl("/dashboard", { filter: id("filter"), value: id("value") }), label: "Open dashboard", external: false };
@@ -135,8 +151,8 @@ export function resolveOpenTarget(target: OpenTarget | undefined): ResolvedOpenT
 
 export function targetForCitation(citation: Citation, targets: OpenTarget[]) {
   if (citation.openTargetId) {
-    const exact = targets.find((target) => target.id === citation.openTargetId);
-    if (exact) return exact;
+    const exact = targets.filter((target) => target.id === citation.openTargetId);
+    return exact.length === 1 ? exact[0] : undefined;
   }
   const sameSource = targets.filter((target) => target.sourceType === citation.sourceType);
   return sameSource.length === 1 ? sameSource[0] : undefined;

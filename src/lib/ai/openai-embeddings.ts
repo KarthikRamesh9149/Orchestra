@@ -19,19 +19,9 @@ export class OpenAiEmbeddingProvider implements EmbeddingProvider {
       });
 
       return response.data[0]?.embedding ?? [];
-    } catch (error) {
-      const cause = (error as { cause?: { code?: string; message?: string; name?: string } })?.cause;
-      const detail = {
-        provider: "openai",
-        model: this.env.OPENAI_EMBEDDING_MODEL,
-        cause: error instanceof Error ? error.name : "unknown",
-        message: error instanceof Error ? error.message : String(error),
-        causeCode: cause?.code ?? cause?.name ?? null,
-        causeMessage: cause?.message ?? null
-      };
-      // Surface the underlying network cause so egress/DNS/TLS failures are diagnosable in prod.
-      console.error("[openai-embeddings] embedText failed", JSON.stringify(detail));
-      throw new AppError(503, "OpenAI embedding request failed", "embedding_provider_failed", detail);
+    } catch {
+      // SDK exceptions may include input content, headers or local network paths.
+      throw new AppError(503, "OpenAI embedding request failed", "embedding_provider_failed", { provider: "openai" });
     }
   }
 }

@@ -25,12 +25,12 @@ try {
  record('offline source projections create real Product Brain and linked graph without a model');
  const node=graph.nodes.find(n=>graph.sectionLinks.some(l=>l.brainNodeId===n.id));const section=graph.sectionLinks.find(l=>l.brainNodeId===node.id);
  const stamp=Date.now();const cases=[
-   {title:'Require three reviewers for pilot launch',before:'The pilot checklist names one reviewer.',requested:'Local launch approval requires exactly three reviewers.'},
-   {title:'Remove the pilot sign-off',before:'The release checklist requires a sign-off.',requested:'Remove the final sign-off from the pilot checklist.'},
-   {title:'Move the handoff to Friday',before:'Engineering hands off the pilot on Thursday.',requested:'Engineering should hand off the pilot on Friday.'}
+   {title:'Require three reviewers for pilot launch',requested:'Local launch approval requires exactly three reviewers.'},
+   {title:'Remove the pilot sign-off',requested:'Remove the final sign-off from the pilot checklist.'},
+   {title:'Move the handoff to Friday',requested:'Engineering should hand off the pilot on Friday.'}
  ]; const titles=cases.map(c=>c.title);
  const proposals=[];
- for(const change of cases)proposals.push(await data(base+'/change-proposals','POST',{title:change.title,summary:change.requested,proposalType:'requirement_change',oldUnderstanding:{text:change.before},newUnderstanding:{text:change.requested},affectedDocumentSectionIds:[section.documentSectionId],affectedBrainNodeIds:[node.id],communicationMessageIds:[],externalEvidenceRefs:['synthetic-local-acceptance:'+stamp]}));
+ for(const change of cases)proposals.push(await data(base+'/change-proposals','POST',{title:change.title,summary:change.requested,proposalType:'requirement_change',newUnderstanding:{text:change.requested},affectedDocumentSectionIds:[section.documentSectionId],affectedBrainNodeIds:[node.id],communicationMessageIds:[],externalEvidenceRefs:['synthetic-local-acceptance:'+stamp]}));
  await page.goto('orchestra://app/truth-inbox');await page.getByRole('heading',{name:titles[0],exact:true}).waitFor();
  const card=title=>page.locator('article').filter({has:page.getByRole('heading',{name:title,exact:true})});
  const reveal=async title=>{const disclosure=card(title).locator('details.desk-row-more');await disclosure.waitFor();if(await disclosure.getAttribute('open')===null)await disclosure.locator(':scope > summary').click();};

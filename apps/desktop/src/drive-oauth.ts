@@ -1,3 +1,4 @@
+import {ProviderAccessDenied} from './source-access.js';
 import {z} from 'zod';
 import {startOAuthCallback} from './oauth-loopback.js';
 // Public Desktop client identifier. Never ship a confidential web client secret.
@@ -30,6 +31,8 @@ async function tokenRequest(params:URLSearchParams,fetcher:typeof fetch,signal?:
  if(!response.ok){
   // Classify a bounded provider error; never expose descriptions, codes or tokens.
   const body=await boundedGoogleBody(new Response(response.body),32768).then(bytes=>JSON.parse(bytes.toString('utf8'))).catch(()=>null);
+  if(params.get('grant_type')==='refresh_token'&&body?.error==='invalid_grant')
+   throw new ProviderAccessDenied('grant','Google rejected the saved Drive grant.');
   throw new DriveAuthorizationError(body?.error==='invalid_client'||body?.error_description==='client_secret is missing.'?'configuration':'exchange');
  }
  const value=tokenSchema.parse(JSON.parse((await boundedGoogleBody(response,32768)).toString('utf8')));

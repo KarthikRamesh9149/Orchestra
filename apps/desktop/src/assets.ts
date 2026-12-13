@@ -1,5 +1,5 @@
 import {realpath,readFile} from 'node:fs/promises';
-import {resolve,sep,extname} from 'node:path';
+import {resolve,sep,extname,relative} from 'node:path';
 
 const mime:Record<string,string>={'.html':'text/html','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml','.png':'image/png','.ico':'image/x-icon','.woff2':'font/woff2','.jpg':'image/jpeg','.webp':'image/webp'};
 export const CSP="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'";
@@ -25,8 +25,12 @@ export async function assetResponse(root:string,url:string,method='GET'):Promise
   if(extname(path))return new Response(null,{status:404});
   file=await realpath(resolve(directory,'index.html'));
  }
- if(!file.startsWith(directory+sep)||!mime[extname(file)])return new Response(null,{status:403});
+ // Only the bundled font license is a public text asset. Keep other text
+ // files outside the protocol's allowlist, including build metadata.
+ const license=/^(?:src\/fonts\/OFL|assets\/OFL-[a-zA-Z0-9_-]+)\.txt$/.test(relative(directory,file).split(sep).join('/'));
+ const type=license?'text/plain; charset=utf-8':mime[extname(file)];
+ if(!file.startsWith(directory+sep)||!type)return new Response(null,{status:403});
  const source=method==='HEAD'?null:await readFile(file);
  const bytes=source===null?null:extname(file)==='.html'?new TextEncoder().encode(packagedHtml(source.toString('utf8'))):new Uint8Array(source);
- return new Response(bytes,{headers:{'Content-Type':mime[extname(file)]!,'Content-Security-Policy':CSP,'X-Content-Type-Options':'nosniff'}});
+ return new Response(bytes,{headers:{'Content-Type':type,'Content-Security-Policy':CSP,'X-Content-Type-Options':'nosniff'}});
 }

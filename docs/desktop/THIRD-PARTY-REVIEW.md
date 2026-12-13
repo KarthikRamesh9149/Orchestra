@@ -104,10 +104,16 @@ node scripts/desktop/bundled-notices.mjs .desktop/runtime/backend/node_modules
 
 PostgreSQL, pgvector, OpenSSL and Node license files are present in the assembled
 native runtime. Electron/Chromium, frontend dependencies and native transitive
-notices still need an exact-artifact aggregate. Geist attribution is recorded in
-the user guide; the current source references Google Fonts rather than bundling
-font binaries. The launch video contains no redistributed font files, stock
-media, music or external product assets.
+notices still need an exact-artifact aggregate. The launch video contains no
+redistributed font files, stock media, music or external product assets.
+
+The December renderer update bundles the unmodified Latin WOFF2 subsets of
+Geist 1.800 and Geist Mono 1.701 used by the previous web stylesheet. Each file
+covers the interface's 400 and 500 weights. The [font notice](../../apps/beta-web/src/fonts/OFL.txt)
+records the embedded copyright notices, source URLs, SHA-256 digests and the
+full SIL Open Font License 1.1. The HTML links this notice so Vite emits it
+beside the fonts for both the web server and the packaged desktop renderer.
+Review all three files together when changing the font versions.
 
 Public distribution is deferred. Preserve every existing notice; do not replace
 third-party licensing with Orchestra's Apache-2.0 license.

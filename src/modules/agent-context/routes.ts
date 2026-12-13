@@ -1,4 +1,6 @@
 import type { FastifyPluginAsync } from "fastify";
+import { z } from "zod";
+import { internalProjectRead as agentRead } from "../dashboard/internal-project-read.js";
 import { internalAuthGuard as authGuard } from "../../app/auth.js";
 import {
   agentRunParamsSchema,
@@ -36,7 +38,7 @@ export const registerAgentContextPackRoutes: FastifyPluginAsync = async (app) =>
 
   app.get(
     "/projects/:projectId/agent-context-packs",
-    authGuard(async (request) => {
+    agentRead(async (request) => {
       const params = projectAgentContextParamsSchema.parse(request.params);
       const query = listAgentContextPacksQuerySchema.parse(request.query);
       const result = await request.appContext.services.agentContextPackService.listPacks(
@@ -81,7 +83,7 @@ export const registerAgentContextPackRoutes: FastifyPluginAsync = async (app) =>
 
   app.get(
     "/projects/:projectId/agent-context-packs/:packId/quality-reports/latest",
-    authGuard(async (request) => {
+    agentRead(async (request) => {
       const params = agentContextPackParamsSchema.parse(request.params);
       const result = await request.appContext.services.agentQualityDriftService.getLatestContextPackQualityReport(
         params.projectId,
@@ -94,7 +96,7 @@ export const registerAgentContextPackRoutes: FastifyPluginAsync = async (app) =>
 
   app.get(
     "/projects/:projectId/agent-context-packs/:packId/quality-reports",
-    authGuard(async (request) => {
+    agentRead(async (request) => {
       const params = agentContextPackParamsSchema.parse(request.params);
       const query = listQualityReviewsQuerySchema.parse(request.query);
       const result = await request.appContext.services.agentQualityDriftService.listContextPackQualityReports(
@@ -109,20 +111,20 @@ export const registerAgentContextPackRoutes: FastifyPluginAsync = async (app) =>
 
   app.get(
     "/projects/:projectId/agent-context-packs/:packId",
-    authGuard(async (request) => {
+    agentRead(async (request) => {
       const params = agentContextPackParamsSchema.parse(request.params);
-      const result = await request.appContext.services.agentContextPackService.getPack(
-        params.projectId,
-        params.packId,
-        request.authUser!.userId
-      );
+      const { purpose } = z.object({ purpose: z.literal("export").optional() }).strict().parse(request.query);
+      const packs = request.appContext.services.agentContextPackService;
+      const result = purpose === "export"
+        ? await packs.getPreflightExport(params.projectId, params.packId, request.authUser!.userId)
+        : await packs.getPack(params.projectId, params.packId, request.authUser!.userId);
       return { data: result, meta: null, error: null };
     })
   );
 
   app.get(
     "/projects/:projectId/agent-context-packs/:packId/export-formats",
-    authGuard(async (request) => {
+    agentRead(async (request) => {
       const params = agentContextPackParamsSchema.parse(request.params);
       const result = await request.appContext.services.agentContextPackService.listExportFormats(
         params.projectId,
@@ -219,7 +221,7 @@ export const registerAgentContextPackRoutes: FastifyPluginAsync = async (app) =>
 
   app.get(
     "/projects/:projectId/agent-runs",
-    authGuard(async (request) => {
+    agentRead(async (request) => {
       const params = projectAgentContextParamsSchema.parse(request.params);
       const query = listAgentRunsQuerySchema.parse(request.query);
       const result = await request.appContext.services.agentRunMemoryService.listRuns(
@@ -233,7 +235,7 @@ export const registerAgentContextPackRoutes: FastifyPluginAsync = async (app) =>
 
   app.get(
     "/projects/:projectId/agent-runs/:runId",
-    authGuard(async (request) => {
+    agentRead(async (request) => {
       const params = agentRunParamsSchema.parse(request.params);
       const result = await request.appContext.services.agentRunMemoryService.getRun(
         params.projectId,
@@ -348,7 +350,7 @@ export const registerAgentContextPackRoutes: FastifyPluginAsync = async (app) =>
 
   app.get(
     "/projects/:projectId/agent-runs/:runId/quality-reviews/latest",
-    authGuard(async (request) => {
+    agentRead(async (request) => {
       const params = agentRunParamsSchema.parse(request.params);
       const result = await request.appContext.services.agentQualityDriftService.getLatestAgentRunReview(
         params.projectId,
@@ -361,7 +363,7 @@ export const registerAgentContextPackRoutes: FastifyPluginAsync = async (app) =>
 
   app.get(
     "/projects/:projectId/agent-runs/:runId/quality-reviews",
-    authGuard(async (request) => {
+    agentRead(async (request) => {
       const params = agentRunParamsSchema.parse(request.params);
       const query = listQualityReviewsQuerySchema.parse(request.query);
       const result = await request.appContext.services.agentQualityDriftService.listAgentRunReviews(
@@ -376,7 +378,7 @@ export const registerAgentContextPackRoutes: FastifyPluginAsync = async (app) =>
 
   app.get(
     "/projects/:projectId/agent-quality-reviews/pressure",
-    authGuard(async (request) => {
+    agentRead(async (request) => {
       const params = projectAgentContextParamsSchema.parse(request.params);
       const result = await request.appContext.services.agentQualityDriftService.getProjectReviewPressure(
         params.projectId,
@@ -388,7 +390,7 @@ export const registerAgentContextPackRoutes: FastifyPluginAsync = async (app) =>
 
   app.get(
     "/projects/:projectId/agent-quality-reviews/:reviewId",
-    authGuard(async (request) => {
+    agentRead(async (request) => {
       const params = agentQualityReviewParamsSchema.parse(request.params);
       const result = await request.appContext.services.agentQualityDriftService.getReview(
         params.projectId,
@@ -401,7 +403,7 @@ export const registerAgentContextPackRoutes: FastifyPluginAsync = async (app) =>
 
   app.get(
     "/projects/:projectId/agent-quality-reviews/:reviewId/findings",
-    authGuard(async (request) => {
+    agentRead(async (request) => {
       const params = agentQualityReviewParamsSchema.parse(request.params);
       const query = listReviewFindingsQuerySchema.parse(request.query);
       const result = await request.appContext.services.agentQualityDriftService.listReviewFindings(

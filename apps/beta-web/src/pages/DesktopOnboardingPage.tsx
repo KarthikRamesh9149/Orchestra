@@ -28,16 +28,33 @@ export function DesktopOnboardingPage(){
    </header>
   </section></main>;
  }
- return <main className="min-h-screen bg-bg px-6 py-10"><section className="mx-auto flex w-full max-w-[980px] flex-col gap-8">
-  <header className="rounded-[24px] border border-[rgba(26,22,18,0.08)] bg-[var(--bg-card)] px-8 py-8"><p className="font-mono text-[11px] uppercase tracking-[0.18em] text-[var(--terracotta-text)]">Orchestra on your Mac</p><h1 className="mt-2 font-sans text-[38px] leading-none text-[var(--text-default)]">Your product brain, locally</h1></header>
-  <section aria-label="Workspace mode" className="grid gap-4 md:grid-cols-2">
-   <div className="rounded-[20px] border border-[rgba(26,22,18,0.08)] bg-[var(--bg-card)] p-6"><h2>Local workspace</h2><p>No hosted account required. Files, evidence and accepted decisions stay in this app’s private storage on your Mac.</p></div>
-   <DesktopSharedSettings/>
-  </section>
-  <section className="rounded-[20px] border border-[rgba(26,22,18,0.08)] bg-[var(--bg-card)] p-6"><h2>Privacy and AI</h2><p>Credentials use macOS-protected storage. Document and database protection relies on your Mac’s disk encryption. Configuring external AI sends relevant evidence to your selected provider for processing.</p><p>Offline reading and evidence search require no AI key. You can configure or remove AI access in Settings; generated answers and research require that setup.</p>
-   <label className="mt-4 flex gap-3"><input type="checkbox" checked={accepted} onChange={event=>setAccepted(event.target.checked)}/>I understand how local storage and optional AI processing work.</label>
-   {error?<p role="alert">{error}</p>:null}
-   <button onClick={()=>void proceed()} disabled={!accepted||busy||status!=='authenticated'} className="mt-4 inline-flex min-h-[48px] items-center justify-center rounded-xl bg-[#1A1612] px-5 font-sans text-[13px] font-medium text-white disabled:opacity-50">{busy?'Saving setup…':'Continue locally'}</button>
-  </section>
- </section></main>;
+ return (
+  <main className="min-h-screen bg-bg px-6 py-10">
+   <div className="mx-auto w-full max-w-[980px]">
+    <header className="mb-7">
+     <p className="font-mono text-[11px] uppercase tracking-[0.18em] text-[var(--terracotta-text)]">Orchestra on your Mac</p>
+     <h1 className="mt-2 text-3xl font-semibold tracking-tight text-[var(--text-default)]">Your product brain, locally</h1>
+     <p className="mt-2 text-sm text-[var(--text-muted)]">Add a project document, check a source and trace a change through review.</p>
+    </header>
+    <section aria-label="Workspace mode" className="grid items-start gap-5 md:grid-cols-2">
+     <section aria-labelledby="local-workspace-heading" className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] p-5">
+      <h2 id="local-workspace-heading" className="text-lg font-medium">Local workspace</h2>
+      <p className="mt-2 text-sm text-[var(--text-muted)]">Files and decisions stay in the app’s private storage on this Mac. Read and search your evidence without an account or AI key.</p>
+      <h3 className="mt-5 border-t border-[var(--border-soft)] pt-4 text-sm font-medium">Privacy and AI</h3>
+      <p className="mt-2 text-sm text-[var(--text-muted)]">macOS protects your credentials. Your documents and database rely on your Mac’s disk encryption.</p>
+      <p className="mt-3 text-sm text-[var(--text-muted)]">Generated answers and research require an AI key in Settings. Using AI sends relevant evidence to your selected provider and may incur charges. You can remove AI access in Settings.</p>
+      <label className="mt-5 flex cursor-pointer items-start gap-3 text-sm">
+       <input className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--desk-action)]" type="checkbox" checked={accepted} disabled={busy} onChange={event=>setAccepted(event.target.checked)}/>
+       I understand how local storage and optional AI processing work.
+      </label>
+      {error?<p role="alert" className="mt-3 text-sm text-[var(--red-text)]">{error}</p>:null}
+      <button type="button" onClick={()=>void proceed()} disabled={!accepted||busy||status!=='authenticated'} className="mt-4 inline-flex min-h-11 w-full items-center justify-center rounded-lg bg-[var(--desk-action)] px-5 text-sm font-medium text-[var(--desk-on-action)] disabled:cursor-not-allowed disabled:opacity-50">
+       {busy?'Saving setup…':'Continue locally'}
+      </button>
+     </section>
+     <DesktopSharedSettings/>
+    </section>
+   </div>
+  </main>
+ );
 }

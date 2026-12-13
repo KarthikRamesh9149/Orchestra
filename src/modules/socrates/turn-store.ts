@@ -4,7 +4,7 @@ import { Prisma, type PrismaClient, type SocratesMessageRole } from "@prisma/cli
 /** Called only after project authorization and stream limits have passed. */
 export async function createSocratesTurn(
   prisma: PrismaClient,
-  input: { projectId: string; userId: string; question: string; viewerState: object }
+  input: { projectId: string; userId: string; question: string; viewerState: object; userPayload?: object }
 ) {
   const [created] = await prisma.$queryRaw<Array<{
     id: string; createdAt: Date; updatedAt: Date;
@@ -16,10 +16,11 @@ export async function createSocratesTurn(
         'dashboard_project', ${JSON.stringify(input.viewerState)}::jsonb, now())
       RETURNING id, created_at, updated_at
     ), messages AS (
-      INSERT INTO socrates_messages(id, session_id, role, content, response_status)
-      SELECT ${randomUUID()}::uuid, id, 'user'::"SocratesMessageRole", ${input.question}, NULL::"SocratesResponseStatus" FROM session
+      INSERT INTO socrates_messages(id, session_id, role, content, response_status, answer_payload_json)
+      SELECT ${randomUUID()}::uuid, id, 'user'::"SocratesMessageRole", ${input.question}, NULL::"SocratesResponseStatus",
+        ${input.userPayload ? JSON.stringify(input.userPayload) : null}::jsonb FROM session
       UNION ALL
-      SELECT ${randomUUID()}::uuid, id, 'assistant'::"SocratesMessageRole", '', 'streaming'::"SocratesResponseStatus" FROM session
+      SELECT ${randomUUID()}::uuid, id, 'assistant'::"SocratesMessageRole", '', 'streaming'::"SocratesResponseStatus", NULL::jsonb FROM session
       RETURNING id, role
     )
     SELECT session.id, session.created_at AS "createdAt", session.updated_at AS "updatedAt",

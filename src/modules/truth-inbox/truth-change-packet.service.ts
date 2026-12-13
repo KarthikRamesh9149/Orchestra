@@ -1,3 +1,8 @@
+import { proposalEvidenceText } from "../changes/approval-wording.js";
+import { assertProposalLineage } from "../../lib/retrieval/lineage.js";
+import { proposalReviewDigest, reviewConflict } from "../changes/decision-snapshot.js";
+import { canReadCommunicationMessage, hasRecordedApproval, readableCommunicationSelect, readableCommunicationWhere }
+  from "../../lib/retrieval/source-access.js";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import { AppError } from "../../app/errors.js";
 import type { TruthInboxService } from "./truth-inbox.service.js";
@@ -25,10 +30,14 @@ export class TruthChangePacketService {
     });
     if (!proposal) throw new AppError(404, "Truth Change Packet source proposal not found", "truth_change_packet_source_not_found");
 
-    return this.proposalPacket(projectId, item, proposal);
+    await assertProposalLineage(this.prisma, projectId, actor.userId, proposal);
+    if (item.reviewDigest && proposalReviewDigest(proposal) !== item.reviewDigest) throw reviewConflict();
+    const packet = await this.proposalPacket(projectId, item, proposal, actor);
+    await assertProposalLineage(this.prisma, projectId, actor.userId, proposal);
+    return packet;
   }
 
-  private async proposalPacket(projectId: string, item: TruthInboxItem, proposal: Proposal): Promise<TruthChangePacket> {
+  private async proposalPacket(projectId: string, item: TruthInboxItem, proposal: Proposal, actor: Actor): Promise<TruthChangePacket> {
     const ids = (type: string) => Array.from(new Set(proposal.links.filter((link) => link.linkType === type).map((link) => link.linkRefId)));
     const messageIds = ids("message");
     const threadIds = ids("thread");
@@ -36,16 +45,16 @@ export class TruthChangePacketService {
     const nodeIds = ids("brain_node");
     const [messages, threads, sections, nodes] = await Promise.all([
       messageIds.length ? this.prisma.communicationMessage.findMany({
-        where: { projectId, id: { in: messageIds }, isDeletedByProvider: false },
+        where: { ...readableCommunicationWhere(projectId), id: { in: messageIds } },
         select: {
+          ...readableCommunicationSelect,
           id: true,
-          provider: true,
           providerPermalink: true,
           senderLabel: true,
           sentAt: true,
           bodyText: true,
           threadId: true,
-          thread: { select: { subject: true } }
+          thread: { select: { ...readableCommunicationSelect.thread.select, subject: true } }
         }
       }) : Promise.resolve([]),
       threadIds.length ? this.prisma.communicationThread.findMany({
@@ -78,7 +87,7 @@ export class TruthChangePacketService {
       }) : Promise.resolve([])
     ]);
 
-    const messageById = new Map(messages.map((row) => [row.id, row]));
+    const messageById = new Map(messages.filter(canReadCommunicationMessage).map((row) => [row.id, row]));
     const threadById = new Map(threads.map((row) => [row.id, row]));
     const sectionById = new Map(sections.map((row) => [row.id, row]));
     const nodeById = new Map(nodes.map((row) => [row.id, row]));
@@ -152,7 +161,7 @@ export class TruthChangePacketService {
     }
 
     const currentAcceptedTruth = affectedProductAreas.filter((reference) => reference.authority === "accepted_truth");
-    if (proposal.decisionRecord?.status === "accepted" && proposal.decisionRecord.projectId === projectId) {
+    if (proposal.decisionRecord?.projectId === projectId && hasRecordedApproval(proposal.decisionRecord)) {
       currentAcceptedTruth.push({
         id: proposal.decisionRecord.id,
         type: "accepted_decision",
@@ -165,7 +174,9 @@ export class TruthChangePacketService {
     }
 
     const prior = summarizeStructured(proposal.oldUnderstandingJson);
-    const proposed = summarizeStructured(proposal.newUnderstandingJson);
+    const accepted = proposal.status === "accepted";
+    const approvedText = hasRecordedApproval(proposal) ? proposalEvidenceText(proposal) : null;
+    const proposed = accepted ? approvedText ? [approvedText] : [] : summarizeStructured(proposal.newUnderstandingJson);
     const impact = asRecord(proposal.impactSummaryJson);
     const blockers = unique([
       ...(newEvidence.length === 0 ? ["No available source evidence is linked to this proposed change."] : []),
@@ -202,6 +213,7 @@ export class TruthChangePacketService {
     };
     const impactMap = await this.truthImpactMapService.buildForProposal({
       projectId,
+      actorUserId: actor.userId,
       item,
       proposal,
       directNodes: nodes,
@@ -222,7 +234,7 @@ export class TruthChangePacketService {
         proposalType: proposal.proposalType,
         status: proposal.status,
         title: proposal.title,
-        summary: proposal.summary,
+        summary: accepted ? approvedText ?? "The approved wording could not be verified." : proposal.summary,
         statements: proposed
       },
       potentialConflict,

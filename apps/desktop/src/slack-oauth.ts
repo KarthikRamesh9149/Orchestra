@@ -1,3 +1,4 @@
+import {ProviderAccessDenied} from './source-access.js';
 import {z} from 'zod';
 import {slackNativeCallback} from './slack-native-callback.js';
 
@@ -24,6 +25,16 @@ export async function slackRequest(method:'oauth.v2.access'|'auth.test'|'auth.re
  // Revocation is retriable after a partially completed disconnect. These errors
  // mean the supplied token is already unusable; never tolerate them on reads.
  if(method==='auth.revoke'&&z.object({ok:z.literal(false),error:z.enum(['token_revoked','token_expired','invalid_auth'])}).safeParse(payload).success)return {ok:true,revoked:true};
+ if(method!=='auth.revoke'){
+  const denied=z.object({ok:z.literal(false),error:z.string()}).safeParse(payload);
+  if(denied.success){
+   const code=denied.data.error;
+   if(['account_inactive','token_revoked','invalid_auth','invalid_refresh_token','missing_scope'].includes(code))
+    throw new ProviderAccessDenied('grant','Slack rejected the connected account.');
+   if(['not_in_channel','channel_not_found','no_permission','is_archived'].includes(code))
+    throw new ProviderAccessDenied('resource','Slack rejected the selected channel.');
+  }
+ }
  if(!z.object({ok:z.literal(true)}).safeParse(payload).success)throw new Error('Slack rejected the request; check access or reconnect.');
  return payload;
 }

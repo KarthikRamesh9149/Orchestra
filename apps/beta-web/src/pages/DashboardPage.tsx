@@ -5,19 +5,17 @@ import {
   ChevronRight,
   ExternalLink,
   GitBranch,
-  GitCommit,
-  GitPullRequest,
   Hash,
   MessageSquare,
   Pencil,
   RefreshCw,
   Trash2,
-  Users,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SiGithub, SiGooglecalendar, SiSlack } from "react-icons/si";
 import { useNavigate } from "react-router-dom";
+import { formatUpdatedAt, ProjectOverview } from "../components/dashboard/ProjectOverview";
 import Avatar from "../components/ui/Avatar";
 import { OperationalStateNotice } from "../components/ui/OperationalStateNotice";
 import { useAuth } from "../context/AuthContext";
@@ -34,12 +32,11 @@ import {
   type OperationalState,
 } from "../lib/api/dashboard";
 import { ApiError } from "../lib/api/client";
+import { operationalError } from "../lib/api/operationalState";
 import type {
   ActivityItem,
   CalendarEvent,
-  DashboardStat,
   GitCommit as GitCommitType,
-  RecentChange,
   SlackMessage,
   SocratesQuery,
   Subscription,
@@ -47,7 +44,7 @@ import type {
   TeamMember,
 } from "../lib/types/dashboard";
 
-const CARD = "card-hover rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] p-6";
+const CARD = "min-w-0 border-t border-[var(--desk-rule)] py-5 [overflow-wrap:anywhere]";
 const EYEBROW = "font-mono text-[11px] uppercase tracking-[0.18em] text-[var(--terracotta-text)]";
 const EYEBROW_MUTED = "font-mono text-[11px] uppercase tracking-[0.18em] text-[var(--text-muted)]";
 const TEAL_LINK = "font-mono text-[10px] uppercase tracking-[0.16em] text-[var(--teal-text)] hover:underline cursor-pointer";
@@ -89,121 +86,9 @@ export function monthlyEquivalent(subscription: Subscription) {
   return 0;
 }
 
-function formatUpdatedAt(value: string | null) {
-  if (!value) return "unknown";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "unknown";
-  return date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
-}
-
 function errorLabel(error: unknown) {
   if (error instanceof ApiError) return `[${error.code}] ${error.message}`;
   return error instanceof Error ? error.message : "The operation failed.";
-}
-
-function useCountUp(target: string, duration = 700) {
-  const match = target.match(/\d+/);
-  const endNum = match ? parseInt(match[0], 10) : null;
-  const [current, setCurrent] = useState(0);
-  useEffect(() => {
-    if (endNum === null) return;
-    setCurrent(0);
-    const start = performance.now();
-    let frame = 0;
-    const tick = (now: number) => {
-      const t = Math.min((now - start) / duration, 1);
-      const eased = 1 - Math.pow(1 - t, 3);
-      setCurrent(Math.round(eased * endNum));
-      if (t < 1) frame = requestAnimationFrame(tick);
-      else setCurrent(endNum);
-    };
-    frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
-  }, [duration, endNum]);
-  if (endNum === null) return target;
-  return target.replace(match![0], String(current));
-}
-
-// ─── Sparkline ────────────────────────────────────────────────────────────────
-
-function Sparkline({ data, color }: { data: number[]; color: string }) {
-  const W = 200;
-  const H = 32;
-  const series = Array.isArray(data) ? data.filter((v) => Number.isFinite(v)) : [];
-
-  // Not enough points to draw a trend — show a flat baseline instead of crashing.
-  if (series.length < 2) {
-    return (
-      <div className="mt-3">
-        <p className="mb-1 text-right font-mono text-[9px] text-[var(--text-muted)]">— no trend yet</p>
-        <svg viewBox={`0 0 ${W} ${H}`} className="w-full" height={H}>
-          <line x1={0} y1={H / 2} x2={W} y2={H / 2} stroke={color} strokeWidth={1.5} strokeOpacity={0.35} strokeDasharray="3 3" />
-        </svg>
-      </div>
-    );
-  }
-
-  const min = Math.min(...series);
-  const max = Math.max(...series);
-  const range = max - min || 1;
-  const pts = series.map((v, i) => ({
-    x: (i / (series.length - 1)) * W,
-    y: H - 4 - ((v - min) / range) * (H - 8),
-  }));
-  const pathD = pts.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x},${p.y}`).join(" ");
-  const fillD = `${pathD} L ${W},${H} L 0,${H} Z`;
-  const last = pts[pts.length - 1];
-  const first = series[0];
-  const pct = first !== 0 ? Math.round(((series[series.length - 1] - first) / first) * 100) : 0;
-  const isUp = pct >= 0;
-  const gradId = `spark-${color.replace("#", "")}`;
-
-  return (
-    <div className="mt-3">
-      <p className="mb-1 text-right font-mono text-[9px]" style={{ color: isUp ? "var(--teal-text)" : "var(--terracotta-text)" }}>
-        {isUp ? "↑" : "↓"} {Math.abs(pct)}% vs last week
-      </p>
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full" height={H}>
-        <defs>
-          <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={color} stopOpacity={0.1} />
-            <stop offset="100%" stopColor={color} stopOpacity={0} />
-          </linearGradient>
-        </defs>
-        <path d={fillD} fill={`url(#${gradId})`} />
-        <path d={pathD} fill="none" stroke={color} strokeWidth={1.5} strokeLinejoin="round" strokeLinecap="round" />
-        <circle cx={last.x} cy={last.y} r={3} fill={color} />
-      </svg>
-    </div>
-  );
-}
-
-// ─── Stat Card ────────────────────────────────────────────────────────────────
-
-const STAT_ICONS = [GitPullRequest, MessageSquare, GitCommit, Users];
-
-function StatCard({ stat, index }: { stat: DashboardStat; index: number }) {
-  const navigate = useNavigate();
-  const Icon = STAT_ICONS[index] ?? GitPullRequest;
-  const displayed = useCountUp(stat.value);
-
-  return (
-    <button
-      type="button"
-      className={`${CARD} group flex w-full cursor-pointer flex-col text-left transition-all duration-150 hover:-translate-y-px hover:shadow-[0_4px_16px_rgba(0,0,0,0.06)]`}
-      onClick={() => navigate(stat.route)}
-    >
-      <div className="flex items-start justify-between">
-        <div className="flex h-9 w-9 items-center justify-center rounded-lg" style={{ background: stat.iconBg }}>
-          <Icon size={18} strokeWidth={1.7} style={{ color: stat.iconColor }} />
-        </div>
-        <ExternalLink size={12} strokeWidth={1.7} className="mt-1 opacity-0 transition-opacity duration-150 group-hover:opacity-40" style={{ color: stat.iconColor }} />
-      </div>
-      <p className="mt-3 font-sans text-[28px] font-medium leading-none text-[var(--text-default)]">{displayed}</p>
-      <p className={`mt-1 ${EYEBROW_MUTED}`}>{stat.label}</p>
-      <Sparkline data={stat.trend} color={stat.iconColor} />
-    </button>
-  );
 }
 
 // ─── Mini Calendar ────────────────────────────────────────────────────────────
@@ -224,11 +109,11 @@ function MiniCalendar({
   return (
     <div className="min-w-0 flex-1">
       <div className="mb-2 flex items-center justify-between">
-        <button type="button" onClick={onPrev} aria-label="Previous month" className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:text-[var(--text-default)]">
+        <button type="button" onClick={onPrev} aria-label="Previous month" className="flex h-7 w-7 items-center justify-center rounded text-[var(--text-muted)] hover:text-[var(--text-default)]">
           <ChevronLeft size={12} strokeWidth={2} />
         </button>
         <p className={`text-center text-[10px] ${EYEBROW_MUTED}`}>{MONTH_NAMES[month]} {year}</p>
-        <button type="button" onClick={onNext} aria-label="Next month" className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:text-[var(--text-default)]">
+        <button type="button" onClick={onNext} aria-label="Next month" className="flex h-7 w-7 items-center justify-center rounded text-[var(--text-muted)] hover:text-[var(--text-default)]">
           <ChevronRight size={12} strokeWidth={2} />
         </button>
       </div>
@@ -244,14 +129,15 @@ function MiniCalendar({
 
           let circleClass = "flex h-6 w-6 items-center justify-center rounded-full font-mono text-[11px] text-[var(--text-default)] transition-colors hover:bg-[var(--bg-hover)]";
           if (isSelected) {
-            circleClass = "flex h-6 w-6 items-center justify-center rounded-full bg-[var(--teal)] font-mono text-[11px] font-medium text-white";
+            circleClass = "flex h-6 w-6 items-center justify-center rounded-full bg-[var(--desk-action)] font-mono text-[11px] font-medium text-[var(--desk-on-action)]";
           } else if (isToday) {
             circleClass = "flex h-6 w-6 items-center justify-center rounded-full font-mono text-[11px] text-[var(--teal-text)] ring-1 ring-[var(--teal)] transition-colors hover:bg-[var(--tint-teal)]";
           }
 
           return (
             <div key={i} className="relative flex h-6 items-center justify-center">
-              <button type="button" className={circleClass} onClick={() => onSelect(day)} aria-label={`Select ${MONTH_NAMES[month]} ${day}, ${year}`}>{day}</button>
+              <button type="button" className={circleClass} onClick={() => onSelect(day)} aria-pressed={isSelected} aria-current={isToday ? "date" : undefined}
+                aria-label={`Select ${MONTH_NAMES[month]} ${day}, ${year} · ${eventCount} event${eventCount === 1 ? "" : "s"}`}>{day}</button>
               {eventCount === 1 && (
                 <span className="pointer-events-none absolute bottom-0 left-1/2 h-1 w-1 -translate-x-1/2 rounded-full bg-[var(--terracotta)]" />
               )}
@@ -314,9 +200,9 @@ function TeamCard({ members, events }: { members: TeamMember[]; events: Calendar
       </div>
 
       <div className="flex flex-col items-start gap-4 sm:flex-row sm:items-center sm:gap-6">
-        <div className="flex items-center">
+        <div className="flex flex-wrap items-center gap-y-2">
           {members.map((m, i) => (
-            <div key={m.id} aria-label={m.name} className="rounded-full ring-2 ring-[var(--bg-card)]" style={{ marginLeft: i === 0 ? 0 : -10, zIndex: 20 - i }}>
+            <div key={m.id} role="img" aria-label={m.name} className="rounded-full ring-2 ring-[var(--bg-card)]" style={{ marginLeft: i === 0 ? 0 : -10, zIndex: 20 - i }}>
               <Avatar seed={m.name} size={36} name={m.name} />
             </div>
           ))}
@@ -331,22 +217,22 @@ function TeamCard({ members, events }: { members: TeamMember[]; events: Calendar
             <div className="bg-[#2A9D8F]" style={{ width: `${(devs / total) * 100}%` }} />
             <div className="bg-[#E5A663]" style={{ width: `${(clients / total) * 100}%` }} />
           </div>
-          <div className="mt-2 flex gap-4">
-            {[{ color: "#7C6FD9", label: "MANAGERS" }, { color: "#2A9D8F", label: "DEVS" }, { color: "#E5A663", label: "CLIENTS" }].map(({ color, label }) => (
+          <div className="mt-2 flex flex-wrap gap-4">
+            {[{ color: "#7C6FD9", label: "manager", count: managers }, { color: "#2A9D8F", label: "developer", count: devs }, { color: "#E5A663", label: "client", count: clients }].map(({ color, label, count }) => (
               <div key={label} className="flex items-center gap-1.5">
                 <span className="h-1.5 w-1.5 rounded-full" style={{ background: color }} />
-                <span className={EYEBROW_MUTED}>{label}</span>
+                <span className={EYEBROW_MUTED}>{count} {label}{count === 1 ? "" : "s"}</span>
               </div>
             ))}
           </div>
         </div>
       </div>
 
-      <div className="h-px bg-[#F2EDE6]" />
+      <div className="h-px bg-[var(--desk-rule)]" />
 
       <div className="flex flex-col gap-5 lg:flex-row lg:gap-6">
         <MiniCalendar year={calYear} month={calMonth} selectedDay={selectedDay} today={today} eventCounts={eventCounts} onSelect={setSelectedDay} onPrev={prevMonth} onNext={nextMonth} />
-        <div className="h-px bg-[#F2EDE6] lg:h-auto lg:w-px" />
+        <div className="h-px bg-[var(--desk-rule)] lg:h-auto lg:w-px" />
         <div className="flex min-w-0 flex-1 flex-col gap-3">
           <p className={EYEBROW}>{dayLabel}</p>
           {selectedEvents.length > 0 ? (
@@ -359,53 +245,13 @@ function TeamCard({ members, events }: { members: TeamMember[]; events: Calendar
                     <span className="truncate font-sans text-[13px] font-medium text-[var(--text-default)]">{ev.title}</span>
                   </div>
                 </div>
-                {ev.duration && <span className="flex-shrink-0 rounded-full bg-[#F2EDE6] px-2 py-0.5 font-mono text-[10px] text-[var(--text-default)]">{ev.duration}</span>}
+                {ev.duration && <span className="flex-shrink-0 rounded-full bg-[var(--desk-rule)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-default)]">{ev.duration}</span>}
               </div>
             ))
           ) : (
-            <p className="font-sans text-[12px] text-[var(--text-muted)]">No meetings on this day</p>
+            <p className="font-sans text-[12px] text-[var(--text-muted)]">No upcoming events shown for this day</p>
           )}
         </div>
-      </div>
-    </div>
-  );
-}
-
-// ─── Recent Changes ───────────────────────────────────────────────────────────
-
-function RecentChangesCard({ changes }: { changes: RecentChange[] }) {
-  const navigate = useNavigate();
-  return (
-    <div className={`${CARD} col-span-12 flex flex-col gap-4 sm:col-span-6 xl:col-span-4`}>
-      <div className="flex items-center justify-between">
-        <p className={EYEBROW}>Recent Changes</p>
-        <button type="button" onClick={() => navigate("/memory?panel=timeline")} className={TEAL_LINK}>VIEW ALL →</button>
-      </div>
-      <div className="flex flex-col gap-2">
-        {changes.map((c) => (
-          <button
-            key={c.id}
-            type="button"
-            onClick={() => navigate(`/memory?panel=timeline&event=${c.id}`)}
-            className="flex items-start gap-3 rounded-lg px-2 py-2 text-left transition-colors hover:bg-[var(--bg-inset)]"
-          >
-            <div
-              className="mt-1 w-[3px] flex-shrink-0 self-stretch rounded-full"
-              style={{ background: c.status === "accepted" ? `linear-gradient(to bottom, #2A9D8F, rgba(42,157,143,0.7))` : `linear-gradient(to bottom, #C84A1F, rgba(200,74,31,0.7))`, minHeight: 36 }}
-            />
-            <div className="min-w-0 flex-1">
-              <p className="truncate font-sans text-[13px] font-medium leading-snug text-[var(--text-default)]">{c.title}</p>
-              <p className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">{c.timeAgo}</p>
-            </div>
-            <span
-              className="mt-0.5 flex-shrink-0 rounded-full px-2 py-0.5 font-mono text-[9px] uppercase tracking-[0.12em]"
-              style={c.status === "accepted" ? { background: "rgba(42,157,143,0.08)", color: "#2A9D8F" } : { background: "rgba(200,74,31,0.08)", color: "#C84A1F" }}
-            >
-              {c.status}
-            </span>
-          </button>
-        ))}
-        {changes.length === 0 && <p className="font-sans text-[12px] text-[var(--text-muted)]">No recent review items.</p>}
       </div>
     </div>
   );
@@ -416,10 +262,10 @@ function RecentChangesCard({ changes }: { changes: RecentChange[] }) {
 function CalendarCard({ events }: { events: CalendarEvent[] }) {
   const navigate = useNavigate();
   return (
-    <div className={`${CARD} col-span-12 flex flex-col gap-4 sm:col-span-6 xl:col-span-4`}>
+    <div className={`${CARD} col-span-12 flex flex-col gap-4 xl:col-span-4`}>
       <button type="button" onClick={() => navigate("/settings#integrations")} className="flex items-center gap-2 hover:opacity-80 transition-opacity text-left">
         <SiGooglecalendar aria-hidden="true" focusable="false" size={14} color="#4285F4" />
-        <p className="font-mono text-[11px] uppercase tracking-[0.18em] text-[var(--text-default)]">Google Calendar</p>
+        <p className="font-mono text-[11px] uppercase tracking-[0.18em] text-[var(--text-default)]">Project calendar</p>
       </button>
       <div className="flex items-center justify-between">
         <p className="font-sans text-[14px] font-medium text-[var(--text-default)]">Upcoming</p>
@@ -444,18 +290,18 @@ function CalendarCard({ events }: { events: CalendarEvent[] }) {
 function SlackCard({ messages }: { messages: SlackMessage[] }) {
   const navigate = useNavigate();
   return (
-    <div className={`${CARD} col-span-12 flex flex-col gap-4 sm:col-span-6 xl:col-span-4`}>
+    <div className={`${CARD} col-span-12 flex flex-col gap-4 sm:col-span-6`}>
       <button type="button" onClick={() => navigate("/settings#integrations")} className="flex items-center gap-2 hover:opacity-80 transition-opacity text-left">
         <SiSlack aria-hidden="true" focusable="false" size={14} color="#4A154B" />
         <p className="font-mono text-[11px] uppercase tracking-[0.18em] text-[var(--text-default)]">Slack</p>
       </button>
       <div className="flex items-center justify-between">
-        <span className="font-mono text-[12px] text-[var(--text-default)]">{messages[0]?.channelName ? `#${messages[0].channelName}` : "No channel connected"}</span>
+        <span className="font-mono text-[12px] text-[var(--text-default)]">{messages[0]?.channelName ? `#${messages[0].channelName}` : "Recent channels"}</span>
         <span className="rounded-full bg-[rgba(200,74,31,0.08)] px-2 py-0.5 font-mono text-[10px] text-[var(--terracotta-text)]">{messages.length} recent</span>
       </div>
       <div className="flex flex-col gap-3">
         {messages.map((m) => (
-          <button key={m.id} type="button" onClick={() => navigate("/memory?panel=timeline&source=slack")} className="flex items-start gap-3 text-left hover:opacity-80 transition-opacity">
+          <button key={m.id} type="button" onClick={() => navigate("/timeline?source=slack")} className="flex items-start gap-3 text-left hover:opacity-80 transition-opacity">
             <Avatar seed={m.authorName} size={28} name={m.authorName} />
             <div className="min-w-0">
               <p className="font-sans text-[12px]">
@@ -475,18 +321,18 @@ function SlackCard({ messages }: { messages: SlackMessage[] }) {
 function GitBranchCard({ commits }: { commits: GitCommitType[] }) {
   const navigate = useNavigate();
   return (
-    <div className={`${CARD} col-span-12 flex flex-col gap-4 sm:col-span-6 xl:col-span-4`}>
+    <div className={`${CARD} col-span-12 flex flex-col gap-4 sm:col-span-6`}>
       <button type="button" onClick={() => navigate("/settings#integrations")} className="flex items-center gap-2 hover:opacity-80 transition-opacity text-left">
         <SiGithub aria-hidden="true" focusable="false" size={14} className="github-dark-invert text-[var(--text-default)]" />
         <p className="font-mono text-[11px] uppercase tracking-[0.18em] text-[var(--text-default)]">GitHub</p>
       </button>
       <div className="flex items-center justify-between">
-        <span className="truncate font-mono text-[12px] text-[var(--text-default)]">{commits[0]?.repository ?? "No repository connected"}</span>
+        <span className="truncate font-mono text-[12px] text-[var(--text-default)]">{commits[0]?.repository ?? "Recent commits"}</span>
         {commits[0]?.branch && <span className="rounded-full bg-[rgba(200,74,31,0.08)] px-2 py-0.5 font-mono text-[10px] text-[var(--terracotta-text)]">{commits[0].branch}</span>}
       </div>
       <div className="flex flex-col gap-3">
         {commits.map((c) => (
-          <button key={c.hash} type="button" onClick={() => navigate(`/memory?panel=timeline&source=github&ref=${encodeURIComponent(c.hash)}`)} className="flex flex-col gap-0.5 text-left hover:opacity-80 transition-opacity">
+          <button key={c.hash} type="button" onClick={() => navigate("/timeline?source=github")} className="flex flex-col gap-0.5 text-left hover:opacity-80 transition-opacity">
             <div className="flex items-center gap-2">
               <span className="font-mono text-[11px] text-[var(--teal-text)]">{c.hash}</span>
               <p className="truncate font-sans text-[12px] font-medium text-[var(--text-default)]">{c.message}</p>
@@ -515,7 +361,7 @@ function ActivityFeedCard({ items }: { items: ActivityItem[] }) {
   return (
     <div className={`${CARD} col-span-12 flex flex-col gap-4 xl:col-span-7`}>
       <p className={EYEBROW}>Recent Activity</p>
-      <div className="flex flex-col divide-y divide-[#F2EDE6]">
+      <div className="flex flex-col divide-y divide-[var(--desk-rule)]">
         {items.map((item) => {
           const style = SOURCE_STYLES[item.source] ?? DEFAULT_SOURCE_STYLE;
           return (
@@ -689,7 +535,7 @@ function SubscriptionsCard({ subs, canManage, mutatingId, onAddSub, onEdit, onDe
         {subs.map((s) => {
           const externalUrl = safeExternalUrl(s.externalRef);
           return (
-          <div key={s.id} className="group rounded-lg border border-[#F2EDE6] bg-[var(--bg-inset)] p-4 transition-all hover:-translate-y-px hover:border-[var(--border-soft)] hover:shadow-[0_2px_8px_rgba(0,0,0,0.04)]">
+          <div key={s.id} className="group rounded-lg border border-[var(--desk-rule)] bg-[var(--bg-inset)] p-4 transition-all hover:-translate-y-px hover:border-[var(--border-soft)] hover:shadow-[0_2px_8px_rgba(0,0,0,0.04)]">
             <div className="flex items-center gap-3">
               <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-lg text-[16px]" style={{ background: s.iconBg, color: s.iconTextColor }}>
                 {s.iconLabel}
@@ -712,8 +558,8 @@ function SubscriptionsCard({ subs, canManage, mutatingId, onAddSub, onEdit, onDe
             <div className="mt-3 flex items-center justify-between border-t border-[var(--border-soft)] pt-3">
               <span className="font-mono text-[9px] uppercase text-[var(--text-muted)]">{s.status}{s.renewsAt ? ` · renews ${new Date(s.renewsAt).toLocaleDateString()}` : ""}</span>
               {canManage && <div className="flex gap-2">
-                <button type="button" onClick={() => onEdit(s)} aria-label={`Edit ${s.name}`} disabled={mutatingId === s.id}><Pencil size={13} /></button>
-                <button type="button" onClick={() => onDelete(s)} aria-label={`Delete ${s.name}`} disabled={mutatingId === s.id} className="text-[var(--terracotta-text)]"><Trash2 size={13} /></button>
+                <button type="button" onClick={() => onEdit(s)} aria-label={`Edit ${s.name}`} disabled={!!mutatingId} className="grid h-8 w-8 place-items-center"><Pencil size={15} /></button>
+                <button type="button" onClick={() => onDelete(s)} aria-label={`Delete ${s.name}`} disabled={!!mutatingId} className="grid h-8 w-8 place-items-center text-[var(--terracotta-text)]"><Trash2 size={15} /></button>
               </div>}
             </div>
           </div>
@@ -723,6 +569,7 @@ function SubscriptionsCard({ subs, canManage, mutatingId, onAddSub, onEdit, onDe
       {canManage && <button
         type="button"
         onClick={onAddSub}
+        disabled={!!mutatingId}
         className="flex w-full items-center justify-center rounded-lg border border-dashed border-[var(--border-soft)] py-3 font-mono text-[11px] uppercase tracking-[0.14em] text-[var(--text-muted)] transition-colors hover:border-[#C84A1F] hover:text-[var(--terracotta-text)]"
       >
         + Add Subscription
@@ -734,9 +581,13 @@ function SubscriptionsCard({ subs, canManage, mutatingId, onAddSub, onEdit, onDe
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
 export function DashboardPage() {
-  const { activeProject } = useAuth();
-  const projectId = activeProject?.id;
-  const canManage = activeProject?.projectRole === "manager";
+  const { user, activeProject } = useAuth();
+  if (!activeProject?.id) return <p role="status">Select a project to see its dashboard.</p>;
+  return <ProjectDashboard key={JSON.stringify([user?.id, activeProject.id, activeProject.projectRole])}
+    projectId={activeProject.id} canManage={activeProject.projectRole === "manager"}/>;
+}
+
+function ProjectDashboard({ projectId, canManage }: { projectId: string; canManage: boolean }) {
 
   const [data, setData] = useState<DashboardData | null>(null);
   const [subscriptions, setSubscriptions] = useState<Subscription[]>([]);
@@ -745,49 +596,67 @@ export function DashboardPage() {
   const [subscriptionModal, setSubscriptionModal] = useState<Subscription | null | undefined>(undefined);
   const [mutatingId, setMutatingId] = useState<string | null>(null);
   const [mutationError, setMutationError] = useState<string | null>(null);
-  const [shimmer, setShimmer] = useState(false);
-
-  const acceptDashboard = useCallback((result: DashboardData) => {
-    setData(result);
-    setSubscriptions(result.subscriptions);
-  }, []);
-
-  const loadDashboard = useCallback(async (id: string) => {
-    const state = await loadOperationalState(() => getDashboard(id), () => false);
+  const pending = useRef<AbortController | null>(null);
+  const loadDashboard = useCallback(async (refresh: boolean) => {
+    pending.current?.abort();
+    const controller = new AbortController();
+    pending.current = controller;
+    const { signal } = controller;
+    if (refresh) setRefreshing(true);
+    else setDashboardState({ state: "loading" });
+    const state = await loadOperationalState(
+      () => refresh ? refreshDashboard(projectId, signal) : getDashboard(projectId, { signal }), () => false
+    );
+    if (signal.aborted) return;
     setDashboardState(state);
-    if (state.state === "ready") acceptDashboard(state.data);
-  }, [acceptDashboard]);
+    setRefreshing(false);
+    if (state.state === "ready") {
+      setMutationError(null);
+      setData(state.data);
+      setSubscriptions(state.data.subscriptions);
+    } else {
+      // A failed refresh is not authority to keep exposing a stale projection.
+      setData(null);
+      setSubscriptions([]);
+      setSubscriptionModal(undefined);
+      setMutationError(null);
+    }
+  }, [projectId]);
 
   useEffect(() => {
-    if (!projectId) return;
-    setData(null);
-    setSubscriptions([]);
-    setDashboardState({ state: "loading" });
-    void loadDashboard(projectId);
-  }, [loadDashboard, projectId]);
+    void loadDashboard(false);
+    return () => pending.current?.abort();
+  }, [loadDashboard]);
 
-  const handleRefresh = async () => {
-    if (!projectId) return;
-    setRefreshing(true);
-    setShimmer(true);
-    const state = await loadOperationalState(() => refreshDashboard(projectId), () => false);
-    setDashboardState(state);
-    if (state.state === "ready") acceptDashboard(state.data);
-    setRefreshing(false);
-    setShimmer(false);
+  const withdrawDashboard = (caught: unknown, confirmation?: string) => {
+    const failure = operationalError(caught);
+    if (!("error" in failure) || (!confirmation && failure.state !== "forbidden")) return false;
+    setData(null);
+    setSubscriptionModal(undefined);
+    setSubscriptions([]);
+    setDashboardState(confirmation ? {...failure, error: {...failure.error,
+      message: `${confirmation} The updated list couldn’t be loaded. Refresh to check it. ${failure.error.message}`}} : failure);
+    return true;
   };
 
-  const reloadSubscriptions = async () => {
-    if (!projectId) return;
-    setSubscriptions(await listSubscriptions(projectId));
+  const reloadSubscriptions = async (confirmation: string) => {
+    // A confirmed write must never turn back into a resubmittable form
+    // if the independent read fails or access was withdrawn meanwhile.
+    try { setSubscriptions(await listSubscriptions(projectId)); }
+    catch (caught) { withdrawDashboard(caught, confirmation); }
   };
 
   const handleSaveSubscription = async (input: SubscriptionInput) => {
     if (!projectId) return;
     setMutationError(null);
-    if (subscriptionModal) await updateSubscription(projectId, subscriptionModal.id, input);
-    else await createSubscription(projectId, input);
-    await reloadSubscriptions();
+    try {
+      if (subscriptionModal) await updateSubscription(projectId, subscriptionModal.id, input);
+      else await createSubscription(projectId, input);
+    } catch (caught) {
+      if (!withdrawDashboard(caught)) throw caught;
+      return;
+    }
+    await reloadSubscriptions("Subscription saved.");
   };
 
   const handleDeleteSubscription = async (subscription: Subscription) => {
@@ -796,60 +665,55 @@ export function DashboardPage() {
     setMutationError(null);
     try {
       await deleteSubscription(projectId, subscription.id);
-      await reloadSubscriptions();
+      await reloadSubscriptions("Subscription deleted.");
     } catch (caught) {
-      setMutationError(errorLabel(caught));
+      if (!withdrawDashboard(caught)) setMutationError(errorLabel(caught));
     } finally {
       setMutatingId(null);
     }
   };
 
-  if (!data && dashboardState.state === "loading") {
-    return (
-      <div className="flex h-full items-center justify-center">
-        <p className="font-mono text-[12px] uppercase tracking-[0.16em] text-[var(--text-muted)]">Loading...</p>
+  if (!data) {
+    return <div className="desk-scroll">
+      <div className="desk-page">
+        {dashboardState.state !== "loading" && <header className="desk-head"><h1>Dashboard</h1></header>}
+        <div className="mt-8">
+          {dashboardState.state === "loading"
+            ? <p role="status" className="text-sm text-[var(--text-muted)]">Checking project access and loading changes…</p>
+            : <OperationalStateNotice value={dashboardState} onRetry={() => void loadDashboard(false)} />}
+        </div>
       </div>
-    );
+    </div>;
   }
 
-  if (!data) {
-    return <div className="flex h-full items-center justify-center p-8"><OperationalStateNotice value={dashboardState} onRetry={() => projectId && void loadDashboard(projectId)} /></div>;
-  }
+  const showPreview = (source: "slack" | "github") =>
+    !data.coverage || ["ready", "empty", "unknown"].includes(data.coverage[source].state);
 
   return (
-    <div className="h-full overflow-y-auto px-4 py-5 sm:px-8 sm:py-8">
-      <header className="flex flex-col items-start gap-4 sm:flex-row sm:justify-between">
+    <div className="desk-scroll">
+      <div className="desk-page">
+      <header className="desk-head flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h1 className="font-sans text-[36px] font-medium leading-none tracking-tight text-[var(--text-default)] sm:text-[46px]">Dashboard</h1>
-          <div className="mt-2.5 flex flex-col gap-1">
-            <div className="h-px w-20 bg-[#C84A1F]" />
-            <div className="h-px w-10 bg-[var(--border-soft)]" />
-          </div>
-          <p className="mt-3 font-sans text-[14px] text-[var(--text-muted)]">Everything happening across your project, in one view.</p>
+          <h1>Dashboard</h1>
+          <p>Review changes and check which sources are up to date.</p>
         </div>
-        <button type="button" onClick={() => void handleRefresh()} disabled={refreshing} className="mt-1 flex items-center gap-2 text-[var(--text-muted)] hover:text-[var(--text-default)] disabled:opacity-60">
-          <RefreshCw size={13} strokeWidth={1.7} style={{ transform: refreshing ? "rotate(360deg)" : "rotate(0deg)", transition: "transform 600ms ease" }} />
-          <span className="font-mono text-[10px] uppercase tracking-[0.12em]">Updated {formatUpdatedAt(data.updatedAt)}</span>
+        <button type="button" onClick={() => void loadDashboard(true)} disabled={refreshing || Boolean(mutatingId) || subscriptionModal !== undefined}
+          className="desk-secondary disabled:opacity-70">
+          <RefreshCw aria-hidden="true" size={14} className={refreshing ? "motion-safe:animate-spin" : ""}/>
+          <span aria-live="polite">{refreshing ? "Refreshing…" : `Refresh · Updated ${formatUpdatedAt(data.updatedAt)}`}</span>
         </button>
       </header>
 
-      {dashboardState.state !== "ready" && <div className="mt-6"><OperationalStateNotice value={dashboardState} onRetry={() => void handleRefresh()} /></div>}
-      {mutationError && <p role="alert" className="mt-6 rounded-lg border border-[#C84A1F]/30 bg-[#C84A1F]/5 px-4 py-3 font-mono text-[11px] text-[var(--terracotta-text)]">{mutationError}</p>}
-
-      <div className={`mt-8 grid grid-cols-12 gap-4 transition-opacity duration-300 sm:gap-6 ${shimmer ? "opacity-70" : "opacity-100"}`}>
-        {data.stats.map((stat, i) => (
-          <div key={stat.id} className="col-span-12 sm:col-span-6 xl:col-span-3">
-            <StatCard stat={stat} index={i} />
-          </div>
-        ))}
+      {mutationError && <p role="alert" className="mt-6 rounded-lg border border-[var(--desk-rule)] px-4 py-3 text-sm text-[var(--red-text)]">{mutationError}</p>}
+      <ProjectOverview data={data}/>
+      <div className="mt-7 grid grid-cols-12 gap-y-3 sm:gap-x-6 xl:gap-x-8">
         <TeamCard members={data.team} events={data.calendarEvents} />
-        <RecentChangesCard changes={data.changes} />
         <CalendarCard events={data.calendarEvents} />
-        <SlackCard messages={data.slackMessages} />
-        <GitBranchCard commits={data.gitCommits} />
+        {showPreview("slack") && <SlackCard messages={data.slackMessages} />}
+        {showPreview("github") && <GitBranchCard commits={data.gitCommits} />}
         <ActivityFeedCard items={data.activity} />
         <SocratesQueriesCard queries={data.socratesQueries} />
-        <SubscriptionsCard subs={subscriptions} canManage={canManage} mutatingId={mutatingId} onAddSub={() => setSubscriptionModal(null)} onEdit={setSubscriptionModal} onDelete={(subscription) => void handleDeleteSubscription(subscription)} />
+        {data.subscriptionsEnabled !== false && <SubscriptionsCard subs={subscriptions} canManage={canManage && !refreshing} mutatingId={mutatingId} onAddSub={() => setSubscriptionModal(null)} onEdit={setSubscriptionModal} onDelete={(subscription) => void handleDeleteSubscription(subscription)} />}
       </div>
 
       <AnimatePresence>
@@ -861,6 +725,7 @@ export function DashboardPage() {
           />
         )}
       </AnimatePresence>
+      </div>
     </div>
   );
 }

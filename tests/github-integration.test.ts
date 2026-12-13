@@ -812,3 +812,44 @@ function jsonResponse(body: unknown) {
     headers: { "content-type": "application/json" }
   });
 }
+
+it("records only fixed GitHub backfill and webhook failures and projects legacy diagnostics safely", async () => {
+  const marker = "private.example.invalid/github";
+  const audit = { record: vi.fn() };
+  const gitHubSyncRun = { create: vi.fn().mockResolvedValue({ id: "sync" }), update: vi.fn() };
+  const gitHubWebhookEvent = { findFirst: vi.fn().mockResolvedValue({ id: "retry", status: "failed", updatedAt: new Date(0) }),
+    updateMany: vi.fn().mockResolvedValue({ count: 1 }) };
+  const service = new GitHubIntegrationService({ gitHubSyncRun, gitHubWebhookEvent,
+    gitHubRepositoryProjectLink: { findFirst: vi.fn().mockResolvedValue({ id: "link" }) }
+  } as never, { ...env, GITHUB_BACKFILL_ENABLED: true } as never, { ensureProjectManager: vi.fn() } as never, audit as never);
+  vi.spyOn(service as any, "runReadOnlyBackfill").mockRejectedValue(new AppError(502, marker, marker));
+  await expect(service.triggerBackfill("project", { userId: "user", orgId: "org" },
+    { dryRun: false, mode: "incremental" } as never)).rejects.toMatchObject({ code: "github_backfill_failed" });
+  expect(gitHubSyncRun.update.mock.calls[0][0].data.errorsJson).toEqual([{ code: "github_backfill_failed", message: "GitHub read-only backfill failed" }]);
+  vi.spyOn(service as any, "processWebhookEvent").mockRejectedValue(new Error(marker));
+  await expect(service.handleWebhook({ rawBody: "{}", body: {}, headers: {
+    "x-github-delivery": "retry-delivery", "x-github-event": "push",
+    "x-hub-signature-256": createGitHubWebhookSignature("{}", env.GITHUB_APP_WEBHOOK_SECRET)
+  } })).rejects.toMatchObject({ code: "github_webhook_processing_failed" });
+  const failure = gitHubWebhookEvent.updateMany.mock.calls[1][0];
+  expect(failure.where.errorMessage).toBe(gitHubWebhookEvent.updateMany.mock.calls[0][0].data.errorMessage);
+  expect(failure.data.errorMessage).toBe("github_webhook_processing_failed");
+  const dto = service["toSyncRunDto"]({ startedAt: new Date(), createdAt: new Date(), status: "failed",
+    errorsJson: [{ code: marker, message: marker }], warningsJson: ["branches backfill skipped: " + marker] } as never);
+  expect(JSON.stringify([audit.record.mock.calls, dto, gitHubSyncRun.update.mock.calls, failure])).not.toContain(marker);
+  expect(dto.warnings).toEqual(["Some GitHub history could not be imported."]);
+});
+
+it("keeps partial GitHub results usable without persisting an exception in warnings", async () => {
+  const service = new GitHubIntegrationService({ gitHubRepository: { update: vi.fn() } } as never,
+    env as never, {} as never, {} as never);
+  vi.spyOn(service as any, "writeEvidenceForRepository").mockResolvedValue(undefined);
+  vi.spyOn(service as any, "githubRequest")
+    .mockResolvedValueOnce({ id: 1, full_name: "sample/docs" })
+    .mockRejectedValue(new AppError(502, "private.fixture/result", "github_unexpected"));
+  const result = await service["runReadOnlyBackfill"]({ installation: { githubInstallationId: "1" },
+    repository: { owner: "sample", name: "docs" } } as never, { mode: "incremental" } as never);
+  expect(result.warnings).toEqual(["Some GitHub branches could not be imported.",
+    "Some GitHub pull requests could not be imported.", "Some GitHub commits could not be imported."]);
+  expect(result.counts.repositories).toBe(1);
+});

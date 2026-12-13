@@ -1,4 +1,5 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
+import { withAuthenticatedRequest } from "../lib/auth/request-context.js";
 import { AppError } from "./errors.js";
 import {
   authorizeActiveOrganization,
@@ -76,16 +77,20 @@ export function requireTruthApprover(request: FastifyRequest) {
 }
 
 export function blockClientInternalAccess(request: FastifyRequest) {
-  const activeRole = request.projectAuthorization?.projectRole ?? request.authUser?.workspaceRoleDefault;
-  if (activeRole === "client") {
+  if (request.authUser?.workspaceRoleDefault === "client" || request.projectAuthorization?.projectRole === "client") {
     throw new AppError(403, "Client users must use the client portal", "client_internal_access_forbidden");
   }
+}
+
+function runAuthenticated(request: FastifyRequest, run: () => Promise<unknown>) {
+  const { exp } = request.user as { exp?: number };
+  return withAuthenticatedRequest({ ...request.authUser!, accessExpiresAt: exp }, run);
 }
 
 export function authGuard(handler: (request: FastifyRequest, reply: FastifyReply) => Promise<unknown>) {
   return async (request: FastifyRequest, reply: FastifyReply) => {
     await requireAuth(request);
-    return handler(request, reply);
+    return runAuthenticated(request, () => handler(request, reply));
   };
 }
 
@@ -94,6 +99,6 @@ export function internalAuthGuard(handler: (request: FastifyRequest, reply: Fast
     await requireAuth(request);
     await requireActiveProjectContext(request);
     blockClientInternalAccess(request);
-    return handler(request, reply);
+    return runAuthenticated(request, () => handler(request, reply));
   };
 }

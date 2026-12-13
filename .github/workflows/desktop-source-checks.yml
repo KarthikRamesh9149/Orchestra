@@ -32,7 +32,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6, Node 24
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - name: Install locked dependencies
         run: |
           npm ci
@@ -47,6 +47,7 @@ jobs:
         run: |
           node scripts/desktop/inventory.mjs --check
           node scripts/desktop/verify-import.mjs --check
+          node scripts/desktop/mission-trace.mjs --check
       - name: Prepare bounded Mac fixture path on the disposable Linux runner
         # These tests use a short path for macOS Unix-domain socket limits.
         # This creates only a runner-owned private test directory, not app state.
@@ -71,6 +72,8 @@ jobs:
           npm --prefix apps/beta-web test
           npm --prefix apps/beta-web run test:styles
           npm --prefix apps/beta-web run build
+      - name: Linux keyboard selection, recovery and two-worker navigation timing
+        run: npm --prefix apps/beta-web run test:e2e -- e2e/workspace-access.spec.ts e2e/research-recovery.spec.ts e2e/warm-navigation.spec.ts --retries=0 --workers=2
       - name: Extension build
         run: npm --prefix apps/vscode-extension run build
       - name: Fresh isolated database and migrations
@@ -93,6 +96,38 @@ jobs:
         if: ${{ !cancelled() }}
         run: npm run beta:web:no-prod-mocks
 
+  # All visual references were reviewed on Apple silicon. Keep the full
+  # Chromium suite and the original thresholds on the same rendering platform.
+  browser:
+    if: ${{ toJSON(github.event.repository.private) == 'false' && github.event_name != 'schedule' }}
+    runs-on: macos-26
+    timeout-minutes: 20
+    env:
+      CI: 'true'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6, Node 24
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6, Node 24
+        with:
+          node-version: '24.24.0'
+      - name: Install locked root dependencies for the shared PDF fixture
+        run: npm ci --include=dev --ignore-scripts
+      - name: Check that the browser upload fixture loads
+        run: node --input-type=module -e "await import('./scripts/desktop/pdf-fixtures.mjs')"
+      - name: Install the locked frontend and Chromium
+        working-directory: apps/beta-web
+        run: |
+          npm ci
+          npx --no-install playwright install chromium
+      - name: Verify approved visual references
+        working-directory: apps/beta-web/e2e/references/v2
+        run: shasum -a 256 -c SHA256SUMS
+      # Run all projects sequentially on the three-core Mac so two browser
+      # processes do not contend during the same animation-frame measurement.
+      - name: Chromium journeys, accessibility and visual comparisons
+        run: npm --prefix apps/beta-web run test:e2e -- --retries=0 --workers=1
+
   dependency-audit:
     if: ${{ toJSON(github.event.repository.private) == 'false' }}
     runs-on: ubuntu-24.04
@@ -103,7 +138,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6, Node 24
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       # No install or lifecycle scripts. Audit each locked tree even if
       # another tree fails, without suppressing any severity or exit code.
       - name: Backend dependency audit

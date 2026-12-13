@@ -1,3 +1,4 @@
+import { revokeSessionRows } from "../../lib/auth/session-revocation.js";
 import { AppError } from "../../app/errors.js";
 import type { AuditService } from "../audit/service.js";
 import { Prisma, type PrismaClient, type ProjectRole } from "@prisma/client";
@@ -336,7 +337,7 @@ export class MeService {
 
   async revokeSession(actor: Actor, sessionId: string) {
     await this.findActiveUser(actor);
-    const result = await this.prisma.refreshToken.updateMany({
+    const result = await revokeSessionRows(this.prisma, actor.userId, {
       where: {
         sessionId,
         userId: actor.userId,
@@ -344,7 +345,7 @@ export class MeService {
         reuseDetectedAt: null
       },
       data: { revokedAt: new Date(), revokeReason: "user_revoked" }
-    });
+    }, actor.orgId);
     if (result.count === 0) {
       throw new AppError(404, "Session not found", "session_not_found");
     }
@@ -362,7 +363,7 @@ export class MeService {
   async revokeAllSessions(actor: Actor, input?: { includeCurrent?: boolean; currentSessionId?: string }) {
     await this.findActiveUser(actor);
     const currentSessionId = input?.currentSessionId;
-    const result = await this.prisma.refreshToken.updateMany({
+    const result = await revokeSessionRows(this.prisma, actor.userId, {
       where: {
         userId: actor.userId,
         revokedAt: null,
@@ -370,7 +371,7 @@ export class MeService {
         ...(input?.includeCurrent || !currentSessionId ? {} : { sessionId: { not: currentSessionId } })
       },
       data: { revokedAt: new Date(), revokeReason: "user_revoked_all" }
-    });
+    }, actor.orgId);
     await this.auditService.record({
       orgId: actor.orgId,
       actorUserId: actor.userId,
@@ -383,6 +384,10 @@ export class MeService {
   }
 
   async listWorkspaces(actor: Actor, currentSessionId?: string) {
+    return this.authorizedWorkspaces(actor, currentSessionId);
+  }
+
+  private async authorizedWorkspaces(actor: Actor, currentSessionId?: string, onlyProjectId?: string) {
     // One fresh read, not nested Prisma relation SELECTs over a remote DB.
     // Organization and project membership are both required for every row.
     const rows = await this.prisma.$queryRaw<Array<{
@@ -392,26 +397,37 @@ export class MeService {
       lastOpenedAt: Date | null; current: boolean;
     }>>(Prisma.sql`
       WITH active_session AS (
-        SELECT active_project_id, last_used_at FROM public.refresh_tokens
+        SELECT id, active_project_id, last_used_at FROM public.refresh_tokens
         WHERE session_id = ${currentSessionId ?? null}::uuid
+          AND EXISTS (SELECT 1 FROM public.organization_memberships home
+            WHERE home.organization_id = ${actor.orgId}::uuid AND home.user_id = ${actor.userId}::uuid AND home.is_active)
           AND user_id = ${actor.userId}::uuid AND org_id = ${actor.orgId}::uuid
-          AND revoked_at IS NULL AND reuse_detected_at IS NULL AND expires_at > ${new Date()}
+          AND revoked_at IS NULL AND replaced_at IS NULL AND reuse_detected_at IS NULL AND expires_at > ${new Date()}
         ORDER BY last_used_at DESC LIMIT 1
       )
       SELECT p.id AS "projectId", p.name, p.slug, p.org_id AS "organizationId",
         o.name AS "organizationName", o.slug AS "organizationSlug", pm.project_role AS role,
-        (pm.project_role = 'manager' OR pm.can_approve_truth_changes) AS "canApproveTruthChanges",
-        (SELECT count(*)::int FROM public.project_members c WHERE c.project_id = p.id AND c.is_active) AS "memberCount",
+        (pm.project_role = 'manager' OR (pm.project_role = 'dev' AND pm.can_approve_truth_changes))
+          AS "canApproveTruthChanges",
+        (SELECT count(*)::int FROM public.project_members c
+          JOIN public.users cu ON cu.id = c.user_id AND cu.is_active
+          JOIN public.organization_memberships cm ON cm.organization_id = p.org_id AND cm.user_id = c.user_id AND cm.is_active
+          WHERE c.project_id = p.id AND c.is_active AND (c.project_role = 'client' OR cm.workspace_role_default <> 'client')
+        ) AS "memberCount",
         p.created_at AS "createdAt",
         CASE WHEN s.active_project_id = p.id THEN s.last_used_at END AS "lastOpenedAt",
         COALESCE(s.active_project_id = p.id, false) AS current
       FROM public.project_members pm
       JOIN public.projects p ON p.id = pm.project_id AND p.status = 'active'
+      JOIN public.users u ON u.id = pm.user_id AND u.is_active
       JOIN public.organization_memberships m ON m.organization_id = p.org_id
         AND m.user_id = pm.user_id AND m.is_active
       JOIN public.organizations o ON o.id = p.org_id
       LEFT JOIN active_session s ON true
       WHERE pm.user_id = ${actor.userId}::uuid AND pm.is_active
+        ${currentSessionId === undefined ? Prisma.empty : Prisma.sql`AND s.id IS NOT NULL`}
+        AND (pm.project_role = 'client' OR m.workspace_role_default <> 'client')
+        ${onlyProjectId ? Prisma.sql`AND p.id = ${onlyProjectId}::uuid` : Prisma.empty}
       ORDER BY pm.joined_at ASC
     `);
     return rows.map((row) => ({
@@ -424,47 +440,9 @@ export class MeService {
   }
 
   async switchWorkspace(actor: Actor, projectId: string) {
-    const member = await this.prisma.projectMember.findFirst({
-      where: { projectId, userId: actor.userId, isActive: true, project: { status: "active" } },
-      select: {
-        projectRole: true,
-        canApproveTruthChanges: true,
-        project: {
-          select: {
-            id: true,
-            orgId: true,
-            name: true,
-            slug: true,
-            status: true,
-            createdAt: true,
-            organization: { select: { name: true, slug: true } },
-            _count: { select: { members: { where: { isActive: true } } } }
-          }
-        }
-      }
-    });
-    if (!member) throw new AppError(403, "Workspace access is no longer available", "workspace_access_forbidden");
-    const membership = await this.prisma.organizationMembership.findUnique({
-      where: { organizationId_userId: { organizationId: member.project.orgId, userId: actor.userId } }
-    });
-    if (!membership?.isActive) throw new AppError(403, "Workspace access is no longer available", "workspace_access_forbidden");
-    const project = member.project;
-    return {
-      projectId: project.id,
-      name: project.name,
-      slug: project.slug,
-      organizationId: project.orgId,
-      organizationName: project.organization.name,
-      organizationSlug: project.organization.slug,
-      role: member.projectRole,
-      isActive: project.status === "active",
-      canApproveTruthChanges: member.projectRole === "manager" || Boolean(member.canApproveTruthChanges),
-      memberCount: project._count.members,
-      planLabel: "Private pilot",
-      createdAt: project.createdAt.toISOString(),
-      lastOpenedAt: null,
-      current: true
-    };
+    const [workspace] = await this.authorizedWorkspaces(actor, undefined, projectId);
+    if (!workspace) throw new AppError(403, "Workspace access is no longer available", "workspace_access_forbidden");
+    return { ...workspace, current: true };
   }
 
   private async findActiveUser(actor: Actor) {

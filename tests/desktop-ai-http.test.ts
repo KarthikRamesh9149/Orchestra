@@ -1,3 +1,4 @@
+import { withAiDispatch } from "../src/lib/ai/dispatch.js";
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
 import type {IncomingMessage} from 'node:http';
@@ -73,6 +74,19 @@ describe('desktop AI endpoint validation', () => {
 });
 
 describe('desktop AI pinned HTTPS boundary', () => {
+  it('withholds the request after a source disappears during DNS resolution', async () => {
+    network('{"ok":true}');
+    let closed = false;
+    mocks.lookup.mockImplementationOnce(async () => {
+      closed = true;
+      return [{address:'93.184.216.34', family:4}];
+    });
+    const guard = vi.fn(async () => { if (closed) throw new Error("removed during DNS"); });
+    await expect(withAiDispatch(guard, post)).rejects.toMatchObject({code:"source_access_changed"});
+    expect(guard).toHaveBeenCalledOnce();
+    expect(mocks.request).not.toHaveBeenCalled();
+  });
+
   it('resolves once and pins that public address without proxies, redirects or pooled sockets', async () => {
     const {request} = network('{"ok":true}');
     const result = await post();

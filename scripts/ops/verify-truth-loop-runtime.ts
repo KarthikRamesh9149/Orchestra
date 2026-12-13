@@ -97,7 +97,7 @@ async function main() {
   const proposalId = String(created.id ?? "");
   if (!proposalId || created.status !== "needs_review") throw new Error("proposal was not created in needs_review state");
 
-  const accepted = object(await request(baseUrl, `/v1/projects/${project.id}/change-proposals/${proposalId}/accept`, { method: "POST", body: JSON.stringify({}) }, token));
+  const accepted = object(await request(baseUrl, `/v1/projects/${project.id}/change-proposals/${proposalId}/accept`, { method: "POST", body: JSON.stringify({ reviewedDigest: created.reviewDigest }) }, token));
   if (accepted.status !== "accepted") throw new Error("proposal acceptance did not return accepted state");
 
   const deadline = Date.now() + 180_000;

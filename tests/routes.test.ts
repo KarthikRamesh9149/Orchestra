@@ -2,7 +2,8 @@ import jwt from "jsonwebtoken";
 import pino from "pino";
 import { Readable } from "node:stream";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { buildApp, redactSensitiveUrlForLogging } from "../src/app/build-app.js";
+import { TelemetryService } from "../src/lib/observability/telemetry.js";
+import { buildApp } from "../src/app/build-app.js";
 import { AppError } from "../src/app/errors.js";
 import type { AppContext } from "../src/types/index.js";
 
@@ -456,11 +457,11 @@ function createContext() {
     })),
     deleteContext: vi.fn(async () => ({ ok: true, deletedId: "22222222-2222-4222-8222-222222222222" })),
     reindexContext: vi.fn(async () => ({ ok: true, contextId: "22222222-2222-4222-8222-222222222222", status: "queued" })),
-    getContextAttachmentSignedUrl: vi.fn(async () => ({
+    getContextAttachmentSignedUrl: vi.fn(async (project: string, entry: string, attachment: string) => ({
       attachmentId: "33333333-3333-4333-8333-333333333333",
       contextId: "22222222-2222-4222-8222-222222222222",
-      url: "signed://context-attachment",
-      expiresInSeconds: 3600,
+      url: `/v1/projects/${project}/context/${entry}/attachments/${attachment}/content`,
+      expiresInSeconds: 0,
       mimeType: "image/png",
       originalFilename: "whatsapp.png"
     })),
@@ -1369,6 +1370,7 @@ function createContext() {
   };
 
   const truthInboxService = {
+    verifyDelivery: vi.fn(),
     list: vi.fn(async () => ({
       items: [],
       members: [],
@@ -2163,6 +2165,20 @@ function createContext() {
     },
     logger: pino({ enabled: false }),
     prisma: {
+      // The route harness supplies the same actor, project and grant at
+      // both boundaries. Signed PostgreSQL tests cover live revocation.
+      $queryRaw: vi.fn(async (query: TemplateStringsArray, ...params: unknown[]) => {
+        const sql = query.join("");
+        if (sql.includes("/* dashboard snapshot */")) return [{ snapshot: "1:2:" }];
+        if (!sql.includes("/* dashboard delivery */")) throw new Error("Unexpected route SQL");
+        const [id, org, general, membership, , , , projectOrg, projects, , grant] = params;
+        const bound = (grant as { values?: unknown[] } | undefined)?.values;
+        const role = id === "user-1" ? "manager" : id === "dev-user-1" ? "dev" : null;
+        return role && org === "org-1" && projectOrg === org && general === false &&
+          membership === "org-member-" + id && Array.isArray(projects) && projects.length === 1 &&
+          projects[0] === PROJECT_ID && bound?.[0] === "project-member-" + id && bound[1] === role &&
+          bound[2] === PROJECT_ID && bound[3] === (role === "manager") ? [{ id, snapshot: "1:2:" }] : [];
+      }),
       user: {
         findFirst: vi.fn(async ({ where }: any) => {
           if (where?.id === "user-1" && where?.orgId === "org-1") {
@@ -2288,6 +2304,8 @@ describe("route contracts", () => {
     expect(accepted.json().data).toEqual({ accepted: true });
     const anonymous = await app.inject({ method: "POST", url: "/v1/me/web-vitals", payload });
     expect(anonymous.statusCode).toBe(401);
+    expect(accepted.headers["cache-control"]).toContain("no-store");
+    expect(anonymous.headers["cache-control"]).toContain("no-store");
     const invalid = await app.inject({ method: "POST", url: "/v1/me/web-vitals", headers: { authorization: `Bearer ${createToken("manager")}` }, payload: { ...payload, value: -1, documentText: "must not be accepted" } });
     expect(invalid.statusCode).toBe(400);
   });
@@ -2896,6 +2914,20 @@ describe("route contracts", () => {
     expect(context.services.clientSharesService.listShares).not.toHaveBeenCalled();
   });
 
+  it("withholds the whole Agent list when the viewer loses the grant during hydration", async () => {
+    const packs = vi.mocked(context.services.agentContextPackService.listPacks);
+    packs.mockClear();
+    const db = vi.mocked(context.prisma.$queryRaw);
+    db.mockResolvedValueOnce([{ snapshot: "1:2:" }]).mockResolvedValueOnce([]);
+    const response = await app.inject({ method: "GET", url: `/v1/projects/${PROJECT_ID}/agent-context-packs`,
+      headers: { authorization: `Bearer ${createToken("manager")}` } });
+    expect(packs).toHaveBeenCalledOnce();
+    expect(response.statusCode).toBe(403);
+    expect(response.json().error.code).toBe("dashboard_access_denied");
+    expect(response.body).not.toContain("22222222-2222-4222-8222-222222222222");
+    expect(response.body).not.toContain("totalCount");
+  });
+
   it("supports Agent Context Pack create/list/view/refresh/archive/delete routes", async () => {
     const projectId = "37e6d602-cc1b-4cc9-bc6c-5547241fbf90";
     const packId = "22222222-2222-4222-8222-222222222222";
@@ -3033,7 +3065,7 @@ describe("route contracts", () => {
       method: "POST",
       url: `/v1/projects/${projectId}/agent-runs/${runId}/review`,
       headers,
-      payload: { reviewResult: "accepted", humanReviewNotes: "Looks correct." }
+      payload: { reviewedDigest: "a".repeat(64), reviewResult: "accepted", humanReviewNotes: "Looks correct." }
     });
     expect(reviewResponse.statusCode).toBe(200);
 
@@ -3592,7 +3624,7 @@ describe("route contracts", () => {
     expect(JSON.parse(flowchartResponse.body).data.mermaid).toContain("flowchart TD");
   });
 
-  it("supports multipart image context upload and signed attachment URL routes", async () => {
+  it("supports multipart uploads and requires authenticated, uncached attachment delivery", async () => {
     const projectId = "37e6d602-cc1b-4cc9-bc6c-5547241fbf90";
     const contextId = "22222222-2222-4222-8222-222222222222";
     const attachmentId = "33333333-3333-4333-8333-333333333333";
@@ -3658,7 +3690,11 @@ describe("route contracts", () => {
       headers: { authorization: `Bearer ${createToken("manager")}` }
     });
     expect(signedUrlResponse.statusCode).toBe(200);
-    expect(signedUrlResponse.json().data).toMatchObject({ url: "signed://context-attachment" });
+    expect(signedUrlResponse.headers["cache-control"]).toBe("private, no-store");
+    expect(signedUrlResponse.json().data).toMatchObject({
+      url: `/v1/projects/${projectId}/context/${contextId}/attachments/${attachmentId}/content`,
+      expiresInSeconds: 0
+    });
     expect(context.services.projectContextService.getContextAttachmentSignedUrl).toHaveBeenCalledWith(
       projectId,
       contextId,
@@ -3673,13 +3709,22 @@ describe("route contracts", () => {
     });
     expect(contentResponse.statusCode).toBe(200);
     expect(contentResponse.headers["content-type"]).toContain("image/png");
+    expect(contentResponse.headers["cache-control"]).toBe("private, no-store");
+    expect(contentResponse.headers["x-content-type-options"]).toBe("nosniff");
+    expect(contentResponse.headers["content-security-policy"]).toBe("default-src 'none'; sandbox");
+    expect(contentResponse.headers["content-length"]).toBe("15");
     expect(contentResponse.body).toBe("synthetic-image");
     expect(context.services.projectContextService.getContextAttachmentFile).toHaveBeenCalledWith(
       projectId,
       contextId,
       attachmentId,
-      "user-1"
+      "user-1",
+      expect.any(AbortSignal)
     );
+    vi.mocked(context.services.projectContextService.getContextAttachmentFile).mockClear();
+    const anonymous = await app.inject({ method: "GET", url: signedUrlResponse.json().data.url });
+    expect(anonymous.statusCode).toBe(401);
+    expect(context.services.projectContextService.getContextAttachmentFile).not.toHaveBeenCalled();
   });
 
   it("rejects duplicate multipart context file parts before service dispatch", async () => {
@@ -3829,27 +3874,69 @@ describe("route contracts", () => {
     expect(context.services.auditService.listProjectEvents).not.toHaveBeenCalled();
   });
 
-  it("redacts client-share bearer tokens before logging request URLs", () => {
-    expect(redactSensitiveUrlForLogging("/v1/client/raw-client-token/bootstrap?x=1")).toBe(
-      "/v1/client/[redacted]/bootstrap?x=[redacted]"
-    );
+  it("withholds fetched audit events when the final grant check fails", async () => {
+    const grant = vi.mocked(context.services.projectService.ensureProjectMemberCanViewProjectAudit);
+    const list = vi.mocked(context.services.auditService.listProjectEvents);
+    grant.mockClear();
+    list.mockClear();
+    grant.mockImplementationOnce(async () => undefined)
+      .mockRejectedValueOnce(new AppError(403, "Project access denied", "project_access_denied"));
+    try {
+      const response = await app.inject({
+        method: "GET",
+        url: `/v1/projects/${PROJECT_ID}/audit-events`,
+        headers: { authorization: `Bearer ${createToken("manager")}` }
+      });
+      expect(list).toHaveBeenCalledOnce();
+      expect(response.statusCode).toBe(403);
+      expect(response.json().data).toBeNull();
+      expect(grant.mock.invocationCallOrder[1]).toBeGreaterThan(list.mock.invocationCallOrder[0]);
+    } finally {
+      grant.mockReset();
+    }
   });
 
-  it("redacts OAuth and token query parameters before logging request URLs", () => {
-    expect(
-      redactSensitiveUrlForLogging(
-        "/v1/oauth/google/drive/callback?code=oauth-code&state=signed-state&scope=drive&client_secret=secret#frag"
-      )
-    ).toBe(
-      "/v1/oauth/google/drive/callback?code=[redacted]&state=[redacted]&scope=[redacted]&client_secret=[redacted]"
-    );
-    expect(
-      redactSensitiveUrlForLogging(
-        "/login?mode=join&invite_token=raw-invite&verify_email=raw-verification&email=user%40example.com"
-      )
-    ).toBe(
-      "/login?mode=[redacted]&invite_token=[redacted]&verify_email=[redacted]&email=[redacted]"
-    );
+  it("retains only route templates in request logs and Prometheus metrics", async () => {
+    const observed = createContext();
+    const records: string[] = [];
+    observed.logger = pino({ level: "trace" }, { write: (line: string) => { records.push(line); } });
+    observed.telemetry = new TelemetryService();
+    const server = await buildApp(observed);
+    const route = "/v1/projects/:projectId/dashboard/files/:filePath/safe-to-touch";
+    const cases = [
+      ["/v1/client/private-share-token/bootstrap?private-key=private-value", "/v1/client/:token/bootstrap"],
+      ["/v1/oauth/google/drive/callback?code=private-code&state=private-state&client_secret=private-secret", "/v1/oauth/google/drive/callback"],
+      [`/v1/projects/${PROJECT_ID}/dashboard/files/private-dir%2Fprivate-file/safe-to-touch?private-key`, route],
+      ["/login?mode=join&invite_token=private-invite&verify_email=private-email", "[unmatched]"],
+      ["/v1/missing/private-other?private-key=private-value", "[unmatched]"],
+      ["/health?private-key=private-value", "/health"]
+    ] as const;
+    try {
+      for (const [url, expectedRoute] of cases) {
+        const before = records.length;
+        const response = await server.inject({ method: "GET", url });
+        const lines = records.slice(before).map(line => JSON.parse(line));
+        const metrics = observed.telemetry.renderPrometheus();
+        expect.soft([lines, metrics].map(value => JSON.stringify(value)).join(" ")).not.toMatch(/private-|37e6d602|client_secret|invite_token|verify_email/);
+        for (const name of ["request_completed", "http_request_completed"]) {
+          expect.soft(lines.find(entry => entry.msg === name)?.route).toBe(expectedRoute);
+        }
+        if (expectedRoute === route) {
+          expect(response.statusCode).toBe(401);
+          expect.soft(lines.find(entry => entry.msg === "request_failed")?.route).toBe(route);
+        }
+        if (expectedRoute === "[unmatched]") expect(response.statusCode).toBe(404);
+        if (expectedRoute === "/health") expect(response.statusCode).toBe(200);
+        for (const name of ["orchestra_http_requests_total", "orchestra_http_request_duration_ms_count"]) {
+          expect.soft(metrics).toContain(`${name}{method="GET",route="${expectedRoute}",status_code="${response.statusCode}"}`);
+        }
+      }
+      expect(observed.telemetry.renderPrometheus()).toContain(
+        'orchestra_http_requests_total{method="GET",route="[unmatched]",status_code="404"} 2'
+      );
+    } finally {
+      await server.close();
+    }
   });
 
   it("returns viewer payload", async () => {
@@ -4201,6 +4288,7 @@ describe("route contracts", () => {
     const response = await app.inject({
       method: "POST",
       url: `/v1/projects/${PROJECT_ID}/change-proposals/3322717f-2c10-4239-b525-6fbc9158f4fb/accept`,
+      payload: { reviewedDigest: "a".repeat(64) },
       headers: { authorization: `Bearer ${createToken("dev")}` }
     });
 
@@ -5459,7 +5547,7 @@ describe("MVP beta backend route policy", () => {
         method: "POST",
         url: `/v1/projects/${PROJECT_ID}/agent-runs/${runId}/review`,
         headers,
-        payload: { reviewResult: "accepted", humanReviewNotes: "Postflight reviewed." }
+        payload: { reviewedDigest: "a".repeat(64), reviewResult: "accepted", humanReviewNotes: "Postflight reviewed." }
       });
       expect(reviewed.statusCode).toBe(200);
 
@@ -5789,6 +5877,9 @@ describe("MVP beta backend route policy", () => {
         headers
       });
       expect(revokeSession.statusCode).toBe(200);
+      expect(revokeSession.json().data).toEqual({
+        revoked: true, sessionId: "11111111-2222-4333-8444-555555555555", current: true
+      });
 
       const revokeSessions = await app.inject({
         method: "POST",
@@ -5990,7 +6081,7 @@ describe("MVP beta backend route policy", () => {
         method: "POST",
         url: `/v1/projects/${PROJECT_ID}/live-doc/review-items/${PROJECT_ID}/accept`,
         headers,
-        payload: {}
+        payload: { reviewedDigest: "a".repeat(64) }
       });
       expect(acceptReview.statusCode).toBe(200);
 
@@ -6086,7 +6177,9 @@ describe("MVP beta backend route policy", () => {
         PROJECT_ID,
         "suggestion:sug_abc123456789",
         "defer",
-        { userId: "user-1", orgId: "org-1" },
+        { userId: "user-1", orgId: "org-1", grant: expect.objectContaining({
+          userId: "user-1", projectId: PROJECT_ID, projectRole: "manager"
+        }) },
         { until: "2026-09-01T00:00:00.000Z" }
       );
 

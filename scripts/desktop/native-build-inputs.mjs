@@ -85,6 +85,35 @@ export async function createNativeBuildWorkspace(desktop,{sources,run,fetchSourc
   return {directory,sources:sources.map(source=>({...source}))};
 }
 
+// Both callers already hold the build lock. Never remove a previous
+// assembly or the failed stage. A failed rollback must name the retained
+// directory so recovery does not depend on guessing from timestamps.
+async function promote(output,destination,previous,renamePath){
+  if(previous)await renamePath(destination,previous);
+  try{await renamePath(output,destination);}catch(error){
+    if(previous){
+      try{await renamePath(previous,destination);}catch(rollback){
+        throw new AggregateError([error,rollback],`Could not restore ${destination}. Previous assembly preserved at ${previous}`);
+      }
+    }
+    throw error;
+  }
+  return {destination,previous};
+}
+
+export async function publishPreparedRuntime(desktop,runtime,{renamePath=rename}={}){
+  const paths=await directories(desktop);
+  const name=basename(runtime);
+  if(dirname(resolve(runtime))!==resolve(desktop)||!/^runtime-build-[A-Za-z0-9]{6}$/.test(name))
+    throw Error('Prepared runtime must be a private stage below the desktop directory');
+  const output=join(paths.desktop,name);
+  await realDirectory(output);
+  if(!(await readArchive(join(output,'native-manifest.json'))).length)throw Error('Prepared runtime manifest must not be empty');
+  const destination=join(paths.desktop,'runtime');
+  const previous=await realDirectory(destination,{optional:true})?join(paths.desktop,'runtime-previous-'+randomUUID()):null;
+  return promote(output,destination,previous,renamePath);
+}
+
 export async function publishNativeBuild(desktop,directory,{renamePath=rename}={}){
   const paths=await directories(desktop);
   if(dirname(resolve(directory))!==paths.cache||!basename(directory).startsWith('run-'))throw Error('Native stage must belong to this build cache');
@@ -96,10 +125,5 @@ export async function publishNativeBuild(desktop,directory,{renamePath=rename}={
   await realDirectory(join(output,'pgsql'));
   if(!(await readArchive(join(output,'build-provenance.json'))).length)throw Error('Native stage provenance must not be empty');
   const previous=exists?join(native,'darwin-arm64-previous-'+randomUUID()):null;
-  if(previous)await renamePath(destination,previous);
-  try{await renamePath(output,destination);}catch(error){
-    if(previous)await renamePath(previous,destination);
-    throw error;
-  }
-  return {destination,previous};
+  return promote(output,destination,previous,renamePath);
 }

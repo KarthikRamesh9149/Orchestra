@@ -129,7 +129,7 @@ describe("hybridRetrieve", () => {
     );
   });
 
-  it("indexes communication messages into semantic chunks before retrieval", async () => {
+  it("reads revision-matched communication chunks without writing or embedding during retrieval", async () => {
     const communicationMessageChunk = {
       findMany: vi.fn().mockResolvedValue([]),
       create: vi.fn().mockResolvedValue({ id: "chunk-1" })
@@ -147,7 +147,8 @@ describe("hybridRetrieve", () => {
             senderEmail: "founder@example.com",
             bodyText: "We should launch with a lightweight voice note input for early idea capture.",
             bodyHtml: null,
-            thread: { subject: "Kickoff", participantsJson: [] },
+            isDeletedByProvider: false, connector: { projectId: "project-1", status: "connected", provider: "manual_import" },
+          thread: { projectId: "project-1", connectorId: "connector-1", provider: "manual_import", subject: "Kickoff", participantsJson: [] },
             attachments: []
           }
         ])
@@ -155,7 +156,7 @@ describe("hybridRetrieve", () => {
       communicationMessageChunk,
       $queryRawUnsafe: vi.fn().mockResolvedValue([
         {
-          message_id: "message-1",
+          message_id: "message-1", body_hash: "current", metadata_json: { sourceBodyHash: "current" },
           thread_id: "thread-1",
           content: "voice note input for early idea capture",
           contextual_content: "Kickoff Founder voice note input for early idea capture",
@@ -194,15 +195,10 @@ describe("hybridRetrieve", () => {
       commWeight: 0.8
     });
 
-    expect(communicationMessageChunk.create).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          connectorId: "connector-1",
-          provider: "manual_import"
-        })
-      })
-    );
-    expect(embedProvider.embedText).toHaveBeenCalled();
+    expect(communicationMessageChunk.create).not.toHaveBeenCalled();
+    expect(embedProvider.embedText).not.toHaveBeenCalled();
+    expect(prisma.$executeRawUnsafe).not.toHaveBeenCalled();
+    expect(result[0]?.sourceBodyHash).toBe("current");
     expect(result[0]).toMatchObject({
       id: "message-1",
       sourceType: "communication_message"
@@ -222,7 +218,8 @@ describe("hybridRetrieve", () => {
         bodyText: "Active message that should be indexed.",
         bodyHtml: null,
         isDeletedByProvider: false,
-        thread: { subject: "Planning", participantsJson: [] },
+        connector: { projectId: "project-1", status: "connected", provider: "slack" },
+          thread: { projectId: "project-1", connectorId: "connector-1", provider: "slack", subject: "Planning", participantsJson: [] },
         attachments: []
       },
       {
@@ -236,7 +233,8 @@ describe("hybridRetrieve", () => {
         bodyText: "This message was deleted by the provider.",
         bodyHtml: null,
         isDeletedByProvider: true,
-        thread: { subject: "Planning", participantsJson: [] },
+        connector: { projectId: "project-1", status: "connected", provider: "slack" },
+          thread: { projectId: "project-1", connectorId: "connector-1", provider: "slack", subject: "Planning", participantsJson: [] },
         attachments: []
       }
     ]);

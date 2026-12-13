@@ -68,7 +68,7 @@ describe("actual ZIP inflation budgets", () => {
 
   it("rejects understated DOCX content before Mammoth starts parsing", async () => {
     const forged = alterDeclaredSize(await archive("docx", "x".repeat(64 * 1024)), "word/document.xml", 1);
-    const extract = vi.spyOn(mammoth, "extractRawText");
+    const extract = vi.spyOn(mammoth, "convertToHtml");
     await expect(parseDocxDocument(forged)).rejects.toMatchObject({ code: "document_docx_inflation_limit_exceeded" });
     expect(extract).not.toHaveBeenCalled();
   });

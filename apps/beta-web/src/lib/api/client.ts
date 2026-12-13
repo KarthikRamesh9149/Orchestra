@@ -95,23 +95,11 @@ export function resetApiSession() {
   clearApiReadCache();
 }
 
-function isRouteReadCacheable(path: string) {
-  // Shared authorization must be current. No cross-request offline read cache.
-  if (isSharedDesktop()) return false;
-  if (new URLSearchParams(path.split("?")[1]).get("refresh") === "true") return false;
-  return [
-    /^\/v1\/projects\/[^/]+\/mission-control(?:\?|$)/,
-    /^\/v1\/projects\/[^/]+\/documents$/,
-    /^\/v1\/projects\/[^/]+\/connectors(?:\/readiness)?$/,
-    /^\/v1\/projects\/[^/]+\/threads(?:\?|$)/,
-    /^\/v1\/projects\/[^/]+\/integrations\/status$/,
-    /^\/v1\/projects\/[^/]+\/(?:settings|members|join-codes)$/,
-    /^\/v1\/projects\/[^/]+\/truth-inbox(?:\?|$)/,
-    /^\/v1\/projects\/[^/]+\/truth-inbox\/[^/]+\/packet$/,
-    /^\/v1\/projects\/[^/]+\/delivery(?:\?|$)/,
-    /^\/v1\/projects\/[^/]+\/delivery\/traces\/[^/]+$/,
-    /^\/v1\/me\/(?:profile|sessions|linked-accounts|appearance-preference)$/,
-  ].some((pattern) => pattern.test(path));
+// A browser cookie or shared grant may change independently of the tab.
+// A fresh server authorization is required even if the previous GET just
+// completed. The native offline reader has its own grant-bound policy.
+function needsFreshAuthorization(path: string) {
+  return isSharedDesktop() || /^\/v1\/(?:projects|me|auth)(?:[/?#]|$)/.test(path);
 }
 
 function requestHeaders(init?: RequestInit) {
@@ -192,6 +180,12 @@ function errorFrom(response: Response, payload: Awaited<ReturnType<typeof parseP
     details: backend?.details,
     retryAfter: response.headers.get("retry-after")
   });
+}
+
+// Streaming endpoints bypass apiJson. Preserve the HTTP status even when
+// an upstream gateway returns a missing or malformed error body.
+export async function streamResponseError(response: Response) {
+  return errorFrom(response, await parsePayload(response).catch(() => null));
 }
 
 function responseFromUpload(xhr: XMLHttpRequest) {
@@ -470,8 +464,11 @@ export async function apiJson<T>(path: string, init?: RequestInit, retry = true)
   // A completed, scoped cache entry is safe for a mounted reader to consume.
   // In-flight requests are never shared with a signal-bearing reader: its
   // lifecycle must not be able to cancel another consumer's network request.
-  const cacheable = method === "GET" && init?.cache !== "no-store" &&
-    (init?.cache === "force-cache" || isRouteReadCacheable(path));
+  if (method === "GET" && needsFreshAuthorization(path)) {
+    return executeApiJson<T>(path, { ...init, cache: "no-store" }, retry);
+  }
+  const cacheable = method === "GET" && init?.cache === "force-cache" &&
+    new URLSearchParams(path.split("?")[1]).get("refresh") !== "true";
   if (!cacheable) return executeApiJson<T>(path, init, retry);
 
   const cacheHeaders = Object.entries(requestHeaders(init)).sort(([left], [right]) => left.localeCompare(right));
@@ -505,11 +502,17 @@ export async function apiJson<T>(path: string, init?: RequestInit, retry = true)
   return request;
 }
 
-export async function apiBlob(path: string, options: { signal?: AbortSignal; timeoutMs?: number } = {}, retry = true): Promise<{ blob: Blob; filename: string | null }> {
+type BlobOptions = {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  verify?: (response: Response, blob: Blob, signal: AbortSignal) => Promise<void>;
+};
+
+export async function apiBlob(path: string, options: BlobOptions = {}, retry = true): Promise<{ blob: Blob; filename: string | null }> {
   return executeApiBlob(path, options, retry, Date.now() + (options.timeoutMs ?? DOWNLOAD_ABSOLUTE_TIMEOUT_MS));
 }
 
-async function executeApiBlob(path: string, options: { signal?: AbortSignal; timeoutMs?: number }, retry: boolean, deadlineAtMs: number): Promise<{ blob: Blob; filename: string | null }> {
+async function executeApiBlob(path: string, options: BlobOptions, retry: boolean, deadlineAtMs: number): Promise<{ blob: Blob; filename: string | null }> {
   // Original evidence and generated reports can legitimately take longer than
   // an API JSON read. The bounded signal still covers both response headers
   // and body consumption, and callers can independently cancel it.
@@ -520,7 +523,9 @@ async function executeApiBlob(path: string, options: { signal?: AbortSignal; tim
   const request = boundedSignal(options.signal, remainingMs);
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, { credentials: "include", signal: request.signal });
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      credentials: "include", signal: request.signal, ...(options.verify ? { cache: "no-store" } : {})
+    });
   } catch (cause) {
     throw requestFailure(cause, { signal: options.signal, deadline: request.deadline });
   }
@@ -537,6 +542,13 @@ async function executeApiBlob(path: string, options: { signal?: AbortSignal; tim
   }
   const disposition = response.headers.get("content-disposition");
   const filename = disposition?.match(/filename="?([^";]+)"?/i)?.[1] ?? null;
-  try { return { blob: await response.blob(), filename }; }
+  try {
+    const blob = await response.blob();
+    if (options.verify) {
+      await options.verify(response, blob, request.signal);
+      request.signal.throwIfAborted();
+    }
+    return { blob, filename };
+  }
   catch (cause) { throw requestFailure(cause, { signal: options.signal, deadline: request.deadline }); }
 }

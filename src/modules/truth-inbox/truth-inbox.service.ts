@@ -1,8 +1,21 @@
+import { ambiguousWording, proposalEvidenceText, resolveApprovalWording } from "../changes/approval-wording.js";
+import { invalidateProjectAggregateCaches } from "../../lib/dashboard/aggregate-cache.js";
+import { lockInboxTransition } from "./item-lock.js";
+import { currentAuthenticatedRequest } from "../../lib/auth/request-context.js";
+import { requireAuthorizedProjectRole, type ActiveProjectAuthorization } from "../../lib/auth/authorization.js";
+import { lockDecisionAuthority, lockInternalProjectActor } from "../changes/decision-authority.js";
+import { findingIdentity, reviewIdentity, selectedDigest, lineageDigest } from "../../lib/retrieval/lineage-digest.js";
+import { lockProposalSnapshot, proposalReviewDigest, requireReviewedDigest, reviewConflict } from "../changes/decision-snapshot.js";
+import { authorizeLineage, proposalLineage, readAnswerLineage, withoutLineage, sealLineage, sealProjectLineage,
+  unavailableEvidence, type Lineage, type LineageRef } from "../../lib/retrieval/lineage.js";
+import { visibleRows } from "../../lib/retrieval/authorized-rows.js";
+import { hasRecordedApproval } from "../../lib/retrieval/source-access.js";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import { AppError } from "../../app/errors.js";
 import type { AuditService } from "../audit/service.js";
 import type { BetaTimelineService } from "../beta-timeline/beta-timeline.service.js";
 import type { ChangeProposalService } from "../changes/service.js";
+import { effectiveProjectGrants, matchingGrant, type EffectiveProjectGrants } from "../projects/membership-authority.js";
 import type { ProjectService } from "../projects/service.js";
 import type { SocratesService } from "../socrates/service.js";
 import type { SuggestionsService } from "../suggestions/suggestions.service.js";
@@ -20,8 +33,28 @@ import type {
   TruthInboxStatus
 } from "./truth-inbox.types.js";
 
-type Actor = { userId: string; orgId: string };
+type Actor = { userId: string; orgId: string; grant?: ActiveProjectAuthorization };
 type InboxStateRow = any;
+type StateChanges = {
+  status?: TruthInboxStatus;
+  assignedUserId?: string | null;
+  clarificationNote?: string;
+  clarificationRequestedAt?: Date;
+  clarificationRequestedByUserId?: string;
+  deferredUntil?: Date | null;
+  snoozedUntil?: Date | null;
+  timelineEventRef?: string;
+  proposalId?: string;
+};
+const activeReview = {
+  archivedAt: null,
+  deletedAt: null,
+  OR: [
+    { needsFollowUp: true },
+    { recommendation: { in: ["possible_drift", "unsafe_or_noncompliant", "blocked_by_missing_evidence", "needs_human_review"] } }
+  ]
+} satisfies Prisma.AgentQualityReviewWhereInput;
+
 type Snapshot = {
   items: TruthInboxItem[];
   members: TruthInboxMember[];
@@ -30,10 +63,101 @@ type Snapshot = {
   limitations: string[];
 };
 
-const SNAPSHOT_TTL_MS = 20_000;
-const snapshotCache = new Map<string, { storedAt: number; value: Snapshot }>();
-const snapshotRequests = new Map<string, Promise<Snapshot>>();
-const snapshotGenerations = new Map<string, number>();
+function stateInclude(projectId: string, orgId: string) {
+  return { assignedUser: { select: { id: true, displayName: true, email: true, isActive: true,
+    memberships: { where: { projectId, isActive: true, projectRole: { in: ["manager", "dev"] } },
+      select: { id: true }, take: 1 },
+    organizationMemberships: { where: { organizationId: orgId, isActive: true, workspaceRoleDefault: { not: "client" } },
+      select: { id: true }, take: 1 }
+  } } } satisfies Prisma.TruthInboxItemStateInclude;
+}
+
+function activeOwner(state?: InboxStateRow) {
+  const owner = state?.assignedUser;
+  return owner?.isActive && owner.memberships?.length && owner.organizationMemberships?.length
+    ? { userId: owner.id, displayName: owner.displayName, email: owner.email } : null;
+}
+
+function viewerGrant(grants: EffectiveProjectGrants, actor: Actor) {
+  const viewer = grants.get(actor.userId);
+  if (!viewer || viewer.orgId !== actor.orgId || viewer.projectRole === "client") {
+    throw new AppError(403, "Project access denied", "project_access_denied");
+  }
+  return viewer;
+}
+
+function inboxMembers(rows: Array<{
+  id: string; userId: string; projectRole: "manager" | "dev" | "client"; isActive: boolean;
+  user: { id: string; displayName: string; email: string; isActive: boolean };
+}>, grants: EffectiveProjectGrants): TruthInboxMember[] {
+  return rows.flatMap(row => {
+    const grant = matchingGrant(row, grants);
+    if (!grant || grant.projectRole === "client" || !row.user.isActive || row.user.id !== row.userId) return [];
+    return [{
+      userId: row.userId,
+      displayName: row.user.displayName,
+      email: row.user.email,
+      projectRole: grant.projectRole,
+      canApproveTruthChanges: grant.canApproveTruthChanges
+    }];
+  });
+}
+
+function sourceRef(source: string, id: string): LineageRef {
+  const kind = source === "fde" ? "fde_finding" : source === "agent_drift" ? "agent_review" :
+    source === "proposal" ? "change_proposal" : null;
+  if (!kind) throw unavailableEvidence();
+  return { kind, id };
+}
+
+// A health indicator has no durable evidence identity. Shared copies must be
+// general guidance, independent of any provider, error text or diagnosis.
+const connectorMaintenance = {
+  title: "Review project connector maintenance",
+  description: "Check connector permissions and synchronization in Settings. This is a general maintenance reminder.",
+  question: "Give general guidance on reviewing connector permissions, data freshness and synchronization. Do not infer an outage or change project truth."
+};
+
+function copiedItemDigest(item: TruthInboxItem) {
+  const { id, sourceFingerprint, title, description, category, severity, confidence, limitations } = item;
+  const evidence = item.evidence.map(row => lineageDigest(row)).sort();
+  return lineageDigest({ id, sourceFingerprint, title, description, category, severity, confidence, limitations, evidence });
+}
+
+// An approval pins source evidence. Owner and clarification edits also
+// depend on the workflow row, which can change without changing that evidence.
+// Exclude the hydrated user relation so reads, locks and writes agree.
+function workflowDigest(item: Pick<TruthInboxItem, "projectId" | "sourceType" | "sourceId" | "sourceFingerprint">,
+  state?: InboxStateRow) {
+  const { projectId, sourceType, sourceId, sourceFingerprint } = item;
+  const revision = state ? selectedDigest(state, {
+    id: true, orgId: true, status: true, assignedUserId: true, clarificationNote: true,
+    clarificationRequestedAt: true, clarificationRequestedByUserId: true, deferredUntil: true,
+    snoozedUntil: true, timelineEventRef: true, proposalId: true, actorUserId: true,
+    lastActionType: true, createdAt: true, updatedAt: true
+  }) : null;
+  return lineageDigest({ projectId, sourceType, sourceId, sourceFingerprint, revision });
+}
+
+function editConflict() {
+  return new AppError(409, "The owner or clarification changed. Reload the item before editing.", "truth_inbox_edit_conflict");
+}
+
+function requireOriginalGrant(actor: Actor, current: ActiveProjectAuthorization) {
+  const initial = actor.grant;
+  if (!initial && !currentAuthenticatedRequest()) return;
+  if (!initial?.isActive || initial.id !== current.id || initial.userId !== current.userId ||
+      initial.projectId !== current.projectId || initial.projectRole !== current.projectRole ||
+      initial.canApproveTruthChanges !== current.canApproveTruthChanges) {
+    throw new AppError(403, "Project access changed. Refresh the inbox.", "project_access_denied");
+  }
+}
+
+function sourceChanged(item: TruthInboxItem) {
+  return item.sourceType === "proposal" ? reviewConflict()
+    : new AppError(409, "The signal changed. Reload the inbox.", "truth_inbox_state_changed");
+}
+
 const SOURCE_TYPES = new Set<TruthInboxSourceType>(["suggestion", "proposal", "fde", "agent_drift", "connector"]);
 const TERMINAL_STATUSES = new Set<TruthInboxStatus>(["dismissed", "resolved", "converted_to_review", "converted_to_timeline"]);
 
@@ -51,20 +175,19 @@ export class TruthInboxService {
   async list(projectId: string, actor: Actor, query: TruthInboxListQuery): Promise<TruthInboxListResponse> {
     if (query.source && ["proposal", "fde", "agent_drift"].includes(query.source)) {
       const result = await this.loadSourcePage(projectId, actor, query);
-      const members = (await this.prisma.projectMember.findMany({
+      const rows = await this.prisma.projectMember.findMany({
         where: { projectId, isActive: true, projectRole: { in: ["manager", "dev"] } },
         include: { user: { select: { id: true, displayName: true, email: true, isActive: true } } },
         orderBy: [{ projectRole: "asc" }, { joinedAt: "asc" }],
         take: 200
-      }))
-        .filter((row) => row.user.isActive)
-        .map((row) => ({
-          userId: row.user.id,
-          displayName: row.user.displayName,
-          email: row.user.email,
-          projectRole: row.projectRole as "manager" | "dev",
-          canApproveTruthChanges: row.projectRole === "manager" || row.canApproveTruthChanges
-        }));
+      });
+      const grants = await effectiveProjectGrants(this.prisma, projectId);
+      const viewer = viewerGrant(grants, actor);
+      if (viewer.id !== result.member.id || viewer.projectRole !== result.member.projectRole ||
+          viewer.canApproveTruthChanges !== result.member.canApproveTruthChanges) {
+        throw new AppError(403, "Project access changed. Refresh the inbox.", "project_access_denied");
+      }
+      const members = inboxMembers(rows, grants);
       const active = result.items.filter((item) => item.status === "active");
       return {
         items: result.items,
@@ -84,8 +207,7 @@ export class TruthInboxService {
         limitations: ["Full source history, newest source update first. Counts describe this page only. Continue loading to search older records; filtered pages can be empty while older records remain."]
       };
     }
-    const cacheHit = this.hasFreshSnapshot(projectId, actor, query.refresh);
-    const snapshot = await this.loadSnapshot(projectId, actor, query.refresh);
+    const snapshot = await this.buildSnapshot(projectId, actor, query.refresh);
     const filtered = snapshot.items
       .filter((item) => query.category ? item.category === query.category : true)
       .filter((item) => query.severity ? item.severity === query.severity : true)
@@ -124,23 +246,28 @@ export class TruthInboxService {
         nextCursor: hasMore && items.length > 0 ? encodeCursor(items[items.length - 1]!) : null
       },
       generatedAt: snapshot.generatedAt,
-      cached: cacheHit,
+      cached: false,
       limitations: snapshot.limitations
     };
   }
 
   private async loadSourcePage(projectId: string, actor: Actor, query: TruthInboxListQuery) {
     const source = query.source!;
-    const member = await this.projectService.ensureProjectMemberCanUseSocrates(projectId, actor.userId);
-    const scope = JSON.stringify([projectId, source, query.category, query.severity, query.status, query.owner]);
+    await this.projectService.ensureProjectMemberCanUseSocrates(projectId, actor.userId);
+    const member = viewerGrant(await effectiveProjectGrants(this.prisma, projectId, actor.userId), actor);
+    const scope = JSON.stringify([projectId, actor.userId, source, query.category, query.severity, query.status, query.owner]);
     let after: { id: string; updatedAt: string } | null = null;
+    let offset = 0;
     if (query.cursor) {
       try {
         const value = JSON.parse(Buffer.from(query.cursor, "base64url").toString());
-        if (value.scope !== scope || typeof value.id !== "string" || !/^[a-f0-9-]{36}$/i.test(value.id) || !Number.isFinite(Date.parse(value.updatedAt))) throw new Error();
-        after = value;
+        if (value.scope !== scope || !Number.isSafeInteger(value.offset) || value.offset < 0 || value.offset > 2147483647) throw new Error();
+        if (value.id != null && (typeof value.id !== "string" || !/^[a-f0-9-]{36}$/i.test(value.id) || !Number.isFinite(Date.parse(value.updatedAt)))) throw new Error();
+        after = value.id ? value : null;
+        offset = value.offset;
       } catch { throw new AppError(400, "Invalid source-history cursor", "truth_inbox_cursor_invalid"); }
     }
+    const cursor = () => Buffer.from(JSON.stringify({ ...after, offset, scope })).toString("base64url");
     const items: TruthInboxItem[] = [];
     // Bounded work per request, not a permanent history cutoff. The continuation
     // advances over scanned rows even when a filter produces an empty page.
@@ -149,49 +276,55 @@ export class TruthInboxService {
       const common = { projectId, ...keyset };
       const orderBy = [{ updatedAt: "desc" as const }, { id: "asc" as const }];
       const rows = source === "proposal"
-        ? await this.prisma.specChangeProposal.findMany({ where: common, include: { links: true, decisionRecord: true }, orderBy, take: 100 })
+        ? await this.prisma.specChangeProposal.findMany({ where: common, include: { links: true, decisionRecord: true }, orderBy, take: 100, skip: offset })
         : source === "fde"
-          ? await this.prisma.fdeReadinessFinding.findMany({ where: { ...common, orgId: actor.orgId, archivedAt: null, dismissedAt: null }, orderBy, take: 100 })
-          : await this.prisma.agentQualityReview.findMany({ where: { ...common, orgId: actor.orgId, archivedAt: null, deletedAt: null,
-            AND: [{ OR: [{ needsFollowUp: true }, { recommendation: { in: ["possible_drift", "unsafe_or_noncompliant", "blocked_by_missing_evidence", "needs_human_review"] } }] }] }, orderBy, take: 100 });
-      const states = await this.prisma.truthInboxItemState.findMany({ where: { projectId, orgId: actor.orgId, sourceType: source, sourceId: { in: rows.map((row) => row.id) } }, include: { assignedUser: { select: { id: true, displayName: true, email: true } } } });
+          ? await this.prisma.fdeReadinessFinding.findMany({ where: { ...common, orgId: actor.orgId, archivedAt: null, dismissedAt: null }, orderBy, take: 100, skip: offset })
+          : await this.prisma.agentQualityReview.findMany({ where: { ...common, orgId: actor.orgId, AND: [activeReview] }, orderBy, take: 100, skip: offset });
+      const allowed = await authorizeLineage(this.prisma, projectId, actor.userId, rows.map(row =>
+        "links" in row ? proposalLineage(projectId, row) : [sourceRef(source, row.id)]));
+      const states = await this.prisma.truthInboxItemState.findMany({ where: { projectId, orgId: actor.orgId, sourceType: source, sourceId: { in: rows.filter((_, i) => allowed[i]).map(row => row.id) } }, include: stateInclude(projectId, actor.orgId) });
       const statesById = new Map(states.map((state) => [state.sourceId, state]));
-      for (const row of rows) {
-        const args = [projectId, row, statesById.get(row.id), member.projectRole === "manager", member.projectRole === "manager" || member.canApproveTruthChanges] as const;
+      for (const [index, row] of rows.entries()) {
+        // Never place a withheld source identifier or timestamp in the cursor.
+        if (!allowed[index]) { offset++; continue; }
+        const args = [projectId, row, statesById.get(row.id), member.projectRole === "manager", member.canApproveTruthChanges] as const;
         const item = source === "proposal" ? this.fromProposal(...args) : source === "fde" ? this.fromFde(...args) : this.fromAgentReview(...args);
         const matches = (!query.category || item.category === query.category) && (!query.severity || item.severity === query.severity)
           && item.status === (query.status ?? "active") && (!query.owner || (query.owner === "unassigned" ? !item.owner : item.owner?.userId === (query.owner === "me" ? actor.userId : query.owner)));
-        if (matches && items.length === query.limit) return { items, cursor: Buffer.from(JSON.stringify({ ...after, scope })).toString("base64url") };
+        if (matches && items.length === query.limit) return { items, member, cursor: cursor() };
         after = { id: row.id, updatedAt: row.updatedAt.toISOString() };
+        offset = 0;
         if (matches) items.push(item);
       }
-      if (rows.length < 100) return { items, cursor: null };
+      if (rows.length < 100) return { items, member, cursor: null };
     }
-    return { items, cursor: after ? Buffer.from(JSON.stringify({ ...after, scope })).toString("base64url") : null };
+    return { items, member, cursor: cursor() };
   }
 
   async get(projectId: string, itemId: string, actor: Actor, refresh = false) {
-    const snapshot = await this.loadSnapshot(projectId, actor, refresh);
+    const snapshot = await this.buildSnapshot(projectId, actor, refresh);
     const item = snapshot.items.find((candidate) => candidate.id === itemId);
     // Stable proposal links outlive the bounded recent inbox window.
     if (!item && itemId.startsWith("proposal:")) {
       const proposalId = itemId.slice("proposal:".length);
-      const member = await this.projectService.ensureProjectMemberCanUseSocrates(projectId, actor.userId);
+      await this.projectService.ensureProjectMemberCanUseSocrates(projectId, actor.userId);
       const proposal = await this.prisma.specChangeProposal.findFirst({ where: { id: proposalId, projectId, project: { orgId: actor.orgId } }, include: { links: true, decisionRecord: true } });
-      if (proposal) {
-        const state = await this.prisma.truthInboxItemState.findUnique({ where: { projectId_sourceType_sourceId: { projectId, sourceType: "proposal", sourceId: proposalId } }, include: { assignedUser: { select: { id: true, displayName: true, email: true } } } });
-        return this.fromProposal(projectId, proposal, state, member.projectRole === "manager", member.projectRole === "manager" || member.canApproveTruthChanges);
+      if (proposal && (await authorizeLineage(this.prisma, projectId, actor.userId, [proposalLineage(projectId, proposal)]))[0]) {
+        const state = await this.prisma.truthInboxItemState.findUnique({ where: { orgId: actor.orgId, projectId_sourceType_sourceId: { projectId, sourceType: "proposal", sourceId: proposalId } }, include: stateInclude(projectId, actor.orgId) });
+        const member = viewerGrant(await effectiveProjectGrants(this.prisma, projectId, actor.userId), actor);
+        return this.fromProposal(projectId, proposal, state, member.projectRole === "manager", member.canApproveTruthChanges);
       }
     }
     if (!item && /^(fde|agent_drift):/.test(itemId)) {
       const [source, id] = itemId.split(":");
-      const member = await this.projectService.ensureProjectMemberCanUseSocrates(projectId, actor.userId);
+      await this.projectService.ensureProjectMemberCanUseSocrates(projectId, actor.userId);
       const row = source === "fde"
         ? await this.prisma.fdeReadinessFinding.findFirst({ where: { id, projectId, orgId: actor.orgId, archivedAt: null, dismissedAt: null } })
-        : await this.prisma.agentQualityReview.findFirst({ where: { id, projectId, orgId: actor.orgId, archivedAt: null, deletedAt: null } });
-      if (row) {
-        const state = await this.prisma.truthInboxItemState.findUnique({ where: { projectId_sourceType_sourceId: { projectId, sourceType: source!, sourceId: id! } }, include: { assignedUser: { select: { id: true, displayName: true, email: true } } } });
-        const args = [projectId, row, state, member.projectRole === "manager", member.projectRole === "manager" || member.canApproveTruthChanges] as const;
+        : await this.prisma.agentQualityReview.findFirst({ where: { id, projectId, orgId: actor.orgId, ...activeReview } });
+      if (row && (await authorizeLineage(this.prisma, projectId, actor.userId, [[sourceRef(source!, row.id)]]))[0]) {
+        const state = await this.prisma.truthInboxItemState.findUnique({ where: { orgId: actor.orgId, projectId_sourceType_sourceId: { projectId, sourceType: source!, sourceId: id! } }, include: stateInclude(projectId, actor.orgId) });
+        const member = viewerGrant(await effectiveProjectGrants(this.prisma, projectId, actor.userId), actor);
+        const args = [projectId, row, state, member.projectRole === "manager", member.canApproveTruthChanges] as const;
         return source === "fde" ? this.fromFde(...args) : this.fromAgentReview(...args);
       }
     }
@@ -199,17 +332,65 @@ export class TruthInboxService {
     return item;
   }
 
+  private async itemLineage(projectId: string, actor: Actor, item: TruthInboxItem): Promise<Lineage> {
+    if (item.sourceType === "connector") {
+      return sealLineage(this.prisma, projectId, actor.userId, [{ kind: "project", id: projectId }]);
+    }
+    // Never attach a fresh seal to an older inbox preview. Compare every
+    // copied field with the source in the same snapshot used for sealing.
+    return this.prisma.$transaction(async tx => {
+      const where = { id: item.sourceId, projectId };
+      let fresh: TruthInboxItem | undefined;
+      if (item.sourceType === "proposal") {
+        const row = await tx.specChangeProposal.findFirst({
+          where: { ...where, project: { orgId: actor.orgId } }, include: { links: true, decisionRecord: true }
+        });
+        if (row) fresh = this.fromProposal(projectId, row, undefined, false, false);
+      } else if (item.sourceType === "fde") {
+        const row = await tx.fdeReadinessFinding.findFirst({
+          where: { ...where, orgId: actor.orgId, archivedAt: null, dismissedAt: null }
+        });
+        if (row) fresh = this.fromFde(projectId, row, undefined, false, false);
+      } else if (item.sourceType === "agent_drift") {
+        const row = await tx.agentQualityReview.findFirst({
+          where: { ...where, orgId: actor.orgId, ...activeReview }
+        });
+        if (row) fresh = this.fromAgentReview(projectId, row, undefined, false, false);
+      }
+      if (!fresh || copiedItemDigest(fresh) !== copiedItemDigest(item)) throw unavailableEvidence();
+      return sealLineage(tx, projectId, actor.userId, [sourceRef(item.sourceType, item.sourceId)]);
+    }, { isolationLevel: "RepeatableRead" });
+  }
+
   async act(projectId: string, itemId: string, action: TruthInboxAction, actor: Actor, input: TruthInboxActionInput) {
     const item = await this.get(projectId, itemId, actor);
+    const editable = action === "assign_owner" || action === "request_clarification";
+    if (editable || action === "accept" || action === "reject" || input.reviewedDigest !== undefined ||
+        (action !== "ask_socrates" && currentAuthenticatedRequest())) {
+      if (item.sourceType === "proposal") {
+        if (requireReviewedDigest(input) !== item.sourceFingerprint) throw reviewConflict();
+      } else if (input.reviewedDigest !== item.sourceFingerprint) {
+        throw sourceChanged(item);
+      }
+    }
     if (!item.capabilities[action]) {
       throw new AppError(403, `The ${action.replace(/_/g, " ")} action is not allowed for this item`, "truth_inbox_action_forbidden");
     }
 
     if (action === "ask_socrates") {
+      if (item.sourceType === "suggestion") {
+        const { answer, suggestion } = await this.suggestionsService.askSocrates(projectId, item.sourceId, actor);
+        const current = this.fromSuggestion(projectId, suggestion, undefined, false, false);
+        if (copiedItemDigest(current) !== copiedItemDigest(item)) throw unavailableEvidence();
+        await this.recordActionAudit(projectId, item, action, actor, { readOnly: true });
+        return { item, outcome: { answer }, action };
+      }
+      const promptLineage = await this.itemLineage(projectId, actor, item);
       const answer = await this.socratesService.askV1ProjectMemory({
         projectId,
         actorUserId: actor.userId,
-        question: [
+        promptLineage,
+        question: item.sourceType === "connector" ? connectorMaintenance.question : [
           "Explain this Truth Inbox item using only authoritative project evidence.",
           `Title: ${item.title}`,
           `Category: ${item.category}`,
@@ -220,108 +401,219 @@ export class TruthInboxService {
         mode: "ask",
         includeArtifacts: true,
         includeHistory: false,
-        selectedSources: sourceSelections(item)
+        selectedSources: item.sourceType === "connector" ? [] : sourceSelections(item)
       });
       await this.recordActionAudit(projectId, item, action, actor, { readOnly: true });
+      if (!(await authorizeLineage(this.prisma, projectId, actor.userId, [promptLineage.refs]))[0]) {
+        throw unavailableEvidence();
+      }
       return { item, outcome: { answer }, action };
     }
 
     if (action === "accept" || action === "reject") {
       await this.projectService.ensureProjectTruthApprover(projectId, actor.userId);
       if (item.sourceType !== "proposal") throw new AppError(409, "Only review proposals can be accepted or rejected", "truth_inbox_decision_invalid_source");
+      // Join the decision claim. A failed inbox write rolls back the core
+      // decision, overlay, audit and dispatch intent together.
+      const onDecision = async (tx: Prisma.TransactionClient) => {
+        const prior = await this.lockState(tx, actor.orgId, item, action);
+        const current = await tx.specChangeProposal.findFirstOrThrow({
+          where: { projectId, id: item.sourceId }, include: { links: true, decisionRecord: true }
+        });
+        const status = action === "accept" ? "accepted" : "rejected";
+        if (current.status !== status) throw reviewConflict();
+        const resolved = { ...item, sourceFingerprint: proposalReviewDigest(current) };
+        await this.upsertState(tx, projectId, actor, resolved, action, { status: "resolved" }, prior);
+        await this.recordActionAudit(projectId, item, action, actor, { resultStatus: status }, tx);
+        requireOriginalGrant(actor, (await lockDecisionAuthority(tx, projectId, actor.orgId, actor.userId)).authorization);
+      };
       const proposal = action === "accept"
-        ? await this.changeProposalService.accept(projectId, item.sourceId, actor.userId)
-        : await this.changeProposalService.reject(projectId, item.sourceId, actor.userId);
-      await this.upsertState(projectId, actor, item, action, { status: "resolved" });
-      await this.recordActionAudit(projectId, item, action, actor, { proposalId: item.sourceId, resultStatus: (proposal as any).status });
-      this.clearCache(projectId);
+        ? await this.changeProposalService.accept(projectId, item.sourceId, actor.userId, item.reviewDigest, onDecision)
+        : await this.changeProposalService.reject(projectId, item.sourceId, actor.userId, item.reviewDigest, onDecision);
       return { item: null, outcome: { proposal }, action };
     }
 
-    let persistedState: InboxStateRow | null = null;
-    if (action === "assign_owner") {
-      await this.projectService.ensureProjectMemberCanMutate(projectId, actor.userId, "assign_truth_inbox_owner");
-      const assignedUserId = input.assignedUserId ?? null;
-      if (assignedUserId) await this.ensureAssignableMember(projectId, assignedUserId);
-      persistedState = await this.upsertState(projectId, actor, item, action, { assignedUserId });
-    } else if (action === "request_clarification") {
-      await this.projectService.ensureProjectMemberCanMutate(projectId, actor.userId, "request_truth_inbox_clarification");
-      if (!input.note) throw new AppError(400, "A clarification request is required", "truth_inbox_clarification_required");
-      persistedState = await this.upsertState(projectId, actor, item, action, {
-        clarificationNote: input.note,
-        clarificationRequestedAt: new Date(),
-        clarificationRequestedByUserId: actor.userId
-      });
-    } else if (action === "defer") {
-      await this.projectService.ensureProjectMemberCanMutate(projectId, actor.userId, "defer_truth_inbox_item");
-      const until = input.until ? this.validateFutureDate(input.until, false) : null;
-      persistedState = await this.upsertState(projectId, actor, item, action, { status: "deferred", deferredUntil: until });
-    } else if (action === "snooze") {
-      await this.projectService.ensureProjectMemberCanMutate(projectId, actor.userId, "snooze_truth_inbox_item");
-      if (!input.until) throw new AppError(400, "Snooze requires a future end time", "truth_inbox_snooze_until_required");
-      persistedState = await this.upsertState(projectId, actor, item, action, { status: "snoozed", snoozedUntil: this.validateFutureDate(input.until, true) });
-    } else if (action === "dismiss") {
-      await this.projectService.ensureProjectMemberCanMutate(projectId, actor.userId, "dismiss_truth_inbox_item");
-      if (item.sourceType === "suggestion") {
-        await this.suggestionsService.dismiss(projectId, item.sourceId, actor, input.note);
-      }
-      persistedState = await this.upsertState(projectId, actor, item, action, { status: "dismissed" });
-    } else if (action === "promote_to_timeline") {
-      await this.projectService.ensureProjectMemberCanMutate(projectId, actor.userId, "promote_truth_inbox_item");
-      const timeline = item.sourceType === "suggestion"
-        ? await this.suggestionsService.promoteToTimeline(projectId, item.sourceId, actor)
-        : await this.promoteToTimeline(projectId, item, actor);
-      const timelineEventRef = String((timeline as any).timelineEvent?.id ?? (timeline as any).id ?? "");
-      persistedState = await this.upsertState(projectId, actor, item, action, { status: "converted_to_timeline", timelineEventRef });
-    } else if (action === "create_review_item") {
-      await this.projectService.ensureProjectTruthApprover(projectId, actor.userId);
-      const result = item.sourceType === "suggestion"
-        ? await this.suggestionsService.createReviewItem(projectId, item.sourceId, actor)
-        : await this.createReviewItem(projectId, item, actor);
-      const proposalId = String((result as any).proposal?.id ?? "");
-      persistedState = await this.upsertState(projectId, actor, item, action, { status: "converted_to_review", proposalId });
-    }
+    if (action === "create_review_item") await this.projectService.ensureProjectTruthApprover(projectId, actor.userId);
+    else await this.projectService.ensureProjectMemberCanMutate(projectId, actor.userId, `truth_inbox_${action}`);
+    if (action === "assign_owner" && input.assignedUserId === undefined)
+      throw new AppError(400, "Choose an owner or explicitly clear the assignment.", "truth_inbox_owner_required");
+    if (action === "request_clarification" && !input.note)
+      throw new AppError(400, "A clarification request is required", "truth_inbox_clarification_required");
+    if (action === "snooze" && !input.until)
+      throw new AppError(400, "Snooze requires a future end time", "truth_inbox_snooze_until_required");
 
-    await this.recordActionAudit(projectId, item, action, actor, {
-      assignedUserId: input.assignedUserId ?? null,
-      until: input.until ?? null,
-      note: input.note ?? null,
-      acceptedTruthMutation: false
-    });
-    this.clearCache(projectId);
-    const updatedItem = this.withPersistedState(item, persistedState!);
+    const { state: persistedState, replayed } = await this.prisma.$transaction(async tx => {
+      // Lock durable sources before the state, in the order used by
+      // accept/reject. Derived suggestions have no durable signal row.
+      await this.lockSource(tx, projectId, actor, item);
+      const prior = await this.lockState(tx, actor.orgId, item, action);
+      const { lineage, suggestion } = await this.verifySignal(tx, projectId, actor, item, true);
+      const write = suggestion ? { tx, suggestion, lineage } : undefined;
+      const persist = (values: StateChanges) =>
+        this.upsertState(tx, projectId, actor, item, action, values, prior);
+      // Compare only under the transition lock. An exact retry by the same
+      // actor is a read of the last effect, with the same authority checks.
+      let replay = false;
+      if (editable) {
+        if (!input.stateDigest || !/^[0-9a-f]{64}$/.test(input.stateDigest)) throw editConflict();
+        replay = prior?.actorUserId === actor.userId && prior.lastActionType === action &&
+          (action === "assign_owner" ? prior.assignedUserId === input.assignedUserId
+            : prior.clarificationNote === input.note && prior.clarificationRequestedByUserId === actor.userId);
+        if (!replay && workflowDigest(item, prior) !== input.stateDigest) throw editConflict();
+        if (action === "assign_owner" && input.assignedUserId) {
+          await this.ensureAssignableMember(tx, projectId, input.assignedUserId);
+        }
+      }
+      let state;
+      if (replay) {
+        state = prior;
+      } else if (action === "assign_owner") {
+        state = await persist({ assignedUserId: input.assignedUserId ?? null });
+      } else if (action === "request_clarification") {
+        state = await persist({ clarificationNote: input.note!, clarificationRequestedAt: new Date(),
+          clarificationRequestedByUserId: actor.userId });
+      } else if (action === "defer") {
+        state = await persist({ status: "deferred", deferredUntil: input.until ? this.validateFutureDate(input.until, false) : null });
+      } else if (action === "snooze") {
+        state = await persist({ status: "snoozed", snoozedUntil: this.validateFutureDate(input.until!, true) });
+      } else if (action === "dismiss") {
+        if (write) await this.suggestionsService.dismiss(projectId, item.sourceId, actor, input.note, write);
+        state = await persist({ status: "dismissed" });
+      } else if (action === "promote_to_timeline") {
+        const timeline = write ? await this.suggestionsService.promoteToTimeline(projectId, item.sourceId, actor, write)
+          : await this.promoteToTimeline(tx, projectId, item, actor, lineage);
+        const ref = "id" in timeline ? timeline.id : timeline.timelineEvent?.id ?? timeline.timelineEventId;
+        if (!ref) throw unavailableEvidence();
+        state = await persist({ status: "converted_to_timeline", timelineEventRef: ref });
+      } else {
+        const result = write ? await this.suggestionsService.createReviewItem(projectId, item.sourceId, actor, write)
+          : await this.createReviewItem(tx, projectId, item, actor, lineage);
+        state = await persist({ status: "converted_to_review", proposalId: result.proposal.id });
+      }
+      if (!replay) await this.recordActionAudit(projectId, item, action, actor, { acceptedTruthMutation: false }, tx);
+      // A lock wait at any of the writes can outlive a delegation, signed
+      // session or source. Read committed statements observe that winner.
+      const grant = action === "create_review_item"
+        ? (await lockDecisionAuthority(tx, projectId, actor.orgId, actor.userId)).authorization
+        : requireAuthorizedProjectRole(await lockInternalProjectActor(tx, projectId, actor.orgId, actor.userId), ["manager"]);
+      requireOriginalGrant(actor, grant);
+      if (item.sourceType === "connector" || (item.sourceType === "suggestion" &&
+          !["dismiss", "promote_to_timeline", "create_review_item"].includes(action))) {
+        await this.verifySignal(tx, projectId, actor, item, false);
+      }
+      await sealLineage(tx, projectId, actor.userId, lineage.refs);
+      return { state, replayed: replay };
+    }, { isolationLevel: "ReadCommitted" });
+    if (action === "promote_to_timeline") invalidateProjectAggregateCaches(projectId);
+    const updatedItem = this.withPersistedState(item, persistedState);
     return {
       item: updatedItem,
       outcome: null,
       action,
+      replayed,
       summaryDelta: this.summaryDelta(item, updatedItem, actor),
       statusDelta: item.status === updatedItem.status ? null : { from: item.status, to: updatedItem.status }
     };
   }
 
-  private async loadSnapshot(projectId: string, actor: Actor, refresh: boolean): Promise<Snapshot> {
-    await this.projectService.ensureProjectMemberCanUseSocrates(projectId, actor.userId);
-    if (refresh) this.clearCache(projectId);
-    const key = `${projectId}:${actor.orgId}:${actor.userId}`;
-    const generation = snapshotGenerations.get(projectId) ?? 0;
-    const cached = refresh ? null : snapshotCache.get(key);
-    if (cached && Date.now() - cached.storedAt < SNAPSHOT_TTL_MS) return cached.value;
-    const pending = refresh ? null : snapshotRequests.get(key);
-    if (pending) return pending;
-    const request = this.buildSnapshot(projectId, actor, refresh)
-      .then((value) => {
-        if (generation === (snapshotGenerations.get(projectId) ?? 0)) snapshotCache.set(key, { storedAt: Date.now(), value });
-        return value;
-      })
-      .finally(() => {
-        if (snapshotRequests.get(key) === request) snapshotRequests.delete(key);
+  // The action may have waited for an audit, queue dispatch or generation.
+  // Check the original response against current, signed-accessible inputs.
+  // Call only from the read-only delivery guard, never replay a command.
+  async verifyDelivery(projectId: string, actor: Actor, result: Awaited<ReturnType<TruthInboxService["act"]>>) {
+    const { item, outcome } = result;
+    if (!item) {
+      const proposal = outcome?.proposal;
+      if (!proposal?.reviewDigest) throw unavailableEvidence();
+      const current = await this.changeProposalService.get(projectId, proposal.id, actor.userId);
+      if (current.reviewDigest !== proposal.reviewDigest) throw reviewConflict();
+      return;
+    }
+    if (item.projectId !== projectId) throw unavailableEvidence();
+    const state = await this.prisma.truthInboxItemState.findUnique({
+      where: { orgId: actor.orgId, projectId_sourceType_sourceId: {
+        projectId, sourceType: item.sourceType, sourceId: item.sourceId
+      } },
+      include: stateInclude(projectId, actor.orgId)
+    });
+    const current = state?.sourceFingerprint === item.sourceFingerprint ? state : null;
+    if (workflowDigest(item, current) !== item.stateDigest ||
+        lineageDigest(activeOwner(current)) !== lineageDigest(item.owner)) throw editConflict();
+    if (item.sourceType === "suggestion" || item.sourceType === "connector") {
+      await this.verifySignal(this.prisma, projectId, actor, item, false);
+    } else {
+      await this.itemLineage(projectId, actor, item);
+    }
+    if (result.action !== "ask_socrates") return;
+    const answer = outcome?.answer;
+    if (!answer?.messageId || !answer.sessionId) throw unavailableEvidence();
+    const saved = await this.prisma.socratesMessage.findFirst({
+      where: { id: answer.messageId, sessionId: answer.sessionId, session: { projectId, userId: actor.userId },
+        role: "assistant", responseStatus: "completed" },
+      select: { content: true, answerPayloadJson: true }
+    });
+    const inputs = readAnswerLineage(saved?.answerPayloadJson);
+    if (!saved || !inputs || saved.content !== answer.answer_md ||
+        lineageDigest(withoutLineage(saved.answerPayloadJson)) !== lineageDigest(answer) ||
+        !(await authorizeLineage(this.prisma, projectId, actor.userId, [inputs]))[0]) throw unavailableEvidence();
+  }
+
+  private async lockSource(tx: Prisma.TransactionClient, projectId: string, actor: Actor, item: TruthInboxItem) {
+    const id = item.sourceId;
+    if (item.sourceType === "proposal") {
+      const row = await tx.specChangeProposal.findFirst({
+        where: { projectId, id, project: { orgId: actor.orgId } }, include: { links: true, decisionRecord: true }
       });
-    snapshotRequests.set(key, request);
-    return request;
+      if (!row || proposalReviewDigest(row) !== item.sourceFingerprint) throw reviewConflict();
+      await lockProposalSnapshot(tx, row);
+    } else if (item.sourceType === "fde") {
+      await tx.$queryRaw`SELECT id FROM fde_readiness_findings
+        WHERE id = ${id}::uuid AND project_id = ${projectId}::uuid FOR SHARE`;
+    } else if (item.sourceType === "agent_drift") {
+      await tx.$queryRaw`SELECT id FROM agent_quality_reviews
+        WHERE id = ${id}::uuid AND project_id = ${projectId}::uuid FOR SHARE`;
+    }
+  }
+
+  private async lockState(tx: Prisma.TransactionClient, orgId: string, item: TruthInboxItem, action: TruthInboxAction) {
+    const { projectId, sourceType, sourceId } = item;
+    await lockInboxTransition(tx, projectId, item.id);
+    await tx.$queryRaw`SELECT id FROM truth_inbox_item_states WHERE project_id = ${projectId}::uuid
+      AND source_type = ${sourceType} AND source_id = ${sourceId} FOR UPDATE`;
+    const prior = await tx.truthInboxItemState.findUnique({
+      where: { projectId_sourceType_sourceId: { projectId, sourceType, sourceId } },
+      include: stateInclude(projectId, orgId)
+    });
+    if (prior && prior.orgId !== orgId) throw unavailableEvidence();
+    const current = prior?.sourceFingerprint === item.sourceFingerprint ? prior : null;
+    const status = effectiveStatus("active", current);
+    if (status !== item.status || (status !== "active" &&
+        (action !== "assign_owner" || TERMINAL_STATUSES.has(status)))) throw sourceChanged(item);
+    return current;
+  }
+
+  private async verifySignal(tx: Prisma.TransactionClient, projectId: string, actor: Actor, item: TruthInboxItem, before: boolean) {
+    if (item.sourceType === "connector" || item.sourceType === "suggestion") {
+      const signal = await this.suggestionsService.inboxSignal(tx, projectId, actor,
+        item.sourceType === "suggestion" ? item.sourceId : undefined);
+      const fresh = signal.suggestion ? this.fromSuggestion(projectId, signal.suggestion, undefined, false, false)
+        : this.connectorItems(projectId, signal, new Map(), false, false).find(row => row.id === item.id);
+      if (!fresh || copiedItemDigest(fresh) !== copiedItemDigest(item) || (before && fresh.status !== "active")) throw sourceChanged(item);
+      return signal;
+    }
+    const lineage = await sealLineage(tx, projectId, actor.userId, [sourceRef(item.sourceType, item.sourceId)]);
+    const key = { id: item.sourceId, projectId, orgId: actor.orgId, archivedAt: null };
+    if (item.sourceType === "fde") {
+      const row = await tx.fdeReadinessFinding.findFirst({ where: { ...key, dismissedAt: null } });
+      if (!row || selectedDigest(row, findingIdentity) !== item.sourceFingerprint) throw sourceChanged(item);
+    } else if (item.sourceType === "agent_drift") {
+      const row = await tx.agentQualityReview.findFirst({ where: { ...key, ...activeReview } });
+      if (!row || selectedDigest(row, reviewIdentity) !== item.sourceFingerprint) throw sourceChanged(item);
+    }
+    return { lineage, suggestion: undefined };
   }
 
   private async buildSnapshot(projectId: string, actor: Actor, refresh: boolean): Promise<Snapshot> {
-    const member = await this.projectService.ensureProjectMemberCanUseSocrates(projectId, actor.userId);
+    await this.projectService.ensureProjectMemberCanUseSocrates(projectId, actor.userId);
     const project = await this.prisma.project.findFirst({ where: { id: projectId, orgId: actor.orgId }, select: { id: true } });
     if (!project) throw new AppError(404, "Project not found", "project_not_found");
     const suggestionsPromise = this.suggestionsService.list(projectId, actor, {
@@ -330,7 +622,7 @@ export class TruthInboxService {
       limit: 100,
       offset: 0
     } as any);
-    const [suggestions, proposals, fdeFindings, agentReviews, members] = await Promise.all([
+    const [suggestions, rawProposals, rawFindings, rawReviews, members] = await Promise.all([
       suggestionsPromise,
       this.prisma.specChangeProposal.findMany({
         where: { projectId },
@@ -347,12 +639,7 @@ export class TruthInboxService {
         where: {
           projectId,
           orgId: actor.orgId,
-          archivedAt: null,
-          deletedAt: null,
-          OR: [
-            { needsFollowUp: true },
-            { recommendation: { in: ["possible_drift", "unsafe_or_noncompliant", "blocked_by_missing_evidence", "needs_human_review"] } }
-          ]
+          ...activeReview
         },
         orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
         take: 50
@@ -364,6 +651,11 @@ export class TruthInboxService {
         take: 200
       })
     ]);
+    const [proposals, fdeFindings, agentReviews] = await Promise.all([
+      visibleRows(this.prisma, projectId, rawProposals, row => proposalLineage(projectId, row), actor.userId),
+      visibleRows(this.prisma, projectId, rawFindings, row => [sourceRef("fde", row.id)], actor.userId),
+      visibleRows(this.prisma, projectId, rawReviews, row => [sourceRef("agent_drift", row.id)], actor.userId)
+    ]);
     const states = await this.prisma.truthInboxItemState.findMany({
       where: { projectId, orgId: actor.orgId, OR: [
         { sourceType: "proposal", sourceId: { in: proposals.map((row) => row.id) } },
@@ -371,20 +663,14 @@ export class TruthInboxService {
         { sourceType: "agent_drift", sourceId: { in: agentReviews.map((row) => row.id) } },
         { sourceType: "suggestion", sourceId: { in: suggestions.items.map((row) => row.id) } },
         { sourceType: "connector" }
-      ] }, include: { assignedUser: { select: { id: true, displayName: true, email: true } } }
+      ] }, include: stateInclude(projectId, actor.orgId)
     });
     const stateByKey = new Map(states.map((state) => [itemKey(state.sourceType, state.sourceId), state]));
-    const internalMembers: TruthInboxMember[] = members
-      .filter((row) => row.user.isActive)
-      .map((row) => ({
-        userId: row.user.id,
-        displayName: row.user.displayName,
-        email: row.user.email,
-        projectRole: row.projectRole as "manager" | "dev",
-        canApproveTruthChanges: row.projectRole === "manager" || row.canApproveTruthChanges
-      }));
+    const grants = await effectiveProjectGrants(this.prisma, projectId);
+    const member = viewerGrant(grants, actor);
+    const internalMembers = inboxMembers(members, grants);
     const canMutate = member.projectRole === "manager";
-    const canApprove = member.projectRole === "manager" || member.canApproveTruthChanges;
+    const canApprove = member.canApproveTruthChanges;
     const proposalIds = new Set(proposals.map((proposal) => proposal.id));
     const suggestionItems = suggestions.items
       .filter((suggestion) => !suggestion.sourceRefs.some((ref) => ref.type === "spec_change_proposal" && proposalIds.has(ref.id)))
@@ -424,7 +710,11 @@ export class TruthInboxService {
       projectId,
       sourceType: "suggestion",
       sourceId: suggestion.id,
-      sourceFingerprint: suggestion.sourceFingerprint,
+      sourceFingerprint: lineageDigest({
+        detector: suggestion.sourceFingerprint, title: suggestion.title, description: suggestion.description,
+        category: suggestion.category, severity: suggestion.severity, confidence: suggestion.confidence,
+        limitations: suggestion.limitations, evidence: evidence.map(row => lineageDigest(row)).sort()
+      }),
       category: suggestion.category === "coverage_gaps"
         ? "missing_evidence"
         : suggestion.category === "reviewer_suggestions"
@@ -463,19 +753,24 @@ export class TruthInboxService {
     const hasSourceEvidence = evidence.length > 0;
     const hasDocumentImpact = proposal.links.some((link: any) => link.linkType === "document_section" && link.relationship === "affected");
     const hasBrainImpact = proposal.links.some((link: any) => link.linkType === "brain_node" && link.relationship === "affected");
+    const wording = resolveApprovalWording(proposal);
+    const accepted = proposal.status === "accepted";
+    const approvedText = hasRecordedApproval(proposal) ? proposalEvidenceText(proposal) : null;
     const readinessLimitations = [
+      ...(wording.ambiguous ? [ambiguousWording] : []),
       ...(!hasSourceEvidence ? ["This proposal has no resolvable evidence links and cannot be safely accepted."] : []),
       ...(!hasDocumentImpact ? ["An affected LiveDoc or document section must be linked before acceptance."] : []),
       ...(!hasBrainImpact ? ["An affected Product Brain node must be linked before acceptance."] : [])
     ];
+    const reviewDigest = proposalReviewDigest(proposal);
     const item = this.baseItem({
       projectId,
       sourceType: "proposal",
       sourceId: proposal.id,
-      sourceFingerprint: `proposal:${proposal.id}:${proposal.updatedAt.toISOString()}`,
+      sourceFingerprint: reviewDigest,
       category: proposalCategory(proposal.proposalType),
       title: proposal.title,
-      description: proposal.summary,
+      description: accepted ? approvedText ?? "The approved wording could not be verified." : proposal.summary,
       severity: normalizeSeverity(impact.severity, proposal.proposalType === "contradiction_resolution" ? "high" : "medium"),
       confidence: normalizeConfidence(impact.confidence, evidence.length > 0 ? 0.85 : 0.55),
       sourceStatus: ["accepted", "rejected", "superseded"].includes(proposal.status) ? "resolved" : "active",
@@ -488,16 +783,17 @@ export class TruthInboxService {
       canApprove,
       canDecide: ["detected", "needs_review"].includes(proposal.status),
       canCreateReview: false,
-      acceptReady: hasSourceEvidence && hasDocumentImpact && hasBrainImpact
+      acceptReady: !wording.ambiguous && hasSourceEvidence && hasDocumentImpact && hasBrainImpact
     });
     const decision = proposal.decisionRecord;
-    const requested = firstWording(proposal.newUnderstandingJson) ?? proposal.summary;
-    return { ...item, comparison: {
+    const requested = accepted ? item.description : wording.ambiguous ? ambiguousWording : wording.explicit ?? proposal.summary;
+    return { ...item, reviewDigest,
+      reviewWording: accepted ? approvedText ? [approvedText] : [] : proposalWording(proposal), comparison: {
       status: proposal.status,
       prior: firstWording(proposal.oldUnderstandingJson),
       requested,
-      acceptedWording: proposal.status === "accepted" && proposal.acceptedAt && proposal.acceptedBy ? requested : null,
-      decision: decision?.projectId === projectId && decision.status === "accepted" && decision.statement?.trim()
+      acceptedWording: approvedText,
+      decision: decision?.projectId === projectId && hasRecordedApproval(decision) && decision.statement?.trim()
         ? { id: decision.id, statement: decision.statement } : null
     } };
 
@@ -518,7 +814,7 @@ export class TruthInboxService {
       projectId,
       sourceType: "fde",
       sourceId: finding.id,
-      sourceFingerprint: `fde:${finding.findingKey}:${finding.updatedAt.toISOString()}`,
+      sourceFingerprint: selectedDigest(finding, findingIdentity),
       category: fdeCategory(finding.findingType, finding.findingSubType),
       title: finding.summary,
       description: finding.whyItMatters ?? finding.suggestedAction ?? "Engineering-readiness evidence needs review.",
@@ -552,7 +848,7 @@ export class TruthInboxService {
       projectId,
       sourceType: "agent_drift",
       sourceId: review.id,
-      sourceFingerprint: `agent-review:${review.id}:${review.updatedAt.toISOString()}`,
+      sourceFingerprint: selectedDigest(review, reviewIdentity),
       category: review.recommendation === "blocked_by_missing_evidence" ? "missing_evidence" : "agent_drift",
       title: `Agent review needs attention: ${review.recommendation.replace(/_/g, " ")}`,
       description: review.summary,
@@ -571,17 +867,19 @@ export class TruthInboxService {
     });
   }
 
-  private connectorItems(projectId: string, suggestions: SuggestionsListResponse, states: Map<string, InboxStateRow>, canMutate: boolean, canApprove: boolean) {
+  private connectorItems(projectId: string, suggestions: Pick<SuggestionsListResponse, "sourceStates">, states: Map<string, InboxStateRow>, canMutate: boolean, canApprove: boolean) {
     return Object.entries(suggestions.sourceStates)
       .filter(([, source]) => source.state === "degraded")
       .map(([provider, source]) => {
-        const state = states.get(itemKey("connector", provider));
+        const fingerprint = lineageDigest({ provider, state: source.state, detail: source.detail });
+        const prior = states.get(itemKey("connector", provider));
+        const state = prior?.sourceFingerprint === fingerprint ? prior : undefined;
         const stableTimestamp = state?.updatedAt?.toISOString?.() ?? "1970-01-01T00:00:00.000Z";
         return this.baseItem({
         projectId,
         sourceType: "connector",
         sourceId: provider,
-        sourceFingerprint: `connector:${provider}:${source.detail ?? source.state}`,
+        sourceFingerprint: fingerprint,
         category: "connector_health",
         title: `${source.label} freshness needs attention`,
         description: source.detail ?? `${source.label} is degraded.`,
@@ -623,7 +921,11 @@ export class TruthInboxService {
     canCreateReview: boolean;
     acceptReady?: boolean;
   }): TruthInboxItem {
-    const status = effectiveStatus(input.sourceStatus, input.state);
+    // Timestamp-only historical keys cannot establish a match after a
+    // source is edited or restored. Never attach a note by source ID alone.
+    const state = input.sourceFingerprint && input.state?.sourceFingerprint === input.sourceFingerprint
+      ? input.state : undefined;
+    const status = effectiveStatus(input.sourceStatus, state);
     const active = status === "active";
     return {
       id: itemKey(input.sourceType, input.sourceId),
@@ -631,6 +933,7 @@ export class TruthInboxService {
       sourceType: input.sourceType,
       sourceId: input.sourceId,
       sourceFingerprint: input.sourceFingerprint,
+      stateDigest: workflowDigest(input, state),
       category: input.category,
       title: input.title,
       description: input.description,
@@ -640,20 +943,16 @@ export class TruthInboxService {
       sourceLabels: Array.from(new Set(input.evidence.map((evidence) => evidence.source))),
       evidence: input.evidence,
       limitations: input.limitations,
-      owner: input.state?.assignedUser ? {
-        userId: input.state.assignedUser.id,
-        displayName: input.state.assignedUser.displayName,
-        email: input.state.assignedUser.email
+      owner: activeOwner(state),
+      clarification: state?.clarificationNote && state?.clarificationRequestedAt && state?.clarificationRequestedByUserId ? {
+        note: state.clarificationNote,
+        requestedAt: state.clarificationRequestedAt.toISOString(),
+        requestedByUserId: state.clarificationRequestedByUserId
       } : null,
-      clarification: input.state?.clarificationNote && input.state?.clarificationRequestedAt && input.state?.clarificationRequestedByUserId ? {
-        note: input.state.clarificationNote,
-        requestedAt: input.state.clarificationRequestedAt.toISOString(),
-        requestedByUserId: input.state.clarificationRequestedByUserId
-      } : null,
-      deferredUntil: input.state?.deferredUntil?.toISOString?.() ?? null,
-      snoozedUntil: input.state?.snoozedUntil?.toISOString?.() ?? null,
-      timelineEventRef: input.state?.timelineEventRef ?? null,
-      reviewProposalId: input.state?.proposalId ?? null,
+      deferredUntil: state?.deferredUntil?.toISOString?.() ?? null,
+      snoozedUntil: state?.snoozedUntil?.toISOString?.() ?? null,
+      timelineEventRef: state?.timelineEventRef ?? null,
+      reviewProposalId: state?.proposalId ?? null,
       capabilities: {
         ask_socrates: true,
         assign_owner: input.canMutate && !TERMINAL_STATUSES.has(status),
@@ -667,7 +966,7 @@ export class TruthInboxService {
         promote_to_timeline: input.canMutate && active
       },
       createdAt: input.createdAt,
-      updatedAt: input.state?.updatedAt?.toISOString?.() ?? input.updatedAt
+      updatedAt: state?.updatedAt?.toISOString?.() ?? input.updatedAt
     };
   }
 
@@ -676,12 +975,9 @@ export class TruthInboxService {
     const active = status === "active";
     return {
       ...item,
+      stateDigest: workflowDigest(item, state),
       status,
-      owner: state.assignedUser ? {
-        userId: state.assignedUser.id,
-        displayName: state.assignedUser.displayName,
-        email: state.assignedUser.email
-      } : null,
+      owner: activeOwner(state),
       clarification: state.clarificationNote && state.clarificationRequestedAt && state.clarificationRequestedByUserId ? {
         note: state.clarificationNote,
         requestedAt: state.clarificationRequestedAt.toISOString(),
@@ -744,12 +1040,14 @@ export class TruthInboxService {
     });
   }
 
-  private async ensureAssignableMember(projectId: string, userId: string) {
-    const member = await this.prisma.projectMember.findFirst({
-      where: { projectId, userId, isActive: true, projectRole: { in: ["manager", "dev"] }, user: { isActive: true } },
-      select: { id: true }
-    });
-    if (!member) throw new AppError(400, "Owner must be an active internal project member", "truth_inbox_owner_invalid");
+  private async ensureAssignableMember(tx: Prisma.TransactionClient, projectId: string, userId: string) {
+    await tx.$queryRaw`SELECT pm.id FROM project_members pm JOIN projects p ON p.id = pm.project_id
+      JOIN users u ON u.id = pm.user_id JOIN organization_memberships m ON m.user_id = u.id AND m.organization_id = p.org_id
+      WHERE pm.project_id = ${projectId}::uuid AND pm.user_id = ${userId}::uuid FOR SHARE OF pm, u, m`;
+    const member = (await effectiveProjectGrants(tx, projectId, userId)).get(userId);
+    if (!member || member.projectRole === "client") {
+      throw new AppError(400, "Owner must be an active internal project member", "truth_inbox_owner_invalid");
+    }
   }
 
   private validateFutureDate(raw: string, required: boolean) {
@@ -765,23 +1063,17 @@ export class TruthInboxService {
   }
 
   private async upsertState(
+    tx: Prisma.TransactionClient,
     projectId: string,
     actor: Actor,
     item: TruthInboxItem,
     action: TruthInboxAction,
-    values: {
-      status?: TruthInboxStatus;
-      assignedUserId?: string | null;
-      clarificationNote?: string;
-      clarificationRequestedAt?: Date;
-      clarificationRequestedByUserId?: string;
-      deferredUntil?: Date | null;
-      snoozedUntil?: Date | null;
-      timelineEventRef?: string;
-      proposalId?: string;
-    }
+    values: StateChanges,
+    prior: InboxStateRow
   ) {
     const update = {
+      ...(!prior ? { status: "active", assignedUserId: null, clarificationNote: null, clarificationRequestedAt: null,
+        clarificationRequestedByUserId: null, deferredUntil: null, snoozedUntil: null, timelineEventRef: null, proposalId: null } : {}),
       sourceFingerprint: item.sourceFingerprint,
       lastActionType: action,
       actorUserId: actor.userId,
@@ -795,7 +1087,7 @@ export class TruthInboxService {
       ...(values.timelineEventRef !== undefined ? { timelineEventRef: values.timelineEventRef } : {}),
       ...(values.proposalId !== undefined ? { proposalId: values.proposalId } : {})
     };
-    return this.prisma.truthInboxItemState.upsert({
+    return tx.truthInboxItemState.upsert({
       where: { projectId_sourceType_sourceId: { projectId, sourceType: item.sourceType, sourceId: item.sourceId } },
       create: {
         orgId: actor.orgId,
@@ -816,79 +1108,65 @@ export class TruthInboxService {
         actorUserId: actor.userId
       },
       update,
-      include: { assignedUser: { select: { id: true, displayName: true, email: true } } }
+      include: stateInclude(projectId, actor.orgId)
     });
   }
 
-  private async promoteToTimeline(projectId: string, item: TruthInboxItem, actor: Actor) {
+  private async promoteToTimeline(tx: Prisma.TransactionClient, projectId: string, item: TruthInboxItem, actor: Actor, lineage: Lineage) {
+    const link = item.sourceType === "connector" ? null : sourceRef(item.sourceType, item.sourceId);
     return this.betaTimelineService.createManualEvent(projectId, actor.userId, {
-      title: `Truth Inbox: ${item.title}`.slice(0, 255),
-      description: `${item.description}\n\nEvidence: ${item.evidence.map((evidence) => evidence.label).join("; ") || "No direct citation stored"}`,
+      title: !link ? connectorMaintenance.title : `Truth Inbox: ${item.title}`.slice(0, 255),
+      description: !link ? connectorMaintenance.description : `${item.description}\n\nEvidence: ${item.evidence.map((evidence) => evidence.label).join("; ") || "No direct citation stored"}`,
       source: "manual",
-      sourceRef: item.id,
+      sourceRef: link?.id,
       eventType: "note",
-      tier: item.severity === "critical" || item.severity === "high" ? "milestone" : "atomic",
-      linkedRefType: "truth_inbox_item",
-      linkedRefId: item.id
-    });
+      tier: link && (item.severity === "critical" || item.severity === "high") ? "milestone" : "atomic",
+      linkedRefType: link?.kind,
+      linkedRefId: link?.id
+    }, { lineage, tx });
   }
 
-  private async createReviewItem(projectId: string, item: TruthInboxItem, actor: Actor) {
-    const evidenceRefs = item.evidence.map((evidence) => evidence.id);
-    if (evidenceRefs.length === 0 && item.sourceFingerprint) evidenceRefs.push(`truth_inbox_source:${item.id}:${item.sourceFingerprint}`);
-    return this.prisma.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`inbox-review:${projectId}:${item.id}`}, 0))::text`;
-    const prior = await tx.truthInboxItemState.findUnique({ where: { projectId_sourceType_sourceId: { projectId, sourceType: item.sourceType, sourceId: item.sourceId } } });
-    if (prior?.proposalId) {
-      const proposal = await tx.specChangeProposal.findFirstOrThrow({ where: { id: prior.proposalId, projectId } });
-      return { proposal, autoAccepted: false };
-    }
+  private async createReviewItem(tx: Prisma.TransactionClient, projectId: string, item: TruthInboxItem, actor: Actor, origin: Lineage) {
+    const maintenance = item.sourceType === "connector";
+    const evidenceRefs = maintenance ? [] : item.evidence.map((evidence) => evidence.id);
+    const __lineage = await sealLineage(tx, projectId, actor.userId, origin.refs);
+    await sealProjectLineage(tx, projectId, __lineage.refs);
     const proposal = await tx.specChangeProposal.create({
       data: {
         projectId,
-        title: `Truth Inbox review: ${item.title}`.slice(0, 255),
-        summary: item.description,
-        proposalType: item.category === "decision_conflicts" ? "contradiction_resolution" : item.category === "spec_drift" ? "requirement_change" : "clarification",
+        title: maintenance ? connectorMaintenance.title : `Truth Inbox review: ${item.title}`.slice(0, 255),
+        summary: maintenance ? connectorMaintenance.description : item.description,
+        proposalType: maintenance ? "clarification" : item.category === "decision_conflicts" ? "contradiction_resolution" : item.category === "spec_drift" ? "requirement_change" : "clarification",
         status: "needs_review",
-        sourceMessageCount: item.evidence.filter((evidence) => /message|communication|slack|teams/i.test(evidence.source)).length,
-        newUnderstandingJson: { source: "truth_inbox", itemId: item.id, proposedReviewOnly: true } as Prisma.InputJsonValue,
-        impactSummaryJson: { severity: item.severity, confidence: item.confidence, limitations: item.limitations } as Prisma.InputJsonValue,
+        // These signals reference the authorized review or finding, not raw message links.
+        sourceMessageCount: 0,
+        lineageJson: { __lineage },
+        newUnderstandingJson: maintenance
+          ? { source: "truth_inbox_connector_check", proposedReviewOnly: true }
+          : { source: "truth_inbox", itemId: item.id, proposedReviewOnly: true },
+        impactSummaryJson: maintenance ? { limitations: [connectorMaintenance.description] } : { severity: item.severity, confidence: item.confidence, limitations: item.limitations } as Prisma.InputJsonValue,
         externalEvidenceRefsJson: evidenceRefs
       }
     });
-    await tx.truthInboxItemState.upsert({
-      where: { projectId_sourceType_sourceId: { projectId, sourceType: item.sourceType, sourceId: item.sourceId } },
-      create: { projectId, orgId: actor.orgId, sourceType: item.sourceType, sourceId: item.sourceId, sourceFingerprint: item.sourceFingerprint, proposalId: proposal.id, status: "converted_to_review", actorUserId: actor.userId, lastActionType: "create_review_item" },
-      update: { proposalId: proposal.id, status: "converted_to_review", actorUserId: actor.userId, lastActionType: "create_review_item" },
-    });
     await this.auditService.recordWithClient(tx, { orgId: actor.orgId, projectId, actorUserId: actor.userId, eventType: "truth_inbox.review_item_created", entityType: "truth_inbox_item", entityId: item.id, payload: { proposalId: proposal.id, autoAccepted: false } });
     return { proposal, autoAccepted: false };
-    });
   }
 
-  private async recordActionAudit(projectId: string, item: TruthInboxItem, action: TruthInboxAction, actor: Actor, payload: Record<string, unknown>) {
-    await this.auditService.record({
+  private async recordActionAudit(projectId: string, item: TruthInboxItem, action: TruthInboxAction, actor: Actor,
+    payload: Record<string, unknown>, tx?: Prisma.TransactionClient) {
+    const entry = {
       orgId: actor.orgId,
       projectId,
       actorUserId: actor.userId,
       eventType: `truth_inbox.${action}`,
       entityType: "truth_inbox_item",
       entityId: item.id,
-      payload: { sourceType: item.sourceType, sourceId: item.sourceId, sourceFingerprint: item.sourceFingerprint, ...payload }
-    });
+      payload: { sourceType: item.sourceType, ...payload }
+    };
+    if (tx) await this.auditService.recordWithClient(tx, entry);
+    else await this.auditService.record(entry);
   }
 
-  private clearCache(projectId: string) {
-    snapshotGenerations.set(projectId, (snapshotGenerations.get(projectId) ?? 0) + 1);
-    for (const key of snapshotCache.keys()) if (key.startsWith(`${projectId}:`)) snapshotCache.delete(key);
-    for (const key of snapshotRequests.keys()) if (key.startsWith(`${projectId}:`)) snapshotRequests.delete(key);
-  }
-
-  private hasFreshSnapshot(projectId: string, actor: Actor, refresh: boolean) {
-    if (refresh) return false;
-    const cached = snapshotCache.get(`${projectId}:${actor.orgId}:${actor.userId}`);
-    return Boolean(cached && Date.now() - cached.storedAt < SNAPSHOT_TTL_MS);
-  }
 }
 
 function itemKey(sourceType: string, sourceId: string) {
@@ -910,12 +1188,28 @@ function normalizeSuggestionStatus(status: string): TruthInboxStatus {
     : "active";
 }
 
-// The queue carries a compact preview from the same authorized rows, not a packet request per item.
+// The queue preview may be abbreviated. Decisions require the full proposed
+// wording and the same linked decision that is protected by the snapshot.
+function proposalWording(row: { status: string; summary: string; newUnderstandingJson: unknown; decisionRecord?: { statement?: string } | null }) {
+  const text = [row.summary];
+  const next = row.newUnderstandingJson;
+  if (typeof next === "string") text.push(next);
+  else for (const [key, value] of Object.entries(asRecord(next))) {
+    if (typeof value === "string" && ["content", "text", "wording", "summary", "decision", "statement", "requirement", "description", "understanding"].includes(key)) {
+      text.push(value);
+    }
+  }
+  // A pending approval can also promote the linked decision. A past
+  // approval must not attribute an earlier decision to the later edit.
+  if (row.status !== "accepted" && row.decisionRecord?.statement) text.push(row.decisionRecord.statement);
+  return [...new Set(text.filter(part => part?.trim()))];
+}
+
 function firstWording(value: unknown): string | null {
-  if (typeof value === "string") return value.trim().slice(0, 300) || null;
+  if (typeof value === "string") return value.trim() ? value : null;
   const row = asRecord(value);
-  for (const key of ["statement", "requirement", "wording", "summary", "description", "text", "understanding"]) {
-    if (typeof row[key] === "string" && row[key].trim()) return row[key].trim().slice(0, 300);
+  for (const key of ["content", "text", "statement", "requirement", "wording", "summary", "description", "decision", "understanding"]) {
+    if (typeof row[key] === "string" && row[key].trim()) return row[key];
   }
   return null;
 }

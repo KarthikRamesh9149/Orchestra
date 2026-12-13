@@ -36,3 +36,23 @@ it('does not treat an incomplete saved setup response as first run',async()=>{
 it('ignores a late implicit startup result after opening explicit privacy settings',async()=>{
  let resolve!:(value:{onboarded:boolean})=>void;bootstrap.mockReturnValue(new Promise(done=>{resolve=done;}));auth.activeProject={id:'saved-project'};show();await userEvent.click(screen.getByRole('link',{name:'Open privacy settings'}));expect(screen.getByRole('checkbox')).toBeInTheDocument();await act(async()=>resolve({onboarded:true}));expect(screen.getByText('Your product brain, locally')).toBeInTheDocument();expect(screen.queryByText('Saved workspace memory')).not.toBeInTheDocument();
 });
+
+it('keeps local consent and continuation together, ahead of the unrelated server form',async()=>{
+ const user=userEvent.setup();
+ show();
+ const local=await screen.findByRole('region',{name:'Local workspace'});
+ const consent=screen.getByRole('checkbox');
+ const submit=screen.getByRole('button',{name:'Continue locally'});
+ expect(local).toContainElement(consent);
+ expect(local).toContainElement(submit);
+ expect(local).not.toContainElement(screen.getByLabelText('Server name'));
+ expect(local).toHaveTextContent(/disk encryption/);
+ expect(local).toHaveTextContent(/selected provider/);
+ expect(submit).toBeDisabled();
+ consent.focus();
+ await user.keyboard('[Space][Tab]');
+ expect(submit).toHaveFocus();
+ await user.keyboard('[Enter]');
+ expect(await screen.findByText('Local workspace picker')).toBeInTheDocument();
+ expect(window.orchestra!.shared!.connect).not.toHaveBeenCalled();
+});

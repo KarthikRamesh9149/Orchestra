@@ -58,6 +58,7 @@ describe("[FIX-22] saved Deep Research artifact", () => {
     getProjectContextEntry.mockRejectedValue(new Error("You do not have access to this research note."));
     render(<MemoryRouter initialEntries={["/memory/context/context-1"]}><Routes><Route path="/memory/context/:contextId" element={<MemoryContextPage />} /></Routes></MemoryRouter>);
     expect(await screen.findByRole("alert")).toHaveTextContent("You do not have access to this research note.");
+    expect(screen.getByRole("alert")).toHaveClass("text-[var(--red-text)]", "bg-[var(--tint-red)]");
     expect(screen.queryByRole("article")).not.toBeInTheDocument();
     expect(screen.queryByText("Loading saved research…")).not.toBeInTheDocument();
   });

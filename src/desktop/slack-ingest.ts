@@ -1,5 +1,6 @@
 import {Prisma,type PrismaClient} from '@prisma/client';
 import {desktopSlackBatchSchema} from './slack-contract.js';
+import {lockDesktopImport} from './source-access.js';
 import {authorizeActiveProject,requireAuthorizedProjectRole} from '../lib/auth/authorization.js';
 import {MessageIngestionService} from '../modules/communications/message-ingestion.service.js';
 import {MessageNormalizerService} from '../modules/communications/message-normalizer.service.js';
@@ -13,11 +14,12 @@ export async function ingestDesktopSlack(prisma:PrismaClient,actor:{id:string;or
  requireAuthorizedProjectRole(await authorizeActiveProject(prisma,{userId:actor.id,orgId:actor.orgId,projectId:input.projectId}),['manager']);
  return prisma.$transaction(async tx=>{
   // Serialize this connector's create/upsert and all its evidence effects.
+  await lockDesktopImport(tx,actor,'slack',input.projectId);
   await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`desktop-slack:${input.projectId}`},0))::text`;
   const existing=await tx.communicationConnector.findUnique({where:{projectId_provider:{projectId:input.projectId,provider:'slack'}}});
-  const config=existing?.configJson as {desktop?:boolean;teamId?:string;channelIds?:string[];snapshotCutoffs?:Record<string,number>;
+  const config=existing?.configJson as {desktop?:boolean;teamId?:string;channelIds?:string[];desktopActiveChannels?:string[];snapshotCutoffs?:Record<string,number>;
    snapshotProgress?:Record<string,{timestamp:number;lastIndex:number}>}|null;
-  if(existing&&(!config?.desktop||config.teamId!==input.teamId))throw new Error('Different Slack connector already belongs to this project');
+  if(existing&&(!config?.desktop||config.teamId!==input.teamId||existing.createdBy!==actor.id||existing.credentialsRef))throw new Error('Different Slack connector already belongs to this project');
   const previousCutoff=config?.snapshotCutoffs?.[input.channel.id]??0;
   const active=config?.snapshotProgress?.[input.channel.id];
   const window=input.snapshot,batch=window?.batch;
@@ -28,14 +30,22 @@ export async function ingestDesktopSlack(prisma:PrismaClient,actor:{id:string;or
   if(batch&&batch.index>0&&(!active||active.timestamp!==window!.latestMs||active.lastIndex!==batch.index-1)){
    throw new Error('Slack continuation does not follow its last saved batch');
   }
-  const channelIds=[...new Set([...(config?.channelIds??[]),input.channel.id])];
+  const revokedWithoutRetention=existing?.status==='revoked'&&
+   (existing.providerCursorJson as {desktopRetained?:boolean}|null)?.desktopRetained!==true;
+  if(revokedWithoutRetention){
+   await tx.$executeRaw`UPDATE communication_messages SET raw_metadata_json=COALESCE(raw_metadata_json,'{}'::jsonb)
+    || '{"desktopWithdrawn":true}'::jsonb WHERE connector_id=${existing.id}::uuid AND project_id=${input.projectId}::uuid`;
+  }
+  const channelIds=[...new Set([...(revokedWithoutRetention?[]:config?.channelIds??[]),input.channel.id])];
   const snapshotCutoffs={...config?.snapshotCutoffs,...(window&&(!batch||batch.final)?{[input.channel.id]:window.latestMs}:{})};
   const snapshotProgress={...config?.snapshotProgress};
   if(window){if(batch&&!batch.final)snapshotProgress[input.channel.id]={timestamp:window.latestMs,lastIndex:batch.index};else delete snapshotProgress[input.channel.id];}
-  const configJson={desktop:true,teamId:input.teamId,channelIds,snapshotCutoffs,snapshotProgress};
+  const previousLive=existing?.status==='revoked'?[]:config?.desktopActiveChannels??config?.channelIds??[];
+  const desktopActiveChannels=[...new Set([...previousLive,input.channel.id])];
+  const configJson={desktop:true,teamId:input.teamId,channelIds,desktopActiveChannels,snapshotCutoffs,snapshotProgress};
   const connector=await tx.communicationConnector.upsert({where:{projectId_provider:{projectId:input.projectId,provider:'slack'}},
    create:{projectId:input.projectId,provider:'slack',accountLabel:input.teamName,status:'connected',createdBy:actor.id,configJson},
-   update:{configJson,status:'connected'}});
+   update:{configJson,status:'connected',providerCursorJson:{}}});
   const permalink=(ts:string)=>`https://app.slack.com/client/${input.teamId}/${input.channel.id}/p${ts.replace('.','')}`;
   const iso=(ts:string)=>new Date(Number(ts)*1000).toISOString();
   const deletedTimestamps=new Set(input.deletedTimestamps);
@@ -82,11 +92,24 @@ export async function ingestDesktopSlack(prisma:PrismaClient,actor:{id:string;or
     AND m.raw_metadata_json->>'desktopSnapshotMs' IS DISTINCT FROM ${String(window.latestMs)}`;
   }
   await tx.communicationConnector.update({where:{id:connector.id},data:{...(!batch||batch.final?{lastSyncedAt:new Date()}:{}),lastError:null}});
-  // An explicitly repeated import may repair failed indexing for these exact
-  // verified messages. Never restart unrelated or accepted-effect jobs.
+  // A positive sighting can restore the same revision after withdrawal. Its
+  // chunks were retired, but its original durable job may still be complete.
   const saved=await tx.communicationMessage.findMany({where:{...messageScope,providerMessageId:{in:liveIds},isDeletedByProvider:false},select:{id:true,bodyHash:true}});
   for(const message of saved){const key=jobKeys.indexCommunicationMessage(message.id,message.bodyHash);
-   await tx.$executeRaw`UPDATE desktop_jobs SET status='queued',attempts=CASE WHEN failure_code='ai_revoked' THEN 0 ELSE attempts END,failure_code=NULL,available_at=now(),updated_at=now() WHERE name=${JobNames.indexCommunicationMessage} AND idempotency_key=${key} AND status='failed' AND (attempts<max_attempts OR failure_code='ai_revoked')`;
+   const payload=JSON.stringify({messageId:message.id,idempotencyKey:key});
+   await tx.$executeRaw`WITH repaired AS (
+    INSERT INTO desktop_jobs(name,idempotency_key,payload)
+    SELECT ${JobNames.indexCommunicationMessage},${key},${payload}::jsonb
+    WHERE NOT EXISTS (SELECT 1 FROM communication_message_chunks
+      WHERE message_id=${message.id}::uuid AND metadata_json->>'sourceBodyHash'=${message.bodyHash})
+    ON CONFLICT(name,idempotency_key) DO UPDATE SET status='queued',
+      attempts=CASE WHEN desktop_jobs.status='completed' OR desktop_jobs.failure_code='ai_revoked' THEN 0 ELSE desktop_jobs.attempts END,
+      failure_code=NULL,available_at=now(),updated_at=now()
+    WHERE desktop_jobs.payload=EXCLUDED.payload AND (desktop_jobs.status='completed' OR
+      (desktop_jobs.status='failed' AND (desktop_jobs.attempts<desktop_jobs.max_attempts OR desktop_jobs.failure_code='ai_revoked')))
+    RETURNING name,idempotency_key
+   ) UPDATE job_runs r SET status='pending',last_error=NULL,finished_at=NULL
+       FROM repaired f WHERE r.job_type=f.name AND r.idempotency_key=f.idempotency_key`;
   }
   return {connectorId:connector.id,channelId:input.channel.id,messageCount:messages.length,deletedMessageCount,result};
  },{timeout:30000});

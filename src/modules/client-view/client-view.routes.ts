@@ -23,7 +23,9 @@
 
 import type { FastifyPluginAsync } from "fastify";
 import { internalAuthGuard as authGuard, requireManager } from "../../app/auth.js";
-import { toAppError } from "../../app/errors.js";
+import { internalProjectRead } from "../dashboard/internal-project-read.js";
+import { shouldExposeClientPortal } from "../../lib/mvp/policy.js";
+import { AppError, toAppError } from "../../app/errors.js";
 import { rateLimitRouteOptions } from "../../app/security.js";
 import {
   clientAnchorParamsSchema,
@@ -38,12 +40,21 @@ import {
 
 export const registerClientViewRoutes: FastifyPluginAsync = async (app) => {
   const { clientSharesService, clientViewService } = app.appContext.services;
-  const clientPortalRateLimit = rateLimitRouteOptions(app.appContext.env, "clientPortal");
+  const enabled = shouldExposeClientPortal(app.appContext.env);
+  const requirePortal = () => {
+    if (!enabled) throw new AppError(403, "Client sharing is disabled.", "client_share_feature_disabled");
+  };
+  const clientPortalRateLimit = {
+    ...rateLimitRouteOptions(app.appContext.env, "clientPortal"),
+    onRequest: async (_request: import("fastify").FastifyRequest, reply: import("fastify").FastifyReply) => {
+      reply.header("Cache-Control", "private, no-store").header("Referrer-Policy", "no-referrer");
+    }
+  };
 
   // ─── Manager: list shares ──────────────────────────────────────────────────
   app.get(
     "/projects/:projectId/client-shares",
-    authGuard(async (request) => {
+    internalProjectRead(async (request) => {
       const { projectId } = managerShareParamsSchema.parse(request.params);
       requireManager(request);
       const shares = await clientSharesService.listShares(projectId, request.authUser!.userId);
@@ -57,11 +68,13 @@ export const registerClientViewRoutes: FastifyPluginAsync = async (app) => {
     authGuard(async (request) => {
       const { projectId } = managerShareParamsSchema.parse(request.params);
       requireManager(request);
+      requirePortal();
       const body = createClientShareBodySchema.parse(request.body);
       const result = await clientSharesService.createShare(
         projectId,
         request.authUser!.userId,
-        body
+        body,
+        request.projectAuthorization ?? undefined
       );
       return { data: result, meta: null, error: null };
     })
@@ -70,7 +83,7 @@ export const registerClientViewRoutes: FastifyPluginAsync = async (app) => {
   // ─── Manager: get single share ─────────────────────────────────────────────
   app.get(
     "/projects/:projectId/client-shares/:shareId",
-    authGuard(async (request) => {
+    internalProjectRead(async (request) => {
       const { projectId, shareId } = managerShareIdParamsSchema.parse(request.params);
       requireManager(request);
       const share = await clientSharesService.getShare(projectId, shareId, request.authUser!.userId);
@@ -89,7 +102,8 @@ export const registerClientViewRoutes: FastifyPluginAsync = async (app) => {
         projectId,
         shareId,
         request.authUser!.userId,
-        body
+        body,
+        request.projectAuthorization ?? undefined
       );
       return { data: share, meta: null, error: null };
     })
@@ -101,10 +115,12 @@ export const registerClientViewRoutes: FastifyPluginAsync = async (app) => {
     authGuard(async (request) => {
       const { projectId, shareId } = managerShareIdParamsSchema.parse(request.params);
       requireManager(request);
+      requirePortal();
       const result = await clientSharesService.rotateToken(
         projectId,
         shareId,
-        request.authUser!.userId
+        request.authUser!.userId,
+        request.projectAuthorization ?? undefined
       );
       return { data: result, meta: null, error: null };
     })
@@ -119,11 +135,14 @@ export const registerClientViewRoutes: FastifyPluginAsync = async (app) => {
       const share = await clientSharesService.revokeShare(
         projectId,
         shareId,
-        request.authUser!.userId
+        request.authUser!.userId,
+        request.projectAuthorization ?? undefined
       );
       return { data: share, meta: null, error: null };
     })
   );
+
+  if (!enabled) return;
 
   // ─── Public: bootstrap ─────────────────────────────────────────────────────
   app.get("/client/:token/bootstrap", clientPortalRateLimit, async (request, reply) => {

@@ -8,6 +8,8 @@ const projectId = "37e6d602-cc1b-4cc9-bc6c-5547241fbf90";
 const actorUserId = "3322717f-2c10-4239-b525-6fbc9158f4fb";
 const documentId = "4c753b88-5cd1-42aa-aae1-88ee5e7800c1";
 const responsibilityId = "5a6f06ba-0580-4b56-9f98-bcbac014a9b1";
+const responsibilityIdentity = { id: responsibilityId, memberId: null, updatedAt: new Date("2026-05-01T12:30:00Z"),
+  source: "manual", lineageJson: null };
 const contextId = "22222222-2222-4222-8222-222222222222";
 
 function markdown(kind: "prd" | "srs", prompt = "Build a rental management MVP for landlords and tenants") {
@@ -22,8 +24,13 @@ function markdown(kind: "prd" | "srs", prompt = "Build a rental management MVP f
 }
 
 function createDeps() {
+  const version = { id: "ver-ctx", checksumSha256: "abc", parseRevision: 2,
+    status: "ready", document: { currentVersionId: "ver-ctx" } };
   const prisma = {
+    projectMember: { findFirst: vi.fn(async () => ({ projectRole: "manager", project: { orgId: "org-1" } })) },
+    documentVersion: { findFirst: vi.fn(async () => version), findMany: vi.fn(async () => [version]) },
     project: {
+      findFirst: vi.fn(async () => ({ name: "Rental MVP", description: "A small rental workflow product" })),
       findUnique: vi.fn(async () => ({
         id: projectId,
         orgId: "org-1",
@@ -48,8 +55,9 @@ function createDeps() {
       ])
     },
     projectResponsibility: {
+      findMany: vi.fn(async () => [{ ...responsibilityIdentity }]),
       findFirst: vi.fn(async () => ({
-        id: responsibilityId,
+        ...responsibilityIdentity,
         title: "Own frontend",
         area: "frontend",
         status: "open",
@@ -58,8 +66,9 @@ function createDeps() {
       }))
     },
     projectContextEntry: {
+      findMany: vi.fn(async () => [{ id: contextId, source: "manual", bodyHash: "kyc" }]),
       findFirst: vi.fn(async () => ({
-        id: contextId,
+        id: contextId, bodyHash: "kyc",
         type: "decision_note",
         title: "KYC onboarding decision",
         body: "Client PM said onboarding must support KYC before payment setup.",
@@ -70,7 +79,7 @@ function createDeps() {
       }))
     },
     jobRun: {
-      upsert: vi.fn(async () => ({}))
+      upsert: vi.fn(async ({ create }) => ({ ...create, attemptCount: 0 }))
     }
   } as any;
   const env = {
@@ -224,12 +233,24 @@ describe("ProjectDocumentGenerationService", () => {
       rebuildBrain: false
     });
 
-    expect(prisma.document.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: documentId, projectId } }));
+    expect(prisma.document.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: documentId, projectId, archivedAt: null } }));
     expect(prisma.projectResponsibility.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: responsibilityId, projectId } }));
     const prompt = generationProvider.generateObject.mock.calls[0][0].prompt;
     expect(prompt).toContain("Document: Existing PRD");
     expect(prompt).toContain("Responsibility: Own frontend");
     expect(prompt).toContain("Landlords need a simpler maintenance request workflow.");
+  });
+
+  it("withholds changed responsibility bindings before model generation", async () => {
+    const { service, generationProvider, prisma, documentService } = createDeps();
+    prisma.projectResponsibility.findMany.mockResolvedValueOnce([{ ...responsibilityIdentity,
+      lineageJson: { __lineage: { v: 1, refs: [] } } }]);
+    await expect(service.generateDocument(projectId, actorUserId, {
+      kind: "prd", template: "basic_mvp", prompt: "Summarize responsibilities.",
+      contextIds: [`responsibility:${responsibilityId}`], tone: "plain", includeCodingHints: false, rebuildBrain: false
+    })).rejects.toMatchObject({ statusCode: 409, code: "source_access_changed" });
+    expect(generationProvider.generateObject).not.toHaveBeenCalled();
+    expect(documentService.uploadFile).not.toHaveBeenCalled();
   });
 
   it("includes same-project active manual context refs in generation prompt", async () => {
@@ -246,11 +267,27 @@ describe("ProjectDocumentGenerationService", () => {
     });
 
     expect(prisma.projectContextEntry.findFirst).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { id: contextId, projectId, status: "active" } })
+      expect.objectContaining({ where: { id: contextId, projectId, status: "active", deletedAt: null } })
     );
     const prompt = generationProvider.generateObject.mock.calls[0][0].prompt;
     expect(prompt).toContain("Manual context: KYC onboarding decision");
     expect(prompt).toContain("Client PM said onboarding must support KYC before payment setup.");
+  });
+
+  it("withholds revoked context before sending the prompt or saving a response", async () => {
+    const { service, prisma, documentService, generationProvider } = createDeps();
+    prisma.projectContextEntry.findMany.mockResolvedValueOnce([]);
+    const input = { kind: "prd", template: "basic_mvp", prompt: "Make a rental specification", tone: "plain",
+      contextIds: [`context:${contextId}`], includeCodingHints: true, rebuildBrain: false } as const;
+    const generate = () => service.generateDocument(projectId, actorUserId, { ...input, contextIds: [...input.contextIds] });
+    await expect(generate()).rejects.toMatchObject({ code: "source_access_changed" });
+    expect(generationProvider.generateObject).not.toHaveBeenCalled();
+    generationProvider.generateObject.mockImplementationOnce(async (request: any) => {
+      prisma.projectContextEntry.findMany.mockResolvedValue([]);
+      return request.fallback();
+    });
+    await expect(generate()).rejects.toMatchObject({ code: "source_access_changed" });
+    expect(documentService.uploadFile).not.toHaveBeenCalled();
   });
 
   it("rejects deleted or wrong-project manual context refs", async () => {

@@ -22,7 +22,14 @@ async function request(child,command){const id=randomUUID();return new Promise((
  const timer=setTimeout(()=>fail(new Error('Command timeout')),30000);
  const listener=event=>{if(event.type==='result'&&event.id===id){clearTimeout(timer);child.off('message',listener);ok(event.result);}};child.on('message',listener);child.send({type:'command',id,command});
 });}
-async function stop(child,disconnect=false){const stopped=once(child,'exit');if(disconnect)child.disconnect();else child.send({type:'shutdown'});await stopped;}
+async function stop(child,disconnect=false){
+ const stopped=once(child,'exit',{signal:AbortSignal.timeout(30000)});
+ if(disconnect)child.disconnect();else child.send({type:'shutdown'});
+ const [code,signal]=await stopped;
+ assert.equal(signal,null,'Host was terminated by a signal');
+ assert.equal(code,0,'Native host reported unsuccessful shutdown');
+ await assert.rejects(access(join(data,'postgres/postmaster.pid')),{code:'ENOENT'});
+}
 let child;
 try{
  child=await launch();console.log('Fresh native launch passed with empty PATH');

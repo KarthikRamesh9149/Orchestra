@@ -1,3 +1,4 @@
+import { diagnosticMessage } from "../../lib/jobs/provider-diagnostics.js";
 import crypto from "node:crypto";
 import {
   Prisma,
@@ -21,9 +22,80 @@ import {
 } from "../../lib/integrations/provider-release.js";
 import { JobNames, type JobDispatcher } from "../../lib/jobs/types.js";
 import type { AuditService } from "../audit/service.js";
-import type { DocumentService } from "../documents/service.js";
+import { connectorDocumentId, type DocumentService } from "../documents/service.js";
+import { isWorkerFacade, withCommittedWorkerRead } from "../../lib/jobs/committed-read.js";
+import { canReadDriveFile, driveConnectionSelect } from "../../lib/retrieval/source-access.js";
 import type { ProjectService } from "../projects/service.js";
 import { assertProjectOpsReadable } from "../project-ops/authz.js";
+import { currentAuthenticatedRequest, withAuthenticatedRequest } from "../../lib/auth/request-context.js";
+import { assertTeamAccess } from "../projects/membership-authority.js";
+import { lockInternalProjectActor } from "../changes/decision-authority.js";
+
+type DriveManager = Pick<Awaited<ReturnType<ProjectService["ensureProjectManager"]>>, "id" | "project">;
+type DriveSelection = {
+  rootType: ProjectDriveRootType;
+  googleDriveId?: string | null;
+  googleFileId?: string | null;
+  name: string;
+  selected: boolean;
+  includeChildren: boolean;
+};
+
+function selectionKey(root: DriveSelection) {
+  return JSON.stringify([root.rootType, root.googleDriveId ?? null, root.googleFileId ?? null, root.includeChildren, root.name]);
+}
+
+// A queued request carries a fingerprint of its original authorization,
+// never the credential reference. A reconnect creates a fresh connection
+// or grant. A retry also gets a fresh attempt ID on both mutable rows.
+function grantIdentity(c: ProjectDriveConnection) {
+  return { id: c.id, projectId: c.projectId, orgId: c.orgId, connectedByUserId: c.connectedByUserId,
+    provider: "google_drive", accessMode: c.accessMode, credentialRef: c.credentialRef,
+    googleAccountSub: c.googleAccountSub, connectedAt: c.connectedAt, disconnectedAt: null };
+}
+
+function hasHostedGrant(c: ProjectDriveConnection) {
+  return c.provider === "google_drive" && Boolean(c.credentialRef?.trim()) && c.connectedAt != null &&
+    c.disconnectedAt == null && ["connected", "syncing", "error"].includes(c.status) &&
+    readRecord(c.metadataJson).desktop !== true;
+}
+
+function grantFingerprint(c: ProjectDriveConnection) {
+  if (!hasHostedGrant(c)) throw supersededDriveRun();
+  // Preserve legacy queued runs until the first actual scope replacement.
+  const scopeRevision = readString(readRecord(c.metadataJson).scopeRevision);
+  return crypto.createHash("sha256").update(JSON.stringify({ ...grantIdentity(c), scopeRevision })).digest("hex");
+}
+
+function supersededDriveRun() {
+  return new AppError(409, "Drive access or the sync request changed. Check the connection before retrying.", "google_drive_sync_superseded");
+}
+
+// A native import has no hosted credential. A disconnected OAuth row
+// still marks a replacement, even after its vault reference is removed.
+const hostedAuthorization = {
+  OR: [{ credentialRef: { not: null } }, { metadataJson: { path: ["oauthConnectedAt"], not: Prisma.AnyNull } }]
+} satisfies Prisma.ProjectDriveConnectionWhereInput;
+
+function currentGrant(c: ProjectDriveConnection, checkAttempt = true): Prisma.ProjectDriveConnectionWhereUniqueInput {
+  const attempt = checkAttempt && readRecord(c.metadataJson).syncAttempt;
+  return { ...grantIdentity(c), status: { in: ["connected", "syncing"] },
+    ...(typeof attempt === "string" ? { metadataJson: { path: ["syncAttempt"], equals: attempt } } : {}),
+    // OAuth creates a new row. An older worker cannot promote its
+    // connection after a newer account has completed authorization.
+    ...(c.connectedAt ? { project: { driveConnections: { none: {
+      provider: "google_drive", id: { not: c.id }, connectedAt: { gt: c.connectedAt },
+      ...hostedAuthorization
+    } } } } : {})
+  };
+}
+
+// Serialize the short local vault publication with disconnect. Never hold
+// this lock across a Google request. The WHERE check runs after locking.
+async function lockGrant(tx: Prisma.TransactionClient, where: Prisma.ProjectDriveConnectionWhereUniqueInput) {
+  await tx.$queryRaw`SELECT id FROM project_drive_connections WHERE id = ${where.id}::uuid FOR UPDATE`;
+  if (!await tx.projectDriveConnection.findFirst({ where, select: { id: true } })) throw supersededDriveRun();
+}
 
 const OAUTH_STATE_TTL_MS = 15 * 60 * 1000;
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -124,36 +196,46 @@ export class GoogleDriveService {
 
   async getStatus(projectId: string, actorUserId: string) {
     await this.ensureReadableProject(projectId, actorUserId);
+    const connection = await this.findLatestConnection(projectId);
+    const result = await this.connectionStatus(this.prisma, connection,
+      connection ? await this.credentialMissingForConnection(connection) : false);
+    const live = await this.findLatestConnection(projectId);
+    if (live?.id !== connection?.id || live?.status !== connection?.status ||
+        live?.updatedAt.getTime() !== connection?.updatedAt.getTime()) throw supersededDriveRun();
+    await assertTeamAccess(this.prisma, projectId, actorUserId, "internal");
+    return result;
+  }
+
+  private async connectionStatus(db: Prisma.TransactionClient, connection: ProjectDriveConnection | null,
+    credentialMissing: boolean) {
     const enabled = this.isEnabled();
     const configured = enabled && this.isOAuthConfigured();
     const releaseValidated = isProviderReleaseValidated(this.env, "google_drive");
-    const connection = await this.findLatestConnection(projectId);
-    const [credentialMissing, latestSyncRun, selectedRootCount, fileCounts] = connection
+    const [latestSyncRun, selectedRootCount, fileCounts] = connection
       ? await Promise.all([
-          this.credentialMissingForConnection(connection),
-          this.latestSyncRun(connection.id),
-          this.countSelectedExplicitRoots(connection.id),
-          this.prisma.projectDriveFile.groupBy({
+          db.projectDriveSyncRun.findFirst({ where: { connectionId: connection.id }, orderBy: [{ createdAt: "desc" }] }),
+          this.countSelectedExplicitRoots(connection.id, db),
+          db.projectDriveFile.groupBy({
             by: ["indexStatus"],
-            where: { projectId, connectionId: connection.id },
+            where: { projectId: connection.projectId, connectionId: connection.id },
             _count: true
           })
         ])
-      : [false, null, 0, [] as Array<{ indexStatus: ProjectDriveFileIndexStatus; _count: number }>];
+      : [null, 0, [] as Array<{ indexStatus: ProjectDriveFileIndexStatus; _count: number }>];
     const effectiveStatus = this.effectiveConnectionStatus(connection, latestSyncRun, credentialMissing);
 
     return {
       state: !enabled || !configured
         ? "not_configured"
-        : !connection || connection.status === "disconnected"
+        : !connection || effectiveStatus === "disconnected"
           ? "not_connected"
           : effectiveStatus,
       enabled,
       configured,
       releaseValidated,
       canConnect: configured && releaseValidated,
-      canSync: configured && releaseValidated && Boolean(connection && connection.status !== "disconnected"),
-      connected: Boolean(connection && ["connected", "syncing", "error", "needs_reauth", "stale_sync", "sync_failed"].includes(effectiveStatus ?? connection.status)),
+      canSync: configured && releaseValidated && Boolean(connection && hasHostedGrant(connection) && !credentialMissing),
+      connected: Boolean(connection && hasHostedGrant(connection) && !credentialMissing),
       connection: connection ? this.toConnectionDto(connection, effectiveStatus, credentialMissing ? "Google Drive must be reconnected before syncing." : undefined) : null,
       latestSyncRun: latestSyncRun ? this.toSyncRunDto(latestSyncRun) : null,
       indexedFileCount: countStatus(fileCounts, "indexed"),
@@ -178,46 +260,49 @@ export class GoogleDriveService {
     returnTo?: string;
   }) {
     this.assertReleaseValidated();
-    await this.projectService.ensureProjectManager(input.projectId, input.actorUserId);
+    const manager = await this.projectService.ensureProjectManager(input.projectId, input.actorUserId);
     this.assertConfigured();
     this.assertAccessModeAllowed(input.accessMode);
-    const project = await this.prisma.project.findUniqueOrThrow({
-      where: { id: input.projectId },
-      select: { orgId: true }
-    });
-    const nonce = crypto.randomBytes(32).toString("hex");
-    const nonceHash = this.hash(nonce);
-    const connection = await this.prisma.projectDriveConnection.create({
-      data: {
+    const { project } = manager;
+    const identity = currentAuthenticatedRequest();
+    return this.withDriveManager(input.projectId, input.actorUserId, manager, async tx => {
+      const nonce = crypto.randomBytes(32).toString("hex");
+      const nonceHash = this.hash(nonce);
+      const connection = await tx.projectDriveConnection.create({
+        data: {
+          orgId: project.orgId,
+          projectId: input.projectId,
+          connectedByUserId: input.actorUserId,
+          accessMode: input.accessMode,
+          status: "pending_auth",
+          metadataJson: {
+            pendingNonceHash: nonceHash,
+            pendingManagerId: manager.id,
+            pendingMembershipId: identity?.organizationMembershipId ?? null,
+            pendingSessionId: identity?.sessionId ?? null,
+            nonceExpiresAt: new Date(Date.now() + OAUTH_STATE_TTL_MS).toISOString(),
+            returnTo: safeReturnTo(input.returnTo)
+          } as InputJsonValue
+        }
+      });
+
+      const raw = `${connection.id}:${nonce}`;
+      const sig = crypto.createHmac("sha256", this.env.CONNECTOR_OAUTH_STATE_SECRET).update(raw).digest("hex");
+      const state = Buffer.from(JSON.stringify({ connectionId: connection.id, nonce, sig }), "utf8").toString("base64url");
+      const redirectUrl = this.buildOAuthUrl(input.accessMode, state);
+
+      await this.auditService.recordWithClient(tx, {
         orgId: project.orgId,
         projectId: input.projectId,
-        connectedByUserId: input.actorUserId,
-        accessMode: input.accessMode,
-        status: "pending_auth",
-        metadataJson: {
-          pendingNonceHash: nonceHash,
-          nonceExpiresAt: new Date(Date.now() + OAUTH_STATE_TTL_MS).toISOString(),
-          returnTo: safeReturnTo(input.returnTo)
-        } as InputJsonValue
-      }
+        actorUserId: input.actorUserId,
+        eventType: "google_drive.connect_started",
+        entityType: "project_drive_connection",
+        entityId: connection.id,
+        payload: { accessMode: input.accessMode }
+      });
+
+      return { connectionId: connection.id, redirectUrl };
     });
-
-    const raw = `${connection.id}:${nonce}`;
-    const sig = crypto.createHmac("sha256", this.env.CONNECTOR_OAUTH_STATE_SECRET).update(raw).digest("hex");
-    const state = Buffer.from(JSON.stringify({ connectionId: connection.id, nonce, sig }), "utf8").toString("base64url");
-    const redirectUrl = this.buildOAuthUrl(input.accessMode, state);
-
-    await this.auditService.record({
-      orgId: project.orgId,
-      projectId: input.projectId,
-      actorUserId: input.actorUserId,
-      eventType: "google_drive.connect_started",
-      entityType: "project_drive_connection",
-      entityId: connection.id,
-      payload: { accessMode: input.accessMode }
-    });
-
-    return { connectionId: connection.id, redirectUrl };
   }
 
   async handleOAuthCallback(input: { code?: string; state?: string }) {
@@ -233,38 +318,105 @@ export class GoogleDriveService {
       throw new AppError(400, "Invalid or expired Google Drive OAuth state", "google_drive_oauth_invalid_state");
     }
     this.verifyStateAgainstConnection(connection, state);
-    await this.projectService.ensureProjectManager(connection.projectId, connection.connectedByUserId);
+    // A callback has no request bearer. Bind it to the grant and session
+    // that issued this one-time nonce, kept off the URL and public DTO.
+    const { pendingManagerId, pendingMembershipId, pendingSessionId } = readRecord(connection.metadataJson);
+    if (!readString(pendingManagerId) || (pendingMembershipId !== null && !readString(pendingMembershipId)) ||
+        (pendingSessionId !== null && !readString(pendingSessionId))) {
+      throw new AppError(400, "Restart Google Drive authorization.", "google_drive_oauth_invalid_state");
+    }
+    const code = input.code;
+    return withAuthenticatedRequest({
+      userId: connection.connectedByUserId, orgId: connection.orgId,
+      organizationMembershipId: readString(pendingMembershipId), sessionId: readString(pendingSessionId)
+    }, () => this.completeOAuth(connection, state, code));
+  }
 
-    const claimed = await this.prisma.projectDriveConnection.updateMany({
-      where: { id: connection.id, status: "pending_auth" },
-      data: { status: "syncing", lastErrorCode: null, lastErrorMessage: null }
+  private async completeOAuth(connection: ProjectDriveConnection, state: OAuthStatePayload, authCode: string) {
+    const manager = await this.projectService.ensureProjectManager(connection.projectId, connection.connectedByUserId);
+    if (manager.id !== readRecord(connection.metadataJson).pendingManagerId ||
+        manager.project.orgId !== connection.orgId) throw supersededDriveRun();
+    await assertTeamAccess(this.prisma, connection.projectId, connection.connectedByUserId, "manager");
+    // A callback can wait behind an administrator at this claim. Do not
+    // spend its code at Google if the original session expired in the queue.
+    const claimed = await this.withDriveManager(connection.projectId, connection.connectedByUserId, manager, async tx => {
+      const result = await tx.projectDriveConnection.updateMany({
+        where: { ...grantIdentity(connection), status: "pending_auth", updatedAt: connection.updatedAt,
+          metadataJson: { equals: connection.metadataJson as InputJsonValue } },
+        data: { status: "syncing", lastErrorCode: null, lastErrorMessage: null }
+      });
+      this.verifyStateAgainstConnection(connection, state);
+      return result;
     });
     if (claimed.count !== 1) {
       throw new AppError(400, "Google Drive OAuth state is already used", "google_drive_oauth_state_used");
     }
 
+    const pending = {
+      ...grantIdentity(connection), status: "syncing" as const, connectedAt: null, credentialRef: null,
+      metadataJson: { path: ["pendingNonceHash"], equals: this.hash(state.nonce) }
+    };
+    let stagedRef: string | undefined;
+    let retired: ProjectDriveConnection[];
+    let returnTo: string;
     try {
-      const token = await this.exchangeCode(input.code);
+      const token = await this.exchangeCode(authCode);
+      await assertTeamAccess(this.prisma, connection.projectId, connection.connectedByUserId, "manager");
       const about = await this.fetchAbout(token.accessToken);
       const requestedScopes = this.scopesForAccessMode(connection.accessMode);
       const scopes = (token.scopes?.length ?? 0) > 0 ? token.scopes! : requestedScopes;
       this.assertGrantedScopesMatchAccessMode(connection.accessMode, scopes);
-      const credential = await this.credentialVault.putCredential({
-        provider: "google_drive",
-        connectorId: connection.id,
-        credential: {
-          accessToken: token.accessToken,
-          refreshToken: token.refreshToken,
-          expiresAt: token.expiresIn ? new Date(Date.now() + token.expiresIn * 1000).toISOString() : null,
-          email: about.email ?? null,
-          sub: about.sub ?? null,
-          scopes
+      returnTo = readString(readRecord(connection.metadataJson)["returnTo"]) ?? "/connectors";
+      retired = await this.withDriveManager(connection.projectId, connection.connectedByUserId, manager, async tx => {
+        // Two OAuth tabs may complete in reverse order. Serialize local
+        // publication by project and compare the original issuance order,
+        // independent of later status writes, refreshes or disconnects.
+        const latest = await tx.projectDriveConnection.findFirst({
+          where: { projectId: connection.projectId, provider: "google_drive",
+            OR: [{ id: connection.id }, { connectedAt: { not: null }, ...hostedAuthorization }] },
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+          select: { id: true }
+        });
+        if (latest?.id !== connection.id) throw supersededDriveRun();
+        await lockGrant(tx, pending);
+        const previous = await tx.projectDriveConnection.findMany({ where: {
+          id: { not: connection.id }, projectId: connection.projectId, orgId: connection.orgId,
+          provider: "google_drive", connectedAt: { not: null }, disconnectedAt: null, credentialRef: { not: null }
+        }, orderBy: { id: "asc" } });
+        const hosted = previous.filter(row => readRecord(row.metadataJson).desktop !== true);
+        for (const row of hosted) {
+          await tx.projectDriveConnection.update({
+            where: grantIdentity(row),
+            data: { status: "disconnected", disconnectedAt: new Date(), credentialRef: null }
+          });
+          await this.supersedeSyncRuns(tx, row);
+          await tx.projectDriveSyncRoot.updateMany({
+            where: { connectionId: row.id, orgId: row.orgId, projectId: row.projectId, selected: true },
+            data: { selected: false }
+          });
         }
-      });
-      const returnTo = readString(readRecord(connection.metadataJson)["returnTo"]) ?? "/connectors";
-      await this.prisma.$transaction(async (tx) => {
+        await this.auditService.recordWithClient(tx, {
+          orgId: connection.orgId, projectId: connection.projectId, actorUserId: connection.connectedByUserId,
+          eventType: "google_drive.connected", entityType: "project_drive_connection", entityId: connection.id,
+          payload: { accessMode: connection.accessMode, retiredConnections: hosted.length }
+        });
+        this.verifyStateAgainstConnection(connection, state);
+        await assertTeamAccess(tx, connection.projectId, connection.connectedByUserId, "manager");
+        const credential = await this.credentialVault.putCredential({
+          provider: "google_drive",
+          connectorId: connection.id,
+          credential: {
+            accessToken: token.accessToken,
+            refreshToken: token.refreshToken,
+            expiresAt: token.expiresIn ? new Date(Date.now() + token.expiresIn * 1000).toISOString() : null,
+            email: about.email ?? null,
+            sub: about.sub ?? null,
+            scopes
+          }
+        });
+        stagedRef = credential.ref;
         await tx.projectDriveConnection.update({
-          where: { id: connection.id },
+          where: pending,
           data: {
             status: "connected",
             googleAccountEmail: about.email ?? null,
@@ -295,23 +447,19 @@ export class GoogleDriveService {
               : Prisma.DbNull
           }
         });
+        return hosted;
       });
-      await this.auditService.record({
-        orgId: connection.orgId,
-        projectId: connection.projectId,
-        actorUserId: connection.connectedByUserId,
-        eventType: "google_drive.connected",
-        entityType: "project_drive_connection",
-        entityId: connection.id,
-        payload: { accessMode: connection.accessMode, accountEmail: about.email ?? null }
+    } catch {
+      const code = "oauth_callback_failed";
+      const cancelled = await this.prisma.projectDriveConnection.updateMany({
+        where: pending,
+        data: { status: "error", lastErrorCode: code, lastErrorMessage: diagnosticMessage("drive", code),
+          metadataJson: Prisma.DbNull }
       });
-      return { projectId: connection.projectId, connectionId: connection.id, returnTo };
-    } catch (error) {
-      const sanitized = sanitizeProviderError(error);
-      await this.prisma.projectDriveConnection.update({
-        where: { id: connection.id },
-        data: { status: "error", lastErrorCode: "oauth_callback_failed", lastErrorMessage: sanitized }
-      });
+      // A lost commit acknowledgement can leave a valid connected grant.
+      // Only discard the staged credential when the pending claim was ours.
+      if (stagedRef && cancelled.count === 1)
+        await this.credentialVault.revokeCredential("google_drive", connection.id, stagedRef);
       await this.auditService.record({
         orgId: connection.orgId,
         projectId: connection.projectId,
@@ -319,10 +467,15 @@ export class GoogleDriveService {
         eventType: "google_drive.connect_failed",
         entityType: "project_drive_connection",
         entityId: connection.id,
-        payload: { error: sanitized }
+        payload: { error: code }
       });
       throw new AppError(502, "Google Drive OAuth failed", "google_drive_oauth_failed");
     }
+    // Replacement removes the old local credentials. Revoking the shared
+    // provider consent here could also invalidate this newly issued grant.
+    for (const row of retired)
+      await this.credentialVault.revokeCredential("google_drive", row.id, row.credentialRef);
+    return { projectId: connection.projectId, connectionId: connection.id, returnTo };
   }
 
   async listFiles(
@@ -344,7 +497,7 @@ export class GoogleDriveService {
       projectId,
       ...(query.status ? { indexStatus: query.status } : {}),
       ...(query.mimeType ? { mimeType: query.mimeType } : {}),
-      ...(query.includeUnsupported ? {} : { indexStatus: { not: "unsupported" } }),
+      ...(query.includeUnsupported ? {} : { NOT: { indexStatus: "unsupported" } }),
       ...(query.includeTrashed ? {} : { trashed: false }),
       ...(cursorDate && !Number.isNaN(cursorDate.getTime()) ? { updatedAt: { lt: cursorDate } } : {}),
       ...(query.search
@@ -356,22 +509,47 @@ export class GoogleDriveService {
           }
         : {})
     };
-    const rows = await this.prisma.projectDriveFile.findMany({
-      where,
-      orderBy: [{ updatedAt: "desc" }, { name: "asc" }],
-      take: this.requireExplicitSyncRoots() ? 100 : query.limit + 1
-    });
     const selectedRoots = await this.selectedSyncRootsForProject(projectId);
-    const visibleRows = this.requireExplicitSyncRoots()
-      ? rows.filter((row) => this.persistedDriveFileAllowedByRoots(row, selectedRoots))
-      : rows;
-    const page = visibleRows.slice(0, query.limit);
-    return {
-      items: page.map((file) => this.toFileDto(file)),
-      meta: {
-        hasMore: visibleRows.length > query.limit || rows.length === 100,
-        nextCursor: (visibleRows.length > query.limit || rows.length === 100) ? page.at(-1)?.updatedAt.toISOString() ?? null : null
+    const visible: ProjectDriveFile[] = [];
+    let afterId: string | undefined;
+    // A whole raw page may come from a retired connection. Only report
+    // authorized rows, including when deciding if a next page exists.
+    do {
+      const rows = await this.prisma.projectDriveFile.findMany({
+        where,
+        include: { connection: { select: driveConnectionSelect } },
+        orderBy: [{ updatedAt: "desc" }, { name: "asc" }, { id: "asc" }],
+        ...(afterId ? { cursor: { id: afterId }, skip: 1 } : {}),
+        take: 100
+      });
+      for (const row of rows) {
+        if (canReadDriveFile(projectId, row, selectedRoots, this.requireExplicitSyncRoots())) visible.push(row);
       }
+      afterId = rows.length === 100 ? rows.at(-1)?.id : undefined;
+    } while (afterId && visible.length <= query.limit);
+    // A root may have been replaced during a slow page read. The extra
+    // witness determines hasMore and needs the same current authority.
+    const witnesses = visible.slice(0, query.limit + 1);
+    if (witnesses.length) {
+      const files = await this.prisma.projectDriveFile.findMany({
+        where: { projectId, id: { in: witnesses.map(row => row.id) } },
+        include: { connection: { select: driveConnectionSelect } }
+      });
+      const current = new Map(files.map(file => [file.id, file]));
+      const roots = await this.selectedSyncRootsForProject(projectId);
+      for (const previous of witnesses) {
+        const row = current.get(previous.id);
+        if (!row || row.connectionId !== previous.connectionId ||
+            !canReadDriveFile(projectId, row, roots, this.requireExplicitSyncRoots()) ||
+            JSON.stringify(this.toFileDto(row)) !== JSON.stringify(this.toFileDto(previous))) throw supersededDriveRun();
+      }
+    }
+    await assertTeamAccess(this.prisma, projectId, actorUserId, "internal");
+    const page = visible.slice(0, query.limit);
+    const hasMore = visible.length > query.limit;
+    return {
+      items: page.map(file => this.toFileDto(file)),
+      meta: { hasMore, nextCursor: hasMore ? page.at(-1)!.updatedAt.toISOString() : null }
     };
   }
 
@@ -387,10 +565,15 @@ export class GoogleDriveService {
   ) {
     this.assertReleaseValidated();
     await this.projectService.ensureProjectManager(projectId, actorUserId);
+    await assertTeamAccess(this.prisma, projectId, actorUserId, "manager");
     const connection = await this.findActiveConnectionOrThrow(projectId);
     await this.assertCredentialAvailable(connection);
     const token = await this.accessTokenForConnection(connection);
+    await this.assertCurrentGrant(connection);
+    await assertTeamAccess(this.prisma, projectId, actorUserId, "manager");
     const page = await this.listRootCandidatePage(token, query);
+    await this.assertCurrentGrant(connection);
+    await assertTeamAccess(this.prisma, projectId, actorUserId, "manager");
     const candidates = (page.files ?? []).map((file) => {
       const normalized = normalizeDriveFile(file);
       return {
@@ -414,50 +597,52 @@ export class GoogleDriveService {
     };
   }
 
+  // Match the project → connection lock order used by OAuth publication.
+  // A manager or session lost during either wait, or during the audit, must
+  // roll back the whole operation. Never call Google inside this transaction.
+  private async withDriveManager<T>(projectId: string, actorUserId: string, manager: DriveManager,
+    change: (tx: Prisma.TransactionClient) => Promise<T>) {
+    const { orgId } = manager.project;
+    return this.prisma.$transaction(async tx => {
+      const [project] = await tx.$queryRaw<{ id: string }[]>`
+        SELECT id FROM projects WHERE id = ${projectId}::uuid AND org_id = ${orgId}::uuid
+          AND status = 'active' FOR NO KEY UPDATE`;
+      if (!project) throw new AppError(403, "Project access denied", "project_access_denied");
+      await assertTeamAccess(tx, projectId, actorUserId, "manager");
+      const result = await change(tx);
+      const grant = await lockInternalProjectActor(tx, projectId, orgId, actorUserId);
+      if (grant.id !== manager.id || grant.projectRole !== "manager")
+        throw new AppError(403, "Manager access changed. Reload before retrying.", "manager_access_required");
+      return result;
+    }, { isolationLevel: "ReadCommitted" });
+  }
+
+  private async lockManagedConnection(tx: Prisma.TransactionClient, expected: ProjectDriveConnection,
+    manager: DriveManager, allowInterrupted = false) {
+    if (expected.orgId !== manager.project.orgId) throw supersededDriveRun();
+    await tx.$queryRaw`SELECT id FROM project_drive_connections WHERE id = ${expected.id}::uuid FOR UPDATE`;
+    // ReadCommitted uses a fresh snapshot here, after any competing write.
+    const current = await this.findLatestConnection(expected.projectId, tx);
+    if (!current || current.disconnectedAt || current.provider !== "google_drive" ||
+        readRecord(current.metadataJson).desktop === true ||
+        JSON.stringify(grantIdentity(current)) !== JSON.stringify(grantIdentity(expected)) ||
+        !(allowInterrupted ? ["pending_auth", "syncing", "connected", "error", "needs_reauth"].includes(current.status) :
+          hasHostedGrant(current) && hasHostedGrant(expected))) throw supersededDriveRun();
+    return current;
+  }
+
   async updateSyncRoots(
     projectId: string,
     actorUserId: string,
     input: {
       accessMode?: ProjectDriveAccessMode;
-      roots?: Array<{
-        rootType: ProjectDriveRootType;
-        googleDriveId?: string | null;
-        googleFileId?: string | null;
-        name: string;
-        selected: boolean;
-        includeChildren: boolean;
-      }>;
+      roots?: DriveSelection[];
     }
   ) {
-    await this.projectService.ensureProjectManager(projectId, actorUserId);
+    const manager = await this.projectService.ensureProjectManager(projectId, actorUserId);
+    await assertTeamAccess(this.prisma, projectId, actorUserId, "manager");
     const connection = await this.findActiveConnectionOrThrow(projectId);
-    if (input.accessMode) {
-      this.assertAccessModeAllowed(input.accessMode);
-    }
-    if (input.roots) {
-      await this.prisma.$transaction(async (tx) => {
-        await tx.projectDriveSyncRoot.updateMany({
-          where: { projectId, connectionId: connection.id },
-          data: { selected: false }
-        });
-        for (const root of input.roots ?? []) {
-          await tx.projectDriveSyncRoot.create({
-            data: {
-              orgId: connection.orgId,
-              projectId,
-              connectionId: connection.id,
-              rootType: root.rootType,
-              googleDriveId: root.googleDriveId ?? null,
-              googleFileId: root.googleFileId ?? null,
-              name: root.name,
-              selected: root.selected,
-              includeChildren: root.includeChildren,
-              mimeTypeAllowlist: this.allowedMimeTypes()
-            }
-          });
-        }
-      });
-    }
+    if (input.accessMode) this.assertAccessModeAllowed(input.accessMode);
     if (input.accessMode && input.accessMode !== connection.accessMode) {
       throw new AppError(
         409,
@@ -465,16 +650,68 @@ export class GoogleDriveService {
         "google_drive_access_mode_reconnect_required"
       );
     }
-    await this.auditService.record({
-      orgId: connection.orgId,
-      projectId,
-      actorUserId,
-      eventType: "google_drive.sync_roots_updated",
-      entityType: "project_drive_connection",
-      entityId: connection.id,
-      payload: { rootCount: input.roots?.length ?? null, accessMode: input.accessMode ?? connection.accessMode }
+    const desired = input.roots?.filter(root => root.selected);
+    if (desired?.some(root => root.rootType === "folder" || root.rootType === "selected_file"
+      ? !root.googleFileId?.trim() : this.requireExplicitSyncRoots() || connection.accessMode === "selected_files")) {
+      throw new AppError(400, "Choose a specific Drive file or folder.", "google_drive_root_invalid");
+    }
+    const credentialMissing = await this.credentialMissingForConnection(connection);
+    return this.withDriveManager(projectId, actorUserId, manager, async tx => {
+      let current = await this.lockManagedConnection(tx, connection, manager);
+      if (desired) {
+        // Nested files remember their specific selected folder row. Reusing
+        // unchanged rows preserves these bindings and makes retries harmless.
+        const where = { projectId, connectionId: current.id };
+        const remaining = new Map(desired.map(root => [selectionKey(root), root]));
+        const existing = await tx.projectDriveSyncRoot.findMany({ where: { ...where, selected: true } });
+        const retained = existing.filter(root => remaining.delete(selectionKey(root))).map(root => root.id);
+        if (remaining.size || retained.length !== existing.length) {
+          if (retained.length !== existing.length || !existing.length) {
+            await tx.projectDriveSyncRoot.updateMany({
+              where: { ...where, ...(retained.length ? { id: { notIn: retained } } : {}) },
+              data: { selected: false }
+            });
+          }
+          for (const root of remaining.values()) {
+            await tx.projectDriveSyncRoot.create({
+              data: {
+                orgId: connection.orgId,
+                projectId,
+                connectionId: connection.id,
+                rootType: root.rootType,
+                googleDriveId: root.googleDriveId ?? null,
+                googleFileId: root.googleFileId ?? null,
+                name: root.name,
+                selected: root.selected,
+                includeChildren: root.includeChildren,
+                mimeTypeAllowlist: this.allowedMimeTypes()
+              }
+            });
+          }
+          // An old cursor or in-flight sync may not advance the replacement
+          // roots, or continue fetching metadata under a withdrawn selection.
+          current = await tx.projectDriveConnection.update({
+            where: { id: current.id },
+            data: {
+              ...(current.status === "syncing" ? { status: "connected" as const } : {}),
+              metadataJson: { ...readRecord(current.metadataJson),
+                scopeRevision: crypto.randomUUID(), syncAttempt: crypto.randomUUID() } as InputJsonValue
+            }
+          });
+          await this.supersedeSyncRuns(tx, current);
+        }
+      }
+      await this.auditService.recordWithClient(tx, {
+        orgId: connection.orgId,
+        projectId,
+        actorUserId,
+        eventType: "google_drive.sync_roots_updated",
+        entityType: "project_drive_connection",
+        entityId: connection.id,
+        payload: { rootCount: input.roots?.length ?? null, accessMode: connection.accessMode }
+      });
+      return this.connectionStatus(tx, current, credentialMissing);
     });
-    return this.getStatus(projectId, actorUserId);
   }
 
   async triggerSync(
@@ -488,15 +725,18 @@ export class GoogleDriveService {
     }
   ) {
     this.assertReleaseValidated();
-    await this.projectService.ensureProjectManager(projectId, actorUserId);
+    const manager = await this.projectService.ensureProjectManager(projectId, actorUserId);
+    await assertTeamAccess(this.prisma, projectId, actorUserId, "manager");
     const connection = await this.findActiveConnectionOrThrow(projectId);
     if (input.dryRun) {
+      const selectedRootCount = await this.countSelectedExplicitRoots(connection.id);
+      await assertTeamAccess(this.prisma, projectId, actorUserId, "manager");
       return {
         dryRun: true,
         connectionId: connection.id,
         syncType: input.syncType,
         maxFiles: this.resolveMaxFiles(input.maxFiles, input.syncType),
-        selectedRootCount: await this.countSelectedExplicitRoots(connection.id)
+        selectedRootCount
       };
     }
     if (this.requireExplicitSyncRoots() && await this.countSelectedExplicitRoots(connection.id) === 0) {
@@ -508,19 +748,26 @@ export class GoogleDriveService {
     }
     await this.assertCredentialAvailable(connection);
     const syncType: ProjectDriveSyncType = input.syncType === "manual" ? "manual" : input.syncType;
-    const run = await this.prisma.projectDriveSyncRun.create({
-      data: {
-        orgId: connection.orgId,
-        projectId,
-        connectionId: connection.id,
-        startedByUserId: actorUserId,
-        syncType,
-        status: "queued",
-        metadataJson: {
-          maxFiles: this.resolveMaxFiles(input.maxFiles, syncType),
-          forceReindex: input.forceReindex === true
-        } as InputJsonValue
-      }
+    const run = await this.withDriveManager(projectId, actorUserId, manager, async tx => {
+      const current = await this.lockManagedConnection(tx, connection, manager);
+      if (grantFingerprint(current) !== grantFingerprint(connection)) throw supersededDriveRun();
+      if (this.requireExplicitSyncRoots() && !await this.countSelectedExplicitRoots(current.id, tx))
+        throw new AppError(409, "Choose allowed Google Drive files or folders before syncing.", "google_drive_sync_roots_required");
+      return tx.projectDriveSyncRun.create({
+        data: {
+          orgId: connection.orgId,
+          projectId,
+          connectionId: connection.id,
+          startedByUserId: actorUserId,
+          syncType,
+          status: "queued",
+          metadataJson: {
+            syncGrant: grantFingerprint(connection),
+            maxFiles: this.resolveMaxFiles(input.maxFiles, syncType),
+            forceReindex: input.forceReindex === true
+          } as InputJsonValue
+        }
+      });
     });
     await this.jobs.enqueue(
       JobNames.syncGoogleDriveConnection,
@@ -547,82 +794,109 @@ export class GoogleDriveService {
   }) {
     this.assertReleaseValidated();
     const run = await this.prisma.projectDriveSyncRun.findUniqueOrThrow({ where: { id: input.syncRunId } });
-    const connection = await this.prisma.projectDriveConnection.findFirstOrThrow({
-      where: { id: input.connectionId, projectId: input.projectId }
-    });
-    await this.prisma.projectDriveSyncRun.update({
-      where: { id: run.id },
-      data: { status: "running", startedAt: new Date() }
-    });
-    await this.prisma.projectDriveConnection.update({
-      where: { id: connection.id },
-      data: { status: "syncing", lastErrorCode: null, lastErrorMessage: null }
-    });
-
-    const counters: SyncCounters = { filesScanned: 0, filesDownloaded: 0, filesIndexed: 0, filesSkipped: 0, filesFailed: 0 };
-    try {
-      const maxFiles = this.resolveMaxFiles(input.maxFiles, input.syncType);
-      await this.runSyncPassWithAuthRetry(connection, input.syncType, counters, maxFiles, input.forceReindex === true);
-      const status: ProjectDriveSyncStatus = counters.filesFailed > 0 ? "partial" : "completed";
-      await this.prisma.projectDriveSyncRun.update({
-        where: { id: run.id },
-        data: {
-          status,
-          finishedAt: new Date(),
-          ...counters
-        }
-      });
-      await this.prisma.projectDriveConnection.update({
-        where: { id: connection.id },
-        data: {
-          status: status === "completed" || status === "partial" ? "connected" : "error",
-          lastSyncedAt: new Date(),
-          lastErrorCode: status === "partial" ? "partial_sync" : null,
-          lastErrorMessage: status === "partial" ? `${counters.filesFailed} Drive file(s) failed to index.` : null
-        }
-      });
-      await this.auditService.record({
-        orgId: connection.orgId,
-        projectId: connection.projectId,
-        actorUserId: run.startedByUserId ?? connection.connectedByUserId,
-        eventType: status === "completed" ? "google_drive.sync_completed" : "google_drive.sync_partial",
-        entityType: "project_drive_sync_run",
-        entityId: run.id,
-        payload: counters
-      });
-      return { ...counters, status };
-    } catch (error) {
-      const sanitized = sanitizeProviderError(error);
-      const authFailure = isGoogleAuthFailure(error);
-      await this.prisma.projectDriveSyncRun.update({
-        where: { id: run.id },
-        data: {
-          status: "failed",
-          finishedAt: new Date(),
-          ...counters,
-          errorCode: authFailure ? "needs_reauth" : "sync_failed",
-          errorMessage: sanitized
-        }
-      });
-      await this.prisma.projectDriveConnection.update({
-        where: { id: connection.id },
-        data: {
-          status: authFailure ? "needs_reauth" : "error",
-          lastErrorCode: authFailure ? "needs_reauth" : "sync_failed",
-          lastErrorMessage: sanitized
-        }
-      });
-      await this.auditService.record({
-        orgId: connection.orgId,
-        projectId: connection.projectId,
-        actorUserId: run.startedByUserId ?? connection.connectedByUserId,
-        eventType: "google_drive.sync_failed",
-        entityType: "project_drive_sync_run",
-        entityId: run.id,
-        payload: { error: sanitized }
-      });
-      throw error;
+    if (run.connectionId !== input.connectionId || run.projectId !== input.projectId || run.syncType !== input.syncType)
+      throw supersededDriveRun();
+    if (run.status === "completed" || run.status === "partial") {
+      const { filesScanned, filesDownloaded, filesIndexed, filesSkipped, filesFailed, status } = run;
+      return { filesScanned, filesDownloaded, filesIndexed, filesSkipped, filesFailed, status };
     }
+    const grant = await this.prisma.projectDriveConnection.findFirstOrThrow({
+      where: { id: input.connectionId, projectId: input.projectId, orgId: run.orgId }
+    });
+    const meta = readRecord(run.metadataJson);
+    if (run.errorCode === "sync_superseded" || (run.status === "running" && isFreshDriveSync(run)))
+      throw supersededDriveRun();
+    const syncAttempt = crypto.randomUUID();
+    const identity = { id: run.id, connectionId: grant.id, projectId: grant.projectId, orgId: grant.orgId, syncType: run.syncType };
+    const abandon = async (): Promise<never> => {
+      if (run.status === "queued" || run.status === "running") {
+        await this.prisma.projectDriveSyncRun.updateMany({
+          where: { ...identity, status: run.status, updatedAt: run.updatedAt },
+          data: { status: "failed", finishedAt: new Date(), errorCode: "sync_superseded", errorMessage: supersededDriveRun().message }
+        });
+      }
+      throw supersededDriveRun();
+    };
+    if (!hasHostedGrant(grant) || meta.syncGrant !== grantFingerprint(grant)) return abandon();
+    const connection = await this.prisma.$transaction(async tx => {
+      const claimed = await tx.projectDriveConnection.update({
+        where: { ...currentGrant(grant), status: grant.status, updatedAt: grant.updatedAt },
+        data: { status: "syncing", lastErrorCode: null, lastErrorMessage: null,
+          metadataJson: { ...readRecord(grant.metadataJson), syncAttempt } as InputJsonValue }
+      });
+      await tx.projectDriveSyncRun.update({
+        where: { ...identity, status: run.status, updatedAt: run.updatedAt,
+          metadataJson: { path: ["syncGrant"], equals: grantFingerprint(grant) } },
+        data: { status: "running", startedAt: new Date(), finishedAt: null, errorCode: null, errorMessage: null,
+          metadataJson: { ...meta, syncAttempt } as InputJsonValue }
+      });
+      return claimed;
+    }).catch(error => {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") return abandon();
+      throw error;
+    });
+    const owner = { ...identity, status: "running" as const, metadataJson: { path: ["syncAttempt"], equals: syncAttempt } };
+    const counters: SyncCounters = { filesScanned: 0, filesDownloaded: 0, filesIndexed: 0, filesSkipped: 0, filesFailed: 0 };
+    let failure: "needs_reauth" | "sync_failed" | null = null;
+    try {
+      const maxFiles = typeof meta.maxFiles === "number" ? meta.maxFiles : undefined;
+      await this.runSyncPassWithAuthRetry(connection, run.syncType, counters, this.resolveMaxFiles(maxFiles, run.syncType),
+        meta.forceReindex === true);
+    } catch (error) {
+      failure = isGoogleAuthFailure(error) ? "needs_reauth" : "sync_failed";
+    }
+    const status: ProjectDriveSyncStatus = failure ? "failed" : counters.filesFailed > 0 ? "partial" : "completed";
+    const message = failure ? diagnosticMessage("drive", failure)! : null;
+    const finishedAt = new Date();
+    try {
+      await this.prisma.$transaction(async tx => {
+        await tx.projectDriveConnection.update({
+          where: { ...currentGrant(connection), status: "syncing",
+            metadataJson: { path: ["syncAttempt"], equals: syncAttempt } },
+          data: failure ? {
+            status: failure === "needs_reauth" ? "needs_reauth" : "error",
+            lastErrorCode: failure, lastErrorMessage: message
+          } : {
+            status: "connected", lastSyncedAt: finishedAt,
+            lastErrorCode: status === "partial" ? "partial_sync" : null,
+            lastErrorMessage: status === "partial" ? `${counters.filesFailed} Drive file(s) failed to index.` : null
+          }
+        });
+        await tx.projectDriveSyncRun.update({ where: owner,
+          data: { status, finishedAt, ...counters, errorCode: failure, errorMessage: message } });
+      });
+    } catch (error) {
+      if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025")) throw error;
+      // Ownership changed. Close only our attempt and never undo the new
+      // connection state, publish stale counters or record a success.
+      await this.prisma.projectDriveSyncRun.updateMany({ where: owner, data: { status: "failed", finishedAt,
+        errorCode: "sync_superseded", errorMessage: supersededDriveRun().message } });
+      throw supersededDriveRun();
+    }
+    await this.auditService.record({
+      orgId: connection.orgId, projectId: connection.projectId,
+      actorUserId: run.startedByUserId ?? connection.connectedByUserId,
+      eventType: `google_drive.sync_${status}`, entityType: "project_drive_sync_run", entityId: run.id,
+      payload: failure ? { error: failure } : counters
+    });
+    if (failure) {
+      const reauth = failure === "needs_reauth";
+      throw new AppError(reauth ? 401 : 502, message!, reauth ? "google_drive_needs_reauth" : "google_drive_sync_failed");
+    }
+    return { ...counters, status };
+  }
+
+  private async assertCurrentGrant(connection: ProjectDriveConnection) {
+    if (!hasHostedGrant(connection)) throw supersededDriveRun();
+    // A desktop worker's attempt ID is uncommitted until its outer
+    // transaction ends. Check the committed consent and the local lease.
+    const worker = isWorkerFacade(this.prisma);
+    const active = await withCommittedWorkerRead(this.prisma, db => db.projectDriveConnection.findFirst({
+      where: currentGrant(connection, !worker), select: { id: true }
+    }));
+    if (!active || (worker && !await this.prisma.projectDriveConnection.findFirst({
+      where: currentGrant(connection), select: { id: true }
+    }))) throw supersededDriveRun();
   }
 
   private async runSyncPassWithAuthRetry(
@@ -634,11 +908,13 @@ export class GoogleDriveService {
   ) {
     try {
       const token = await this.accessTokenForConnection(connection);
+      await this.assertCurrentGrant(connection);
       await this.runSyncPass(connection, token, syncType, counters, maxFiles, forceReindex);
     } catch (error) {
       if (!isGoogleAuthFailure(error)) throw error;
       resetSyncCounters(counters);
       const token = await this.refreshAccessTokenForConnection(connection);
+      await this.assertCurrentGrant(connection);
       await this.runSyncPass(connection, token, syncType, counters, maxFiles, forceReindex);
     }
   }
@@ -658,11 +934,48 @@ export class GoogleDriveService {
     await this.runFullSync(connection, token, counters, maxFiles, forceReindex);
   }
 
+  private async supersedeSyncRuns(tx: Prisma.TransactionClient, connection: ProjectDriveConnection) {
+    await tx.projectDriveSyncRun.updateMany({
+      where: { connectionId: connection.id, projectId: connection.projectId, orgId: connection.orgId,
+        status: { in: ["queued", "running"] } },
+      data: { status: "failed", finishedAt: new Date(), errorCode: "sync_superseded", errorMessage: supersededDriveRun().message }
+    });
+  }
+
   async disconnect(projectId: string, actorUserId: string) {
-    await this.projectService.ensureProjectManager(projectId, actorUserId);
-    const connection = await this.findActiveConnectionOrThrow(projectId);
-    const token = await this.tryAccessTokenForConnection(connection).catch(() => null);
+    const manager = await this.projectService.ensureProjectManager(projectId, actorUserId);
+    await assertTeamAccess(this.prisma, projectId, actorUserId, "manager");
+    const connection = await this.findActiveConnectionOrThrow(projectId, true);
+    // Revoke local access before any remote cleanup. A provider outage
+    // must not leave the old grant readable or allow a worker to finish it.
+    await this.withDriveManager(projectId, actorUserId, manager, async tx => {
+      await this.lockManagedConnection(tx, connection, manager, true);
+      const disconnectedAt = new Date();
+      await tx.projectDriveConnection.update({
+        where: { id: connection.id },
+        data: { status: "disconnected", disconnectedAt, credentialRef: null,
+          ...(!connection.connectedAt ? { metadataJson: Prisma.DbNull } : {}),
+          lastErrorCode: null, lastErrorMessage: null }
+      });
+      // Closing the current account cancels every outstanding hosted tab.
+      // Otherwise a delayed callback could reconnect the project immediately.
+      const cancelled = await tx.projectDriveConnection.updateMany({
+        where: { projectId, orgId: connection.orgId, provider: "google_drive", id: { not: connection.id },
+          disconnectedAt: null, connectedAt: null, credentialRef: null, status: { in: ["syncing", "pending_auth"] },
+          metadataJson: { path: ["pendingNonceHash"], not: Prisma.AnyNull } },
+        data: { status: "disconnected", disconnectedAt, metadataJson: Prisma.DbNull }
+      });
+      await this.supersedeSyncRuns(tx, connection);
+      await this.auditService.recordWithClient(tx, {
+        orgId: connection.orgId, projectId, actorUserId, eventType: "google_drive.access_removed",
+        entityType: "project_drive_connection", entityId: connection.id,
+        payload: { preservedIndexedDocuments: true, cancelledAuthorizations: cancelled.count }
+      });
+    });
+    if (!connection.credentialRef) return { ok: true, providerRevoked: false, watchStopFailures: 0 };
     const credential = await this.credentialVault.getCredential("google_drive", connection.id, connection.credentialRef);
+    await this.credentialVault.revokeCredential("google_drive", connection.id, connection.credentialRef);
+    const token = typeof credential?.accessToken === "string" ? credential.accessToken : null;
     const channels = await this.prisma.projectDriveWatchChannel.findMany({
       where: { connectionId: connection.id, status: "active" }
     });
@@ -680,19 +993,10 @@ export class GoogleDriveService {
         data: { status: "stopped", stoppedAt: new Date() }
       });
     }
-    const providerRevoked = await this.revokeGoogleCredential(credential);
-    await this.credentialVault.revokeCredential("google_drive", connection.id, connection.credentialRef);
-    await this.prisma.projectDriveConnection.update({
-      where: { id: connection.id },
-      data: {
-        status: "disconnected",
-        disconnectedAt: new Date(),
-        credentialRef: null,
-        lastErrorCode: null,
-        lastErrorMessage: providerRevoked
-          ? null
-          : "Google grant was already unavailable; the local credential was removed."
-      }
+    let revocationFailed = false;
+    const providerRevoked = await this.revokeGoogleCredential(credential).catch(() => {
+      revocationFailed = true;
+      return false;
     });
     await this.auditService.record({
       orgId: connection.orgId,
@@ -703,6 +1007,8 @@ export class GoogleDriveService {
       entityId: connection.id,
       payload: { preservedIndexedDocuments: true, providerRevoked, watchStopFailures }
     });
+    if (revocationFailed) throw new AppError(502,
+      "Drive is disconnected locally. Revoke the grant in your Google account.", "google_drive_provider_revoke_failed");
     return { ok: true, providerRevoked, watchStopFailures };
   }
 
@@ -744,19 +1050,38 @@ export class GoogleDriveService {
     if (!constantTimeEqual(tokenHash, channel.tokenHash)) {
       return { ok: true, ignored: true, syncQueued: false, reason: "invalid_channel_token" };
     }
-    await this.prisma.projectDriveWatchChannel.update({
-      where: { id: channel.id },
-      data: { lastNotificationAt: new Date() }
+    const connection = await this.prisma.projectDriveConnection.findFirst({
+      where: { id: channel.connectionId, projectId: channel.projectId, orgId: channel.orgId }
     });
-    const run = await this.prisma.projectDriveSyncRun.create({
-      data: {
+    if (!connection) return { ok: true, ignored: true, syncQueued: false, reason: "unknown_channel" };
+    if (!hasHostedGrant(connection)) return { ok: true, ignored: true, syncQueued: false, reason: "inactive_connection" };
+    const syncGrant = grantFingerprint(connection);
+    const run = await this.prisma.$transaction(async tx => {
+      await lockGrant(tx, { ...currentGrant(connection), status: connection.status });
+      await tx.projectDriveWatchChannel.update({
+        where: { id: channel.id, connectionId: connection.id, tokenHash: channel.tokenHash, status: "active" },
+        data: { lastNotificationAt: new Date() }
+      });
+      const request = await tx.projectDriveSyncRun.create({
+        data: {
+          orgId: channel.orgId,
+          projectId: channel.projectId,
+          connectionId: channel.connectionId,
+          syncType: "webhook",
+          status: "queued",
+          metadataJson: { channelId, syncGrant, maxFiles: this.resolveMaxFiles(undefined, "webhook") } as InputJsonValue
+        }
+      });
+      await this.auditService.recordWithClient(tx, {
         orgId: channel.orgId,
         projectId: channel.projectId,
-        connectionId: channel.connectionId,
-        syncType: "webhook",
-        status: "queued",
-        metadataJson: { channelId } as InputJsonValue
-      }
+        actorUserId: null,
+        eventType: "google_drive.webhook_received",
+        entityType: "project_drive_watch_channel",
+        entityId: channel.id,
+        payload: { resourceId: resourceId ?? null }
+      });
+      return request;
     });
     await this.jobs.enqueue(
       JobNames.syncGoogleDriveConnection,
@@ -769,15 +1094,6 @@ export class GoogleDriveService {
       },
       `google-drive-sync:${channel.connectionId}:webhook:${run.id}`
     );
-    await this.auditService.record({
-      orgId: channel.orgId,
-      projectId: channel.projectId,
-      actorUserId: "system",
-      eventType: "google_drive.webhook_received",
-      entityType: "project_drive_watch_channel",
-      entityId: channel.id,
-      payload: { resourceId: resourceId ?? null }
-    });
     return { ok: true, ignored: false, syncQueued: true, reason: null };
   }
 
@@ -799,6 +1115,7 @@ export class GoogleDriveService {
     let pageToken: string | undefined;
     let incompleteSearch = false;
     while (counters.filesScanned < maxFiles) {
+      await this.assertCurrentGrant(connection);
       const page = await this.listFilesPage(token, pageToken);
       incompleteSearch = incompleteSearch || page.incompleteSearch === true;
       for (const file of page.files ?? []) {
@@ -809,10 +1126,11 @@ export class GoogleDriveService {
       if (!page.nextPageToken) break;
       pageToken = page.nextPageToken;
     }
+    await this.assertCurrentGrant(connection);
     const startToken = await this.getStartPageToken(token).catch(() => null);
     if (startToken) {
       await this.prisma.projectDriveSyncRoot.updateMany({
-        where: { connectionId: connection.id, selected: true },
+        where: { connectionId: connection.id, selected: true, connection: currentGrant(connection) },
         data: {
           lastStartPageToken: startToken,
           lastChangePageToken: startToken,
@@ -845,6 +1163,7 @@ export class GoogleDriveService {
     let newStartPageToken: string | null = null;
     try {
       while (nextPageToken && counters.filesScanned < maxFiles) {
+        await this.assertCurrentGrant(connection);
         const page = await this.listChangesPage(token, nextPageToken);
         for (const change of page.changes ?? []) {
           if (counters.filesScanned >= maxFiles) break;
@@ -852,7 +1171,7 @@ export class GoogleDriveService {
           if (change.removed || change.file?.trashed) {
             if (change.fileId) {
               await this.prisma.projectDriveFile.updateMany({
-                where: { projectId: connection.projectId, connectionId: connection.id, driveFileId: change.fileId },
+                where: { projectId: connection.projectId, connectionId: connection.id, driveFileId: change.fileId, connection: currentGrant(connection) },
                 data: { trashed: true, indexStatus: "skipped" }
               });
             }
@@ -873,7 +1192,7 @@ export class GoogleDriveService {
       }
       if (newStartPageToken) {
         await this.prisma.projectDriveSyncRoot.updateMany({
-          where: { connectionId: connection.id, selected: true },
+          where: { connectionId: connection.id, selected: true, connection: currentGrant(connection) },
           data: {
             lastChangePageToken: newStartPageToken,
             lastStartPageToken: newStartPageToken,
@@ -882,9 +1201,12 @@ export class GoogleDriveService {
         });
       }
     } catch (error) {
-      if (/410|invalid/i.test(sanitizeProviderError(error))) {
+      if (!isGoogleAuthFailure(error) && (
+        (error instanceof AppError && error.code === "google_drive_cursor_expired") ||
+        (error instanceof Error && /\b410\b|invalid (?:change )?(?:page )?(?:token|cursor)/i.test(error.message))
+      )) {
         await this.prisma.projectDriveSyncRoot.updateMany({
-          where: { connectionId: connection.id, selected: true },
+          where: { connectionId: connection.id, selected: true, connection: currentGrant(connection) },
           data: { lastChangePageToken: null }
         });
         await this.runFullSync(connection, token, counters, maxFiles, forceReindex);
@@ -912,42 +1234,72 @@ export class GoogleDriveService {
     const sizeBytes = metadata.size ? Number(metadata.size) : null;
     const maxBytes = this.env.GOOGLE_DRIVE_MAX_FILE_SIZE_MB * 1024 * 1024;
     const baseData = this.driveFileData(connection, metadata);
-    let row = await this.prisma.projectDriveFile.upsert({
-      where: { projectId_driveFileId: { projectId: connection.projectId, driveFileId: metadata.id } },
-      update: baseData,
-      create: baseData
+    // Do not relabel the last successful revision with a new connection or
+    // provider version while its replacement is still being downloaded.
+    const grantWhere = currentGrant(connection);
+    const row = await this.prisma.$transaction(async tx => {
+      await lockGrant(tx, grantWhere);
+      return tx.projectDriveFile.upsert({
+        where: { projectId_driveFileId: { projectId: connection.projectId, driveFileId: metadata.id } },
+        update: {},
+        create: baseData
+      });
     });
-    if (!supported) {
-      await this.markDriveFile(row.id, "unsupported", "unsupported_mime_type");
-      counters.filesSkipped += 1;
-      return;
-    }
-    if (sizeBytes != null && sizeBytes > maxBytes) {
-      await this.markDriveFile(row.id, "skipped", "file_too_large");
+    const fileWhere = { id: row.id, updatedAt: row.updatedAt, connectionId: connection.id, connection: grantWhere };
+    if ((row.metadataJson as { desktop?: boolean } | null)?.desktop === true ||
+        (row.version && metadata.version && /^\d+$/.test(row.version) && /^\d+$/.test(metadata.version) &&
+          BigInt(row.version) > BigInt(metadata.version))) {
       counters.filesSkipped += 1;
       return;
     }
     if (metadata.trashed) {
-      await this.markDriveFile(row.id, "skipped", "file_trashed");
+      await this.prisma.projectDriveFile.updateMany({ where: fileWhere,
+        data: { trashed: true, indexStatus: "skipped", lastError: "file_trashed" } });
+      counters.filesSkipped += 1;
+      return;
+    }
+    if (!supported) {
+      await this.markDriveFile(fileWhere, "unsupported", "unsupported_mime_type");
+      counters.filesSkipped += 1;
+      return;
+    }
+    if (sizeBytes != null && sizeBytes > maxBytes) {
+      await this.markDriveFile(fileWhere, "skipped", "file_too_large");
       counters.filesSkipped += 1;
       return;
     }
     try {
+      const permitted = await withCommittedWorkerRead(this.prisma, async db => {
+        const grant = await db.projectDriveConnection.findFirst({
+          where: currentGrant(connection, !isWorkerFacade(this.prisma)), select: driveConnectionSelect
+        });
+        if (!grant) return false;
+        const roots = await db.projectDriveSyncRoot.findMany({
+          where: { projectId: connection.projectId, connectionId: connection.id, selected: true },
+          select: { id: true, connectionId: true, rootType: true, googleFileId: true }
+        });
+        return canReadDriveFile(connection.projectId, {
+          connectionId: connection.id, connection: grant, driveFileId: metadata.id, trashed: false,
+          parentsJson: metadata.parents ?? [], metadataJson: { allowedRootIds }
+        }, roots);
+      });
+      if (!permitted) {
+        counters.filesSkipped += 1;
+        return;
+      }
       const downloaded = await this.downloadOrExportFile(token, metadata);
       if (downloaded.buffer.length > maxBytes) {
-        await this.markDriveFile(row.id, "skipped", "download_too_large");
+        await this.markDriveFile(fileWhere, "skipped", "download_too_large");
         counters.filesSkipped += 1;
         return;
       }
       const contentHash = crypto.createHash("sha256").update(downloaded.buffer).digest("hex");
-      if (!forceReindex && row.contentHash === contentHash && row.indexStatus === "indexed") {
-        counters.filesSkipped += 1;
-        return;
-      }
-      counters.filesDownloaded += 1;
+      const sourceDocumentId = await connectorDocumentId(this.prisma, row, connection.projectId, "google_drive", metadata.id);
+      const unchanged = !forceReindex && row.contentHash === contentHash && row.documentId === sourceDocumentId;
       const upload = await this.documentService.uploadFile({
         projectId: connection.projectId,
         actorUserId: connection.connectedByUserId,
+        sourceDocumentId,
         kind: "reference",
         title: metadata.name,
         visibility: "internal",
@@ -955,38 +1307,48 @@ export class GoogleDriveService {
         makePrimaryLiveDoc: false,
         fileName: downloaded.fileName,
         contentType: downloaded.contentType,
-        buffer: downloaded.buffer
-      });
-      row = await this.prisma.projectDriveFile.update({
-        where: { id: row.id },
-        data: {
-          documentId: upload.documentId,
-          documentVersionId: upload.documentVersionId,
-          indexStatus: "indexed",
-          lastIndexedAt: new Date(),
-          lastError: null,
-          contentHash,
-          metadataJson: {
-            sourceProvider: "google_drive",
-            webViewLink: metadata.webViewLink ?? null,
-            exportedContentType: downloaded.contentType,
-            allowedRootIds
-          } as InputJsonValue
+        buffer: downloaded.buffer,
+        bindSource: async (tx, revision) => {
+          await lockGrant(tx, grantWhere);
+          await tx.projectDriveFile.update({
+            where: { id: row.id, orgId: connection.orgId, projectId: connection.projectId, updatedAt: row.updatedAt },
+            data: {
+              ...baseData, documentId: revision.documentId, documentVersionId: revision.documentVersionId,
+              indexStatus: revision.status === "ready" ? "indexed" : ["failed", "partial"].includes(revision.status) ? "failed" : "pending",
+              lastIndexedAt: revision.status === "ready" ? row.lastIndexedAt ?? new Date() : null,
+              lastError: revision.status === "failed" ? "Document processing failed" : null,
+              contentHash, metadataJson: {
+                sourceProvider: "google_drive", webViewLink: metadata.webViewLink ?? null,
+                exportedContentType: downloaded.contentType, allowedRootIds
+              } as InputJsonValue
+            }
+          });
         }
       });
-      counters.filesIndexed += 1;
+      if (unchanged && upload.documentVersionId === row.documentVersionId) {
+        counters.filesSkipped += 1;
+        return;
+      }
+      counters.filesDownloaded += 1;
+      const indexed = await this.prisma.projectDriveFile.findFirst({
+        where: { id: row.id, documentVersionId: upload.documentVersionId, indexStatus: "indexed" }, select: { id: true }
+      });
+      if (indexed) counters.filesIndexed += 1;
       await this.auditService.record({
         orgId: connection.orgId,
         projectId: connection.projectId,
         actorUserId: connection.connectedByUserId,
-        eventType: "google_drive.file_indexed",
+        eventType: indexed ? "google_drive.file_indexed" : "google_drive.file_imported",
         entityType: "project_drive_file",
         entityId: row.id,
         payload: { driveFileId: metadata.id, mimeType: metadata.mimeType, documentId: upload.documentId }
       });
     } catch (error) {
       if (isGoogleAuthFailure(error)) throw error;
-      await this.markDriveFile(row.id, "failed", sanitizeProviderError(error));
+      await this.prisma.projectDriveFile.updateMany({
+        where: fileWhere,
+        data: { indexStatus: "failed", lastError: "drive_index_failed" }
+      });
       counters.filesFailed += 1;
     }
   }
@@ -1004,7 +1366,8 @@ export class GoogleDriveService {
       }).toString()
     });
     if (!response.ok) {
-      throw new Error(`Google Drive token exchange failed: ${response.status} ${sanitizeProviderError(await response.text())}`);
+      await response.body?.cancel().catch(() => undefined);
+      throw new AppError(502, "Google Drive token exchange failed", "google_drive_oauth_failed");
     }
     const body = await response.json() as { access_token: string; refresh_token?: string; expires_in?: number; scope?: string };
     return {
@@ -1099,6 +1462,7 @@ export class GoogleDriveService {
     for (const root of roots) {
       if (counters.filesScanned >= maxFiles) break;
       if (root.rootType === "selected_file" && root.googleFileId) {
+        await this.assertCurrentGrant(connection);
         const file = await this.getDriveFileMetadata(token, root.googleFileId);
         if (seen.has(file.id)) continue;
         seen.add(file.id);
@@ -1110,10 +1474,11 @@ export class GoogleDriveService {
         await this.runFolderSync(connection, token, counters, maxFiles, forceReindex, root.googleFileId, root.id, root.includeChildren, seen);
       }
     }
+    await this.assertCurrentGrant(connection);
     const startToken = await this.getStartPageToken(token).catch(() => null);
     if (startToken) {
       await this.prisma.projectDriveSyncRoot.updateMany({
-        where: { id: { in: roots.map((root) => root.id) } },
+        where: { id: { in: roots.map((root) => root.id) }, connection: currentGrant(connection) },
         data: {
           lastStartPageToken: startToken,
           lastChangePageToken: startToken,
@@ -1142,6 +1507,7 @@ export class GoogleDriveService {
       visitedFolders.add(parentId);
       let pageToken: string | undefined;
       do {
+        await this.assertCurrentGrant(connection);
         const page = await this.listFilesPageForParent(token, parentId, pageToken);
         for (const file of page.files ?? []) {
           if (counters.filesScanned >= maxFiles) break;
@@ -1215,8 +1581,7 @@ export class GoogleDriveService {
       }
     });
     if (!response.ok) {
-      const text = await response.text();
-      throw new Error(`Google Drive API error ${response.status}: ${sanitizeProviderError(text)}`);
+      throw await driveResponseError(response, true);
     }
     return response;
   }
@@ -1236,15 +1601,23 @@ export class GoogleDriveService {
     if (!credential.refreshToken || expiresAt > Date.now() + 60_000) {
       return credential.accessToken;
     }
-    const refreshed = await this.refreshAccessToken(credential.refreshToken);
-    await this.credentialVault.putCredential({
-      provider: "google_drive",
-      connectorId: connection.id,
-      credential: {
-        ...credential,
-        accessToken: refreshed.accessToken,
-        expiresAt: refreshed.expiresIn ? new Date(Date.now() + refreshed.expiresIn * 1000).toISOString() : null
-      }
+    return this.refreshAndSave(connection, credential, credential.refreshToken);
+  }
+
+  private async refreshAndSave(connection: ProjectDriveConnection, credential: StoredDriveCredential, refreshToken: string) {
+    await this.assertCurrentGrant(connection);
+    const refreshed = await this.refreshAccessToken(refreshToken);
+    await this.prisma.$transaction(async tx => {
+      await lockGrant(tx, currentGrant(connection));
+      await this.credentialVault.putCredential({
+        provider: "google_drive",
+        connectorId: connection.id,
+        credential: {
+          ...credential,
+          accessToken: refreshed.accessToken,
+          expiresAt: refreshed.expiresIn ? new Date(Date.now() + refreshed.expiresIn * 1000).toISOString() : null
+        }
+      });
     });
     return refreshed.accessToken;
   }
@@ -1261,7 +1634,7 @@ export class GoogleDriveService {
       }).toString()
     });
     if (!response.ok) {
-      throw new Error(`Google Drive token refresh failed: ${response.status} ${sanitizeProviderError(await response.text())}`);
+      throw await driveResponseError(response, false);
     }
     const body = await response.json() as { access_token: string; expires_in?: number };
     return { accessToken: body.access_token, expiresIn: body.expires_in };
@@ -1272,17 +1645,7 @@ export class GoogleDriveService {
     if (!credential?.refreshToken) {
       throw new AppError(401, "Google Drive refresh token is missing", "google_drive_needs_reauth");
     }
-    const refreshed = await this.refreshAccessToken(credential.refreshToken);
-    await this.credentialVault.putCredential({
-      provider: "google_drive",
-      connectorId: connection.id,
-      credential: {
-        ...credential,
-        accessToken: refreshed.accessToken,
-        expiresAt: refreshed.expiresIn ? new Date(Date.now() + refreshed.expiresIn * 1000).toISOString() : null
-      }
-    });
-    return refreshed.accessToken;
+    return this.refreshAndSave(connection, credential, credential.refreshToken);
   }
 
   private async stopWatchChannel(accessToken: string, channelId: string, resourceId: string | null) {
@@ -1375,12 +1738,13 @@ export class GoogleDriveService {
     };
   }
 
-  private async markDriveFile(id: string, status: ProjectDriveFileIndexStatus, error: string | null) {
-    await this.prisma.projectDriveFile.update({
-      where: { id },
+  private async markDriveFile(where: Prisma.ProjectDriveFileWhereInput, status: ProjectDriveFileIndexStatus,
+    error: "unsupported_mime_type" | "file_too_large" | "download_too_large") {
+    await this.prisma.projectDriveFile.updateMany({
+      where,
       data: {
         indexStatus: status,
-        lastError: sanitizeProviderError(error)
+        lastError: error
       }
     });
   }
@@ -1416,20 +1780,19 @@ export class GoogleDriveService {
           ? { rootType: { in: ["folder", "selected_file"] } }
           : {})
       },
-      orderBy: [{ createdAt: "asc" }],
-      take: 25
+      select: { id: true, connectionId: true, rootType: true, googleFileId: true }
     });
   }
 
-  private async countSelectedExplicitRoots(connectionId: string) {
-    return this.prisma.projectDriveSyncRoot.count({
+  private async countSelectedExplicitRoots(connectionId: string, db: Prisma.TransactionClient = this.prisma) {
+    return db.projectDriveSyncRoot.count({
       where: this.selectedRootWhere(connectionId)
     });
   }
 
   private async credentialMissingForConnection(connection: ProjectDriveConnection) {
-    if (["pending_auth", "disconnected"].includes(connection.status)) return false;
-    if (!connection.credentialRef) return true;
+    if (connection.disconnectedAt || ["pending_auth", "disconnected"].includes(connection.status)) return false;
+    if (!connection.credentialRef?.trim()) return true;
     try {
       const credential = await this.credentialVault.getCredential("google_drive", connection.id, connection.credentialRef) as StoredDriveCredential | null;
       return !credential?.accessToken && !credential?.refreshToken;
@@ -1441,7 +1804,7 @@ export class GoogleDriveService {
   private async assertCredentialAvailable(connection: ProjectDriveConnection) {
     if (await this.credentialMissingForConnection(connection)) {
       await this.prisma.projectDriveConnection.update({
-        where: { id: connection.id },
+        where: { ...grantIdentity(connection), status: connection.status, updatedAt: connection.updatedAt },
         data: {
           status: "needs_reauth",
           lastErrorCode: "google_drive_credentials_missing",
@@ -1450,22 +1813,6 @@ export class GoogleDriveService {
       }).catch(() => undefined);
       throw new AppError(409, "Reconnect Google Drive before syncing.", "google_drive_needs_reauth");
     }
-  }
-
-  private persistedDriveFileAllowedByRoots(file: ProjectDriveFile, roots: Awaited<ReturnType<GoogleDriveService["selectedSyncRootsForProject"]>>) {
-    if (!this.requireExplicitSyncRoots() && roots.some((root) => ["all_drive", "my_drive", "shared_drive"].includes(root.rootType))) {
-      return true;
-    }
-    const metadata = readRecord(file.metadataJson);
-    const allowedRootIds = readStringArray(metadata["allowedRootIds"]);
-    const parents = readStringArray(file.parentsJson);
-    return roots.some((root) =>
-      root.connectionId === file.connectionId &&
-      (
-        (root.rootType === "selected_file" && root.googleFileId === file.driveFileId) ||
-        (root.rootType === "folder" && Boolean(root.googleFileId) && (parents.includes(root.googleFileId!) || allowedRootIds.includes(root.id)))
-      )
-    );
   }
 
   private async googleFileAllowedByRoots(
@@ -1494,19 +1841,13 @@ export class GoogleDriveService {
     return { allowed: allowedRootIds.length > 0, allowedRootIds };
   }
 
-  private async latestSyncRun(connectionId: string) {
-    return this.prisma.projectDriveSyncRun.findFirst({
-      where: { connectionId },
-      orderBy: [{ createdAt: "desc" }]
-    });
-  }
-
   private effectiveConnectionStatus(
     connection: ProjectDriveConnection | null,
     latestSyncRun: ProjectDriveSyncRun | null,
     credentialMissing: boolean
   ) {
     if (!connection) return undefined;
+    if (connection.disconnectedAt) return "disconnected";
     if (credentialMissing) return "needs_reauth";
     if (connection.status !== "syncing") return connection.status;
     if (!latestSyncRun) return "connected";
@@ -1515,16 +1856,33 @@ export class GoogleDriveService {
     return isFreshDriveSync(latestSyncRun) ? "syncing" : "stale_sync";
   }
 
-  private async findLatestConnection(projectId: string) {
-    return this.prisma.projectDriveConnection.findFirst({
-      where: { projectId },
-      orderBy: [{ updatedAt: "desc" }, { createdAt: "desc" }]
+  private async findLatestConnection(projectId: string, db: Prisma.TransactionClient = this.prisma) {
+    const latest = await db.projectDriveConnection.findFirst({
+      // Sync writes on an older row do not select a different account.
+      // A native import has its own local-copy policy and no hosted grant.
+      where: { projectId, provider: "google_drive", OR: [
+        { metadataJson: { equals: Prisma.AnyNull } },
+        { metadataJson: { path: ["desktop"], equals: Prisma.AnyNull } },
+        { metadataJson: { path: ["desktop"], not: true } }
+      ] },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }]
     });
+    if (!latest || latest.connectedAt || latest.disconnectedAt || latest.credentialRef) return latest;
+    // A new tab, failed handshake or abandoned consent page cannot mask
+    // an existing account from its manager. Include closed grants in the
+    // ordering so an older account never returns after disconnection.
+    const established = await db.projectDriveConnection.findFirst({
+      where: { projectId, provider: "google_drive", connectedAt: { not: null }, ...hostedAuthorization },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }]
+    });
+    return established?.credentialRef && !established.disconnectedAt && established.status !== "disconnected" &&
+      readRecord(established.metadataJson).desktop !== true ? established : latest;
   }
 
-  private async findActiveConnectionOrThrow(projectId: string) {
+  private async findActiveConnectionOrThrow(projectId: string, includePending = false) {
     const connection = await this.findLatestConnection(projectId);
-    if (!connection || ["pending_auth", "disconnected"].includes(connection.status)) {
+    if (!connection || connection.disconnectedAt || connection.status === "disconnected" ||
+        (!includePending && connection.status === "pending_auth")) {
       throw new AppError(404, "Google Drive connection not found", "google_drive_connection_not_found");
     }
     return connection;
@@ -1533,6 +1891,7 @@ export class GoogleDriveService {
   private async ensureReadableProject(projectId: string, actorUserId: string) {
     const member = await this.projectService.ensureProjectAccess(projectId, actorUserId);
     assertProjectOpsReadable(member.projectRole);
+    await assertTeamAccess(this.prisma, projectId, actorUserId, "internal");
     return member;
   }
 
@@ -1627,7 +1986,7 @@ export class GoogleDriveService {
     const metadata = readRecord(connection.metadataJson);
     const expiresAt = readString(metadata["nonceExpiresAt"]);
     const pendingNonceHash = readString(metadata["pendingNonceHash"]);
-    if (!expiresAt || new Date(expiresAt).getTime() < Date.now()) {
+    if (!expiresAt || !(new Date(expiresAt).getTime() > Date.now())) {
       throw new AppError(400, "Google Drive OAuth state expired", "google_drive_oauth_state_expired");
     }
     if (!pendingNonceHash || !constantTimeEqual(pendingNonceHash, this.hash(state.nonce))) {
@@ -1665,11 +2024,13 @@ export class GoogleDriveService {
       accessMode: connection.accessMode,
       connectedAt: connection.connectedAt?.toISOString() ?? null,
       lastSyncedAt: connection.lastSyncedAt?.toISOString() ?? null,
-      lastError: sanitizeProviderError(lastErrorOverride ?? connection.lastErrorMessage)
+      lastError: diagnosticMessage("drive", lastErrorOverride ?? connection.lastErrorCode ?? connection.lastErrorMessage)
     };
   }
 
   private toSyncRunDto(run: ProjectDriveSyncRun) {
+    const errorCode = run.errorCode === "needs_reauth" ? "needs_reauth"
+      : run.errorCode || run.errorMessage || run.status === "failed" ? "sync_failed" : null;
     return {
       id: run.id,
       connectionId: run.connectionId,
@@ -1680,8 +2041,8 @@ export class GoogleDriveService {
       filesIndexed: run.filesIndexed,
       filesSkipped: run.filesSkipped,
       filesFailed: run.filesFailed,
-      errorCode: run.errorCode,
-      errorMessage: sanitizeProviderError(run.errorMessage),
+      errorCode,
+      errorMessage: diagnosticMessage("drive", errorCode),
       startedAt: run.startedAt?.toISOString() ?? null,
       finishedAt: run.finishedAt?.toISOString() ?? null,
       createdAt: run.createdAt.toISOString()
@@ -1707,7 +2068,7 @@ export class GoogleDriveService {
       documentId: file.documentId,
       documentVersionId: file.documentVersionId,
       lastIndexedAt: file.lastIndexedAt?.toISOString() ?? null,
-      lastError: sanitizeProviderError(file.lastError),
+      lastError: diagnosticMessage("driveFile", file.lastError),
       openTarget: file.documentId
         ? {
             targetType: "document",
@@ -1826,7 +2187,12 @@ function isFreshDriveSync(run: ProjectDriveSyncRun) {
 }
 
 function isGoogleAuthFailure(error: unknown) {
-  return /401|unauthorized|invalid_grant|revoked|credentials are missing|google_drive_needs_reauth|google_drive_credentials_missing/i.test(sanitizeProviderError(error));
+  if (error instanceof AppError) {
+    return error.statusCode === 401 || error.code === "google_drive_needs_reauth" || error.code === "google_drive_credentials_missing";
+  }
+  // Only classify old adapter failures in memory. Never store their contents.
+  const text = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return /\b401\b|unauthorized|invalid_grant|revoked|credentials are missing|google_drive_needs_reauth|google_drive_credentials_missing/i.test(text);
 }
 
 function firstHeader(value: string | string[] | undefined): string | undefined {
@@ -1856,12 +2222,14 @@ function constantTimeEqual(expected: string, actual: string) {
   return expectedBuffer.length === actualBuffer.length && crypto.timingSafeEqual(expectedBuffer, actualBuffer);
 }
 
-function sanitizeProviderError(error: unknown) {
-  const message = error instanceof Error ? error.message : typeof error === "string" ? error : String(error ?? "");
-  return message
-    .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, "$1[redacted]")
-    .replace(/(access_token[\"'=:\s]+)[^&\"'\s,}]+/gi, "$1[redacted]")
-    .replace(/(refresh_token[\"'=:\s]+)[^&\"'\s,}]+/gi, "$1[redacted]")
-    .replace(/(client_secret[\"'=:\s]+)[^&\"'\s,}]+/gi, "$1[redacted]")
-    .slice(0, 500);
+// Inspect provider details only long enough to choose the recovery path.
+async function driveResponseError(response: Response, canResetCursor: boolean) {
+  const description = await response.text().catch(() => "");
+  if (response.status === 401 || /invalid_grant|unauthorized|revoked|authError/i.test(description)) {
+    return new AppError(401, "Google Drive must be reconnected before syncing.", "google_drive_needs_reauth");
+  }
+  if (canResetCursor && (response.status === 410 || (response.status === 400 && /invalid/i.test(description)))) {
+    return new AppError(410, "The Drive change token expired.", "google_drive_cursor_expired");
+  }
+  return new AppError(502, "Google Drive request failed.", "google_drive_request_failed");
 }

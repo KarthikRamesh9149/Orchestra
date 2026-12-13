@@ -29,7 +29,8 @@ describe("dashboard refresh enqueue", () => {
   it("does not fail the caller when general dashboard refresh job execution fails", async () => {
     const prisma = {
       jobRun: {
-        upsert: vi.fn(async () => undefined)
+        upsert: vi.fn(async ({ create }) => ({ ...create, attemptCount: 0 })),
+        updateMany: vi.fn(async () => ({ count: 1 }))
       }
     };
     const jobs = {
@@ -40,6 +41,10 @@ describe("dashboard refresh enqueue", () => {
 
     await expect(enqueueGeneralDashboardRefresh(prisma as any, jobs as any, "org-1", "manual_refresh")).resolves.toBeUndefined();
     expect(jobs.enqueue).toHaveBeenCalled();
+    expect(prisma.jobRun.updateMany).toHaveBeenCalledWith({
+      where: expect.objectContaining({ id: expect.any(String), status: "pending", attemptCount: 0 }),
+      data: { status: "failed", lastError: "dashboard_dispatch_failed", finishedAt: expect.any(Date) }
+    });
   });
 
   it("does not let a slow dashboard refresh enqueue hold a user request open", async () => {

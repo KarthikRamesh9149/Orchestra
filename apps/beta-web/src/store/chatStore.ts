@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { persist, type PersistStorage, type StorageValue } from "zustand/middleware";
 import {isDesktop} from '../lib/desktop';
+import type { SocratesQuestionSource } from "../lib/api/socrates";
 
 export type ArtifactType = "diagram" | "summary" | "api_map" | "ownership" | "timeline_view";
 export type DiagramId = "auth-flow" | "system-arch";
@@ -64,6 +65,8 @@ export interface Message {
   };
   isError?: boolean;
   isStreaming?: boolean;
+  withheld?: boolean;
+  originalQuestion?: boolean;
 }
 
 export interface Conversation {
@@ -79,8 +82,29 @@ export interface Conversation {
 // This store is a render cache for server-owned Socrates sessions. It is
 // deliberately reset when the active project changes.
 export const INITIAL_CONVERSATIONS: Conversation[] = [];
+export const CHAT_MESSAGE_LIMIT = 8_000;
+
+// A handoff is a suggestion for the new-chat composer. Never append to an
+// existing thread or save the suggestion as if the user had typed it.
+export function suggestQuestion(projectId: string | undefined, text: string, sourceScope: "All" | "Docs", questionSource?: SocratesQuestionSource) {
+  const state = useChatStore.getState();
+  if (!projectId || state.projectId !== projectId) return "Reopen this workspace before asking a question.";
+  if (state.accessError) return "Open Socrates and retry history before asking a question.";
+  const draft = state.drafts[chatDraftKey(projectId, null)];
+  if ((draft ? draft.length + 2 : 0) + text.length > CHAT_MESSAGE_LIMIT) {
+    return "There isn’t room for this question. Shorten it or edit your draft in Socrates first.";
+  }
+  useChatStore.setState({
+    activeId: null, lastActiveByProject: {...state.lastActiveByProject, [projectId]: null},
+    sourceScope, sourceQuestion: {projectId, text, questionSource},
+  });
+  return null;
+}
 
 interface ChatState {
+  // Source-derived questions stay ephemeral through edits and failed sends.
+  sourceQuestion: {projectId: string; text: string; questionSource?: SocratesQuestionSource} | null;
+  accessError: string | null;
   sourceScope: "All" | "Slack" | "GitHub" | "Docs";
   setSourceScope: (scope: ChatState["sourceScope"]) => void;
   identityKey: string | null;
@@ -91,7 +115,10 @@ interface ChatState {
   activeId: string | null;
   drafts: Record<string, string>;
   lastActiveByProject: Record<string, string | null>;
-  setProject: (projectId: string) => void;
+  projectRole: string | null;
+  setProject: (projectId: string, projectRole?: string) => void;
+  revokeProjectAccess: (projectId: string, message?: string) => void;
+  invalidateSources: (projectId: string) => void;
   setActiveId: (id: string | null) => void;
   setDraft: (projectId: string, conversationId: string | null, value: string) => void;
   clearDraft: (projectId: string, conversationId: string | null) => void;
@@ -106,10 +133,10 @@ export function chatDraftKey(projectId: string, conversationId: string | null | 
   return `${projectId}:${conversationId || "new"}`;
 }
 
-type PersistedChat = Pick<ChatState, "identityKey" | "projectId" | "activeId" | "conversations" | "drafts" | "lastActiveByProject">;
+type PersistedChat = Pick<ChatState, "identityKey" | "projectId" | "activeId" | "drafts" | "lastActiveByProject">;
 const DRAFT_STORAGE_KEY = "orchestra_chat_drafts_v1";
-// Only local desktop installations retain this bounded content cache across
-// app restarts. Hosted/shared browser sessions retain their existing isolation.
+// Only navigation IDs and user-authored drafts survive a restart. A prior
+// successful read grants no permission to redisplay a transcript or its title.
 const continuityMedium=()=>isDesktop()?localStorage:sessionStorage;
 let previousPersisted: PersistedChat | null = null;
 let pendingDrafts: { identityKey: string | null; drafts: Record<string, string> } | null = null;
@@ -128,19 +155,26 @@ if (typeof window !== "undefined") {
   document.addEventListener("visibilitychange", () => { if (document.hidden) flushDrafts(); });
 }
 
-// Serialization happens here, not in createJSONStorage/partialize on every
-// keystroke. Draft checkpoints and transcript checkpoints are independent.
+// Keep navigation and draft checkpoints independent of message rendering.
 const continuityStorage: PersistStorage<PersistedChat> = {
   getItem(name) {
     try {
       const raw = continuityMedium().getItem(name);
       if (!raw) return null;
       const saved = JSON.parse(raw) as StorageValue<PersistedChat>;
+      // Immediately strip the previous release's message/attachment cache,
+      // including on an offline restart. Never merge arbitrary saved fields.
+      const { identityKey, projectId, activeId, lastActiveByProject } = saved.state;
+      const state = { identityKey, projectId, activeId, lastActiveByProject: lastActiveByProject ?? {}, drafts: {} };
+      if ("conversations" in saved.state) {
+        continuityMedium().removeItem(name);
+        try { continuityMedium().setItem(name, JSON.stringify({ version: saved.version, state })); } catch { /* storage unavailable */ }
+      }
       const draftRaw = continuityMedium().getItem(DRAFT_STORAGE_KEY);
       const draft = draftRaw ? JSON.parse(draftRaw) : null;
-      if (draft?.identityKey === saved.state.identityKey) saved.state.drafts = draft.drafts ?? {};
+      if (draft && draft.identityKey === identityKey) state.drafts = draft.drafts ?? {};
       previousPersisted = null;
-      return saved;
+      return { version: saved.version, state };
     } catch { return null; }
   },
   setItem(name, value) {
@@ -152,28 +186,16 @@ const continuityStorage: PersistStorage<PersistedChat> = {
       pendingDrafts = null;
       try { continuityMedium().removeItem(name); continuityMedium().removeItem(DRAFT_STORAGE_KEY); } catch { /* denied storage */ }
     }
-    if (!prior || identityChanged || prior.projectId !== state.projectId || prior.activeId !== state.activeId || prior.conversations !== state.conversations || prior.lastActiveByProject !== state.lastActiveByProject) {
-      // Bound total serialized cache size, including citation metadata. Server
-      // history restores anything omitted; never truncate accepted server data.
-      const conversations: Conversation[] = [];
-      let bytes = 0;
-      for (const conversation of state.conversations.slice(0, 5)) {
-        const cached = { ...conversation, messages: conversation.messages.slice(-20).map((message) => ({ ...message, content: message.content.slice(0, 20_000) })) };
-        let size = new TextEncoder().encode(JSON.stringify(cached)).byteLength;
-        while (cached.messages.length && bytes + size > 250_000) {
-          cached.messages.shift();
-          size = new TextEncoder().encode(JSON.stringify(cached)).byteLength;
-        }
-        if (bytes + size > 250_000) continue;
-        conversations.push(cached);
-        bytes += size;
-      }
-      try { continuityMedium().setItem(name, JSON.stringify({ ...value, state: { ...state, conversations, drafts: {}, lastActiveByProject: Object.fromEntries(Object.entries(state.lastActiveByProject).slice(-100)) } })); } catch { /* Reload can retrieve authoritative history. */ }
+    if (!prior || identityChanged || prior.projectId !== state.projectId || prior.activeId !== state.activeId || prior.lastActiveByProject !== state.lastActiveByProject) {
+      const lastActiveByProject = Object.fromEntries(Object.entries(state.lastActiveByProject).slice(-100));
+      try { continuityMedium().setItem(name, JSON.stringify({ ...value, state: { ...state, drafts: {}, lastActiveByProject } })); }
+      catch { /* The server can recover the authorized history. */ }
     }
     if (!prior || identityChanged || prior.drafts !== state.drafts) {
       const drafts: Record<string, string> = {};
       let bytes = 0;
       for (const [key, text] of Object.entries(state.drafts).reverse()) {
+        if (bytes + key.length + text.length > 64_000) continue;
         const size = new TextEncoder().encode(key + text).byteLength;
         if (bytes + size > 64_000) continue;
         drafts[key] = text;
@@ -183,8 +205,11 @@ const continuityStorage: PersistStorage<PersistedChat> = {
       clearTimeout(draftTimer);
       // Deletions and identity resets flush immediately so a reload never
       // resurrects a submitted draft or a previous user's text.
-      if (identityChanged || Object.keys(state.drafts).length < Object.keys(prior?.drafts ?? {}).length) flushDrafts();
-      else draftTimer = setTimeout(flushDrafts, 250);
+      if (identityChanged || Object.keys(state.drafts).length < Object.keys(prior?.drafts ?? {}).length) {
+        // A failed replacement write must not leave withdrawn text on disk.
+        try { continuityMedium().removeItem(DRAFT_STORAGE_KEY); } catch { /* storage denied */ }
+        flushDrafts();
+      } else draftTimer = setTimeout(flushDrafts, 250);
     }
     previousPersisted = state;
   },
@@ -199,29 +224,50 @@ const continuityStorage: PersistStorage<PersistedChat> = {
 export const useChatStore = create<ChatState>()(
   persist(
     (set) => ({
+      sourceQuestion: null,
+      accessError: null,
       sourceScope: "All",
       setSourceScope: (sourceScope) => set({ sourceScope }),
       identityKey: null,
       generation: 0,
       bindIdentity: (identityKey) => set((state) => state.identityKey === identityKey ? state : ({
-        identityKey, generation: state.generation + 1, projectId: null, sourceScope: "All", conversations: [], activeId: null, drafts: {}, lastActiveByProject: {},
+        identityKey, generation: state.generation + 1, projectId: null, projectRole: null, sourceScope: "All", sourceQuestion: null, accessError: null, conversations: [], activeId: null, drafts: {}, lastActiveByProject: {},
       })),
       projectId: null,
+      projectRole: null,
       conversations: INITIAL_CONVERSATIONS,
       activeId: null,
       drafts: {},
       lastActiveByProject: {},
 
-      setProject: (projectId) => set((state) =>
-        state.projectId === projectId
-          ? state
-          : {
-              projectId,
-              sourceScope: "All",
-              conversations: [],
-              activeId: state.lastActiveByProject[projectId] ?? null,
-            }
-      ),
+      setProject: (projectId, projectRole) => set((state) => {
+        if (state.projectId !== projectId) {
+          return {
+            projectId, projectRole: projectRole ?? null, sourceScope: "All", accessError: null,
+            sourceQuestion: null, conversations: [], activeId: state.lastActiveByProject[projectId] ?? null,
+          };
+        }
+        if (state.projectRole === projectRole || !projectRole) return state;
+        if (!state.projectRole) return { projectRole };
+        // A role change invalidates in-flight reads and answers even when
+        // the user stays on the same project, including outside chat.
+        return { projectRole, generation: state.generation + 1, conversations: [], sourceQuestion: null };
+      }),
+
+      revokeProjectAccess: (projectId, message) => set((state) => state.projectId !== projectId ? state : ({
+        accessError: message || "Chat access has changed. Retry history to check your access.",
+        generation: state.generation + 1, sourceScope: "All", sourceQuestion: null,
+        conversations: [], activeId: null,
+        drafts: Object.fromEntries(Object.entries(state.drafts).filter(([key]) => !key.startsWith(projectId + ":"))),
+        lastActiveByProject: { ...state.lastActiveByProject, [projectId]: null },
+      })),
+
+      // Withdrawing one source invalidates rendered answers and active streams.
+      // The project is still available and independent personal drafts survive.
+      invalidateSources: (projectId) => set((state) => state.projectId !== projectId ? state : ({
+        accessError: "A source changed or is no longer available. Retry history to check the conversation.",
+        generation: state.generation + 1, sourceQuestion: null, conversations: [],
+      })),
 
       setActiveId: (id) => set((state) => ({
         activeId: id,
@@ -232,11 +278,11 @@ export const useChatStore = create<ChatState>()(
 
       setDraft: (projectId, conversationId, value) => set((state) => {
         const key = chatDraftKey(projectId, conversationId);
-        const next = value.slice(0, 8_000);
-        if (state.drafts[key] === next) return state;
+        // The limit applies to sending. Keep pasted text intact so it can be edited.
+        if (state.drafts[key] === value || (state.projectId === projectId && state.accessError)) return state;
         const drafts = { ...state.drafts };
         delete drafts[key];
-        drafts[key] = next;
+        drafts[key] = value;
         return { drafts };
       }),
 
@@ -250,9 +296,12 @@ export const useChatStore = create<ChatState>()(
 
       resetContinuity: () => set((state) => ({
         identityKey: null,
+        accessError: null,
+        sourceQuestion: null,
         sourceScope: "All",
         generation: state.generation + 1,
         projectId: null,
+        projectRole: null,
         conversations: [],
         activeId: null,
         drafts: {},
@@ -271,8 +320,11 @@ export const useChatStore = create<ChatState>()(
             (existing.id === state.activeId || existing.messages.some((message) => message.isStreaming) || Date.now() - Date.parse(existing.timestamp) < 120_000)
           ),
           ...conversations.map((conversation) => {
-          const existing = state.conversations.find((item) => item.id === conversation.id);
-          return existing?.messages.length ? { ...conversation, messages: existing.messages } : conversation;
+            const existing = state.conversations.find((item) => item.id === conversation.id);
+            // The detail response can be newer and more restrictive than a
+            // concurrently loaded list. Never reintroduce its withdrawn preview.
+            if (existing?.messages.some(message => message.withheld)) return existing;
+            return existing?.messages.length ? { ...conversation, messages: existing.messages } : conversation;
           }),
         ]
       })),
@@ -298,15 +350,12 @@ export const useChatStore = create<ChatState>()(
     }),
     {
       name: "orchestra_chat_continuity_v1",
+      merge: (persisted, current) => ({ ...current, ...(persisted as PersistedChat), conversations: [] }),
       storage: continuityStorage,
       partialize: (state) => ({
         identityKey: state.identityKey,
         projectId: state.projectId,
         activeId: state.activeId,
-        // Keep a small render cache in the signed-in tab so switching routes or
-        // reloading never blanks a conversation. The API remains authoritative
-        // and ChatPage reconciles this cache in the background.
-        conversations: state.conversations,
         drafts: state.drafts,
         lastActiveByProject: state.lastActiveByProject,
       }),

@@ -168,6 +168,7 @@ export interface RetrievalCandidate {
   brainEdgeId?: string;
   documentChunkId?: string;
   messageId?: string;
+  sourceBodyHash?: string;
   threadId?: string;
   changeProposalId?: string;
   decisionRecordId?: string;

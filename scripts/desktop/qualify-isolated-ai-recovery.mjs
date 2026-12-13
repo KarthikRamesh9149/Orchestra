@@ -27,6 +27,17 @@ export function parseRecoveryArgs(argv) {
 export function preservedEarlierMessages(before, after) {
   return before.every(old => after.some(next => digest(next) === digest(old)));
 }
+// The queue lease and the independently committed domain lease both
+// survive a killed provider wait. No result or completion audit may survive.
+export function durableResearchClaim(before, after, jobId, runId, now) {
+  const job = after.jobs.find(row => row.id === jobId);
+  const run = after.runs.find(row => row.id === runId);
+  return before.jobs.some(row => row.id === jobId && row.runId === runId && row.status === 'queued' && row.attempts === 0) &&
+    before.runs.some(row => row.id === runId && row.status === 'queued' && !row.leaseOwnerPresent && row.resultsHash === null) &&
+    job?.runId === runId && job.status === 'running' && job.attempts === 1 && Number.isFinite(job.leaseUntil) && job.leaseUntil > now &&
+    run?.status === 'running' && run.leaseOwnerPresent && Number.isFinite(run.leaseExpiresAt) && run.leaseExpiresAt > now &&
+    run.resultsHash === null && !run.errorPresent && after.completionAudits === before.completionAudits;
+}
 async function fixtureBytes(path) {
   let bytes = 0;
   for (const entry of await readdir(path, { withFileTypes: true })) {
@@ -37,7 +48,7 @@ async function fixtureBytes(path) {
   return bytes;
 }
 async function buildEvidence(options) {
-  const paths = ['desktop/native-host', 'desktop/postgres-watchdog', 'desktop/engine', 'lib/jobs/postgres', 'lib/jobs/postgres-worker', 'modules/deep-research/service', 'modules/socrates/service'];
+  const paths = ['desktop/native-host', 'desktop/postgres-watchdog', 'desktop/engine', 'lib/jobs/postgres', 'lib/jobs/postgres-worker', 'lib/jobs/committed-read', 'modules/deep-research/service', 'modules/socrates/service'];
   const result = [];
   for (const path of paths) {
     const source = join(REPO, 'src', path + '.ts'), compiled = join(options.dist, 'src', path + '.js');
@@ -182,7 +193,7 @@ export async function runRecovery(options) {
     }
     const killed = (await probe('inspect')).result; report.results.afterKill = killed;
     check('domain_lease_durable_after_sigkill', killed.runs.find(run => run.id === seeded.domainRunId)?.status === 'running');
-    check('queue_claim_durable_handler_effect_rolled_back', killed.jobs.find(job => job.id === queuedJob.id)?.status === 'running' && killed.runs.find(run => run.id === seeded.queuedRunId)?.status === 'queued');
+    check('queue_and_run_claims_durable_without_publication', durableResearchClaim(baseline, killed, queuedJob.id, seeded.queuedRunId, Date.now()));
     const stillLive = (await probe('reconcile_queue')).result;
     check('unexpired_queue_lease_not_stolen', stillLive.jobs.find(job => job.id === queuedJob.id)?.status === 'running');
     stage = 'chat_failure_and_cancel';
@@ -202,7 +213,10 @@ export async function runRecovery(options) {
     requireThat(Number.isFinite(queueExpiry), 'Durable queue lease time missing.');
     await delay(Math.max(0, queueExpiry - Date.now() + 150));
     const expiredQueue = (await probe('reconcile_queue')).result; report.results.expiredQueue = expiredQueue;
-    check('real_queue_lease_expiry_explicit_failure', expiredQueue.jobs.find(job => job.id === queuedJob.id)?.failureCode === 'worker_lease_expired' && expiredQueue.runs.find(run => run.id === seeded.queuedRunId)?.status === 'failed');
+    const interrupted = expiredQueue.runs.find(run => run.id === seeded.queuedRunId);
+    check('real_queue_lease_expiry_explicit_failure', expiredQueue.jobs.find(job => job.id === queuedJob.id)?.failureCode === 'worker_lease_expired' &&
+      interrupted?.status === 'failed' && !interrupted.leaseOwnerPresent && interrupted.leaseExpiresAt === null &&
+      interrupted.resultsHash === null && expiredQueue.completionAudits === baseline.completionAudits);
     stage = 'explicit_retry_and_duplicate';
     const retry = await probe('retry_queue', { jobId: queuedJob.id }); report.results.retry = retry;
     check('retry_one_report_and_one_completion_audit', retry.result.after.completionAudits - baseline.completionAudits === 1 && retry.result.after.runs.filter(run => run.status === 'completed').length === 1 && retry.counters.mockObjects === 1);

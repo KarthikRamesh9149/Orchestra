@@ -1,4 +1,8 @@
-import type { PrismaClient } from "@prisma/client";
+import { canReadCommunicationMessage, readableCommunicationSelect, readableCommunicationWhere } from "../../lib/retrieval/source-access.js";
+import type { CommunicationMessage, CommunicationThread, Prisma, PrismaClient } from "@prisma/client";
+import {
+  authorizeProjectLineage, sealProjectLineage, unavailableEvidence, type LineageRef
+} from "../../lib/retrieval/lineage.js";
 import { stableBodyHash } from "../../lib/communications/idempotency.js";
 
 type CandidateSection = {
@@ -12,6 +16,18 @@ type CandidateBrainNode = {
   title: string;
   summary: string;
 };
+
+// Keep connection state, raw metadata and unfiltered nested rows outside
+// classifier contexts, including for callers other than the prompt builder.
+function classifierMessage(row: CommunicationMessage) {
+  const { id, senderLabel, sentAt, bodyText, bodyHash, connectorId, threadId, provider } = row;
+  return { id, senderLabel, sentAt, bodyText, bodyHash, connectorId, threadId, provider };
+}
+
+function classifierThread(row: CommunicationThread) {
+  const { id, connectorId, provider, subject } = row;
+  return { id, connectorId, provider, subject };
+}
 
 function tokenize(value: string) {
   return Array.from(
@@ -40,13 +56,19 @@ export class ImpactResolverService {
   constructor(private readonly prisma: PrismaClient) {}
 
   async buildMessageContext(projectId: string, messageId: string) {
-    const message = await this.prisma.communicationMessage.findFirstOrThrow({
-      where: { id: messageId, projectId, isDeletedByProvider: false },
+    return this.prisma.$transaction(db => this.readMessageContext(db, projectId, messageId), { isolationLevel: "RepeatableRead" });
+  }
+
+  private async readMessageContext(db: Prisma.TransactionClient, projectId: string, messageId: string) {
+    const message = await db.communicationMessage.findFirstOrThrow({
+      where: { ...readableCommunicationWhere(projectId), id: messageId },
       include: {
+        connector: readableCommunicationSelect.connector,
         thread: {
           include: {
             messages: {
-              where: { isDeletedByProvider: false },
+              where: readableCommunicationWhere(projectId),
+              include: { connector: readableCommunicationSelect.connector, thread: readableCommunicationSelect.thread },
               orderBy: { sentAt: "desc" },
               take: 5
             }
@@ -55,55 +77,63 @@ export class ImpactResolverService {
       }
     });
 
-    const threadMessages = [...message.thread.messages].sort((left, right) => left.sentAt.getTime() - right.sentAt.getTime());
+    if (!canReadCommunicationMessage(message)) throw unavailableEvidence();
+    const threadMessages = message.thread.messages.filter(canReadCommunicationMessage).sort((left, right) => left.sentAt.getTime() - right.sentAt.getTime());
     const threadStateHash = stableBodyHash(
       threadMessages.map((item) => `${item.id}:${item.bodyHash}`).join("|"),
       message.thread.subject ?? null
     );
     const baseText = [message.thread.subject ?? "", ...threadMessages.map((item) => item.bodyText)].join("\n");
     const tokens = tokenize(baseText);
-    const related = await this.loadProjectContext(projectId, tokens);
+    const related = await this.loadProjectContext(db, projectId, tokens, message.thread.id, [message, ...threadMessages]);
 
     return {
-      target: message,
-      thread: message.thread,
-      threadMessages,
+      target: classifierMessage(message),
+      thread: classifierThread(message.thread),
+      threadMessages: threadMessages.map(classifierMessage),
       threadStateHash,
       ...related
     };
   }
 
   async buildThreadContext(projectId: string, threadId: string) {
-    const thread = await this.prisma.communicationThread.findFirstOrThrow({
+    return this.prisma.$transaction(db => this.readThreadContext(db, projectId, threadId), { isolationLevel: "RepeatableRead" });
+  }
+
+  private async readThreadContext(db: Prisma.TransactionClient, projectId: string, threadId: string) {
+    const thread = await db.communicationThread.findFirstOrThrow({
       where: { id: threadId, projectId },
       include: {
         messages: {
-          where: { isDeletedByProvider: false },
+          where: readableCommunicationWhere(projectId),
+          include: { connector: readableCommunicationSelect.connector, thread: readableCommunicationSelect.thread },
           orderBy: { sentAt: "desc" },
           take: 8
         }
       }
     });
 
-    const orderedMessages = [...thread.messages].sort((left, right) => left.sentAt.getTime() - right.sentAt.getTime());
+    const orderedMessages = thread.messages.filter(canReadCommunicationMessage).sort((left, right) => left.sentAt.getTime() - right.sentAt.getTime());
     const baseText = [thread.subject ?? "", ...orderedMessages.map((item) => item.bodyText)].join("\n");
     const tokens = tokenize(baseText);
-    const related = await this.loadProjectContext(projectId, tokens);
+    const related = await this.loadProjectContext(db, projectId, tokens, thread.id, orderedMessages);
     const threadStateHash = stableBodyHash(
       orderedMessages.map((item) => `${item.id}:${item.bodyHash}`).join("|"),
       thread.subject ?? null
     );
 
     return {
-      thread,
-      threadMessages: orderedMessages,
+      thread: classifierThread(thread),
+      threadMessages: orderedMessages.map(classifierMessage),
       threadStateHash,
       ...related
     };
   }
 
-  private async loadProjectContext(projectId: string, tokens: string[]) {
-    const acceptedProductBrain = await this.prisma.artifactVersion.findFirst({
+  private async loadProjectContext(db: Prisma.TransactionClient, projectId: string, tokens: string[], threadId: string,
+    messages: { id: string; bodyHash: string; threadId: string }[]) {
+    if (!messages.length || messages.some(row => row.threadId !== threadId)) throw unavailableEvidence();
+    const acceptedProductBrain = await db.artifactVersion.findFirst({
       where: {
         projectId,
         artifactType: "product_brain",
@@ -114,12 +144,12 @@ export class ImpactResolverService {
 
     const [candidateSections, candidateBrainNodes, acceptedChanges, acceptedDecisions, unresolvedProposals] =
       await Promise.all([
-        this.loadCandidateSections(projectId, tokens),
-        this.loadCandidateBrainNodes(projectId, tokens),
-        this.prisma.specChangeProposal.findMany({
+        this.loadCandidateSections(db, projectId, tokens),
+        this.loadCandidateBrainNodes(db, projectId, tokens),
+        db.specChangeProposal.findMany({
           where: {
             projectId,
-            status: "accepted",
+            status: "accepted", acceptedAt: { not: null }, acceptedBy: { not: null },
             ...(tokens.length > 0
               ? {
                   OR: [
@@ -133,10 +163,10 @@ export class ImpactResolverService {
           take: 5,
           select: { id: true, title: true, summary: true }
         }),
-        this.prisma.decisionRecord.findMany({
+        db.decisionRecord.findMany({
           where: {
             projectId,
-            status: "accepted",
+            status: "accepted", acceptedAt: { not: null }, acceptedBy: { not: null },
             ...(tokens.length > 0
               ? {
                   OR: [
@@ -150,7 +180,7 @@ export class ImpactResolverService {
           take: 5,
           select: { id: true, title: true, statement: true }
         }),
-        this.prisma.specChangeProposal.findMany({
+        db.specChangeProposal.findMany({
           where: {
             projectId,
             status: "needs_review",
@@ -169,18 +199,40 @@ export class ImpactResolverService {
         })
       ]);
 
+    // Classifications are shared. Filter private or withdrawn context before
+    // constructing the prompt and seal every input, including uncited rows.
+    const refs: LineageRef[] = [
+      { kind: "thread_subject", id: threadId },
+      ...messages.map(row => ({ kind: "message", id: row.id, hash: row.bodyHash }))
+    ];
+    async function permitted<T extends { id: string }>(kind: string, rows: T[]) {
+      const groups = rows.map(({ id }) => [{ kind, id }]);
+      const grants = await authorizeProjectLineage(db, projectId, groups);
+      const visible = rows.filter((_, i) => grants[i]);
+      refs.push(...visible.map(({ id }) => ({ kind, id })));
+      return visible;
+    }
+    const [[brain], sections, nodes, changes, decisions, pending] = await Promise.all([
+      permitted("artifact", acceptedProductBrain ? [acceptedProductBrain] : []),
+      permitted("document_section", candidateSections),
+      permitted("brain_node", candidateBrainNodes),
+      permitted("change_proposal", acceptedChanges),
+      permitted("decision_record", acceptedDecisions),
+      permitted("change_proposal", unresolvedProposals)
+    ]);
     return {
-      acceptedProductBrainSummary: this.summarizeProductBrain(acceptedProductBrain?.payloadJson ?? null),
-      candidateSections,
-      candidateBrainNodes,
-      acceptedChanges,
-      acceptedDecisions,
-      unresolvedProposals
+      lineage: await sealProjectLineage(db, projectId, refs),
+      acceptedProductBrainSummary: this.summarizeProductBrain(brain?.payloadJson ?? null),
+      candidateSections: sections,
+      candidateBrainNodes: nodes,
+      acceptedChanges: changes,
+      acceptedDecisions: decisions,
+      unresolvedProposals: pending
     };
   }
 
-  private async loadCandidateSections(projectId: string, tokens: string[]): Promise<CandidateSection[]> {
-    const sections = await this.prisma.documentSection.findMany({
+  private async loadCandidateSections(db: Prisma.TransactionClient, projectId: string, tokens: string[]): Promise<CandidateSection[]> {
+    const sections = await db.documentSection.findMany({
       where: {
         projectId,
         ...(tokens.length > 0
@@ -210,8 +262,8 @@ export class ImpactResolverService {
       }));
   }
 
-  private async loadCandidateBrainNodes(projectId: string, tokens: string[]): Promise<CandidateBrainNode[]> {
-    const nodes = await this.prisma.brainNode.findMany({
+  private async loadCandidateBrainNodes(db: Prisma.TransactionClient, projectId: string, tokens: string[]): Promise<CandidateBrainNode[]> {
+    const nodes = await db.brainNode.findMany({
       where: {
         projectId,
         artifactVersion: {
@@ -240,7 +292,7 @@ export class ImpactResolverService {
 
   private summarizeProductBrain(payload: unknown) {
     if (!payload || typeof payload !== "object") {
-      return "No accepted Product Brain is available yet.";
+      return "No current Product Brain summary is available.";
     }
 
     const value = payload as Record<string, unknown>;

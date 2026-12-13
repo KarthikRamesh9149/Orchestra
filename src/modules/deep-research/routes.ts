@@ -50,6 +50,19 @@ export const registerDeepResearchRoutes: FastifyPluginAsync = async (app) => {
   );
 
   app.post(
+    "/projects/:projectId/deep-research/:runId/cancel",
+    internalAuthGuard(async (request, reply) => {
+      reply.header("Cache-Control", "no-store");
+      const { projectId, runId } = deepResearchRunParamsSchema.parse(request.params);
+      z.object({}).strict().parse(request.body ?? {});
+      const data = await request.appContext.services.deepResearchService.cancelRun(projectId, runId, {
+        userId: request.authUser!.userId, orgId: request.authUser!.orgId
+      });
+      return { data, meta: null, error: null };
+    })
+  );
+
+  app.post(
     "/projects/:projectId/deep-research/:runId/add-to-memory",
     internalAuthGuard(async (request) => {
       const params = deepResearchRunParamsSchema.parse(request.params);

@@ -29,16 +29,16 @@ export function OperationalStateNotice<T>({
 
   const Icon = value.state === "disconnected" ? WifiOff : TriangleAlert;
   return (
-    <div role="alert" className="rounded-lg border border-[#C84A1F]/20 bg-[#C84A1F]/5 px-4 py-3">
+    <div role="alert" className="rounded-lg border border-[var(--border-soft)] bg-[var(--bg-inset)] px-4 py-3">
       <div className="flex items-start gap-3">
-        <Icon size={15} className="mt-0.5 flex-shrink-0 text-[#C84A1F]" aria-hidden="true" />
+        <Icon size={15} className="mt-0.5 flex-shrink-0 text-[var(--terracotta-text)]" aria-hidden="true" />
         <div className="min-w-0 flex-1">
-          <p className="font-mono text-[10px] uppercase tracking-[0.14em] text-[#C84A1F]">{LABELS[value.state]}</p>
+          <p className="font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--terracotta-text)]">{LABELS[value.state]}</p>
           <p className="mt-1 font-sans text-[12px] text-[var(--text-default)]">{value.error.message}</p>
-          <p className="mt-1 font-mono text-[9px] text-[var(--text-faint)]">Error code: {value.error.code}</p>
+          <p className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">Error code: {value.error.code}</p>
         </div>
         {onRetry ? (
-          <button type="button" onClick={onRetry} className="flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.12em] text-[#C84A1F]">
+          <button type="button" onClick={onRetry} className="flex min-h-9 items-center gap-1 font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--terracotta-text)]">
             <RefreshCw size={10} aria-hidden="true" /> Retry
           </button>
         ) : null}

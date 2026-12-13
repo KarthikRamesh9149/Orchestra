@@ -11,12 +11,14 @@ describe("manual context retrieval", () => {
           {
             id: "33333333-3333-4333-8333-333333333333",
             contextEntryId: "22222222-2222-4222-8222-222222222222",
+            chunkIndex: 0,
             rawText: "Client PM said onboarding must support KYC before payment setup.",
-            contextualText: "Manual context: decision_note / KYC onboarding decision — Client PM said onboarding must support KYC before payment setup.",
-            lexicalText: "kyc onboarding decision client pm",
+            contextualText: "Manual context: decision_note / KYC onboarding decision / participants Client PM / tags kyc, onboarding / 2026-05-01 — Client PM said onboarding must support KYC before payment setup.",
+            lexicalText: "KYC onboarding decision\ndecision_note\nClient PM\nkyc onboarding\n\nClient PM said onboarding must support KYC before payment setup.",
             updatedAt: new Date("2026-05-01T00:00:00.000Z"),
             contextEntry: {
               id: "22222222-2222-4222-8222-222222222222",
+              bodyHash: "current", body: "Client PM said onboarding must support KYC before payment setup.",
               type: "decision_note",
               title: "KYC onboarding decision",
               participantsJson: ["Client PM"],
@@ -63,12 +65,13 @@ describe("manual context retrieval", () => {
       expect.objectContaining({
         where: {
           projectId: "37e6d602-cc1b-4cc9-bc6c-5547241fbf90",
-          contextEntry: { status: "active" }
+          contextEntry: { status: "active", deletedAt: null, projectId: "37e6d602-cc1b-4cc9-bc6c-5547241fbf90" }
         }
       })
     );
     expect(result.candidates[0]).toMatchObject({
       sourceType: "project_context",
+      sourceBodyHash: "current",
       domain: "project_context",
       contextId: "22222222-2222-4222-8222-222222222222",
       contextChunkId: "33333333-3333-4333-8333-333333333333",
@@ -131,12 +134,14 @@ describe("manual context retrieval", () => {
           {
             id: "33333333-3333-4333-8333-333333333333",
             contextEntryId: "22222222-2222-4222-8222-222222222222",
+            chunkIndex: 0,
             rawText: "Caption: WhatsApp screenshot showing onboarding KYC feedback.",
-            contextualText: "Manual context: screenshot_caption / WhatsApp onboarding screenshot — Evidence limitation: Socrates only has the user-provided caption/description.",
-            lexicalText: "whatsapp onboarding screenshot kyc caption",
+            contextualText: "Manual context: screenshot_caption / WhatsApp onboarding screenshot / tags whatsapp, onboarding — Caption: WhatsApp screenshot showing onboarding KYC feedback.",
+            lexicalText: "WhatsApp onboarding screenshot\nscreenshot_caption\n\nwhatsapp onboarding\n\nCaption: WhatsApp screenshot showing onboarding KYC feedback.",
             updatedAt: new Date("2026-05-01T00:00:00.000Z"),
             contextEntry: {
               id: "22222222-2222-4222-8222-222222222222",
+              bodyHash: "current", body: "Caption: WhatsApp screenshot showing onboarding KYC feedback.",
               type: "screenshot_caption",
               title: "WhatsApp onboarding screenshot",
               participantsJson: [],

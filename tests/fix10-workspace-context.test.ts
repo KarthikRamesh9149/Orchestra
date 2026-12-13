@@ -47,7 +47,22 @@ describe("Fix 10 authoritative workspace context", () => {
       current: true,
       memberCount: 2
     })]);
-    expect(prisma.$queryRaw.mock.calls[0][0].values).toEqual([sessionId, actor.userId, actor.orgId, expect.any(Date), actor.userId]);
+    const grant = prisma.$queryRaw.mock.calls[0][0];
+    expect(grant.values).toEqual([sessionId, actor.orgId, actor.userId, actor.userId, actor.orgId, expect.any(Date), actor.userId]);
+    expect(grant.strings.join("?")).toContain("home.user_id = ?::uuid AND home.is_active");
+  });
+
+  it("uses the same effective-grant filters for a direct workspace switch and initial load", async () => {
+    const query = vi.fn().mockResolvedValue([]);
+    const service = new MeService({ $queryRaw: query } as any, {} as any);
+    await expect(service.switchWorkspace(actor, projectId)).rejects.toMatchObject({ code: "workspace_access_forbidden" });
+    await service.listWorkspaces(actor, sessionId);
+    for (const [sql] of query.mock.calls) {
+      expect(sql.sql).toContain("u.id = pm.user_id AND u.is_active");
+      expect(sql.sql).toContain("pm.project_role = 'client' OR m.workspace_role_default <> 'client'");
+      expect(sql.sql).toContain("pm.project_role = 'dev' AND pm.can_approve_truth_changes");
+    }
+    expect(query.mock.calls[0][0].values).toContain(projectId);
   });
 
   it("atomically reissues the same session family for the target organization and project", async () => {
@@ -55,6 +70,7 @@ describe("Fix 10 authoritative workspace context", () => {
       id: "66666666-6666-4666-8666-666666666666",
       sessionId,
       clientType: "browser",
+      expiresAt: new Date(Date.now() + 60000),
       deviceLabel: "Chrome on computer",
       deviceType: "laptop",
       userAgentHash: "ua-hash",
@@ -69,7 +85,7 @@ describe("Fix 10 authoritative workspace context", () => {
       },
       organizationMembership: {
         findUnique: vi.fn()
-          .mockResolvedValueOnce({ organizationId: targetOrgId, userId: actor.userId, globalRole: "member", workspaceRoleDefault: "client", isActive: true })
+          .mockResolvedValueOnce({ id: "destination", organizationId: targetOrgId, userId: actor.userId, globalRole: "member", workspaceRoleDefault: "client", isActive: true })
           .mockResolvedValueOnce({
             globalRole: "member",
             workspaceRoleDefault: "client",
@@ -79,9 +95,10 @@ describe("Fix 10 authoritative workspace context", () => {
           })
       },
       projectMember: {
-        findFirst: vi.fn(async () => ({ id: "member-1", projectRole: "client" }))
+        findFirst: vi.fn(async () => ({ id: "member-1", projectRole: "client", canApproveTruthChanges: false }))
       },
-      $transaction: vi.fn(async (callback: any) => callback(prisma))
+      $transaction: vi.fn(async (callback: any) => callback(prisma)),
+      $queryRaw: vi.fn().mockResolvedValue([{ id: "member-1" }])
     };
     const service = new AuthService(prisma, {
       JWT_ACCESS_SECRET: "test-access-secret-with-enough-length",
@@ -109,5 +126,6 @@ describe("Fix 10 authoritative workspace context", () => {
       })
     });
     expect(result.user).toMatchObject({ orgId: targetOrgId, emailVerified: false, workspaceRoleDefault: "client" });
+    expect(prisma.$queryRaw.mock.calls[0][0].join("")).toContain("FOR SHARE OF p, pm, u, origin, target");
   });
 });

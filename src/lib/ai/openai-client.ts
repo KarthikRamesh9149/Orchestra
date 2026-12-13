@@ -1,3 +1,4 @@
+import { verifyAiDispatch } from "./dispatch.js";
 import OpenAI, { type ClientOptions } from "openai";
 
 /**
@@ -10,8 +11,14 @@ import OpenAI, { type ClientOptions } from "openai";
  * embeddings, generation, transcription, and web search reliable in production.
  */
 export function createOpenAiClient(options: ClientOptions): OpenAI {
+  // A retry is another disclosure. Recheck on every transport attempt.
+  const transport = globalThis.fetch;
+  const guarded = async (...args: Parameters<typeof transport>) => {
+    await verifyAiDispatch();
+    return transport(...args);
+  };
   return new OpenAI({
     ...options,
-    fetch: globalThis.fetch as unknown as ClientOptions["fetch"]
+    fetch: guarded as unknown as ClientOptions["fetch"]
   });
 }

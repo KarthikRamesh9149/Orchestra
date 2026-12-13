@@ -19,6 +19,7 @@ function setup(credential: Record<string, unknown> | null, fetchImpl = vi.fn()) 
         id: "connector-1",
         projectId: "project-1",
         credentialsRef: "vault:gmail:connector-1",
+        updatedAt: new Date("2026-01-01T00:00:00.000Z"),
         accountLabel: "owner@example.com"
       }))
     }
@@ -31,11 +32,65 @@ function setup(credential: Record<string, unknown> | null, fetchImpl = vi.fn()) 
 }
 
 describe("AuthEmailService", () => {
+  const invitation = () => ({
+    projectId: "project-1", to: "invited@example.invalid", projectName: "Example",
+    activationCode: "ABC234", inviteUrl: "https://example.invalid/activation",
+    expiresAt: new Date(Date.now() + 60_000), authorize: vi.fn(async () => {})
+  });
+  const expiring = { accessToken: "test-expired", refreshToken: "test-refresh", expiryDate: 1,
+    scope: "https://www.googleapis.com/auth/gmail.send" };
+
+  it("does not exchange credentials or send the secret without the invitation guard", async () => {
+    const { service, vault, fetchImpl } = setup(expiring);
+    await expect(service.sendWorkspaceInvite({ ...invitation(), authorize: undefined as never }))
+      .rejects.toMatchObject({ statusCode: 403 });
+    expect(vault.getCredential).not.toHaveBeenCalled();
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it.each(["http", "network", "expired", "revoked_scope"] as const)(
+    "never reuses the prior credential after a %s refresh failure", async kind => {
+      const fetchImpl = vi.fn(async () => {
+        if (kind === "network") throw new Error("synthetic failure");
+        if (kind === "http") return Response.json({ error: "denied" }, { status: 403 });
+        return Response.json({ access_token: "refreshed", expires_in: kind === "expired" ? 0 : 3600,
+          ...(kind === "revoked_scope" ? { scope: "readonly" } : {}) });
+      });
+      const { service, vault } = setup(expiring, fetchImpl);
+      const result = await service.sendWorkspaceInvite(invitation());
+      expect(result.status).not.toBe("sent");
+      expect(fetchImpl).toHaveBeenCalledOnce();
+      expect(vault.putCredential).not.toHaveBeenCalled();
+    });
+
+  it("rejects a rotated vault reference and never sends from the replaced account", async () => {
+    const fetchImpl = vi.fn(async () => Response.json({ access_token: "refreshed", expires_in: 3600 }));
+    const { service, vault } = setup(expiring, fetchImpl);
+    vault.putCredential.mockResolvedValueOnce({ ref: "rotated" });
+    await expect(service.sendWorkspaceInvite(invitation())).rejects.toMatchObject({ statusCode: 403 });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("rejects revoked access at the send boundary without converting it to a provider failure", async () => {
+    const input = invitation();
+    let revoked = false;
+    input.authorize.mockImplementation(async () => { if (revoked) throw new Error("withdrawn"); });
+    const fetchImpl = vi.fn(async () => Response.json({ access_token: "refreshed", expires_in: 3600 }));
+    const { service, vault } = setup(expiring, fetchImpl);
+    vault.putCredential.mockImplementation(async () => {
+      revoked = true;
+      return { ref: "vault:gmail:connector-1" };
+    });
+    await expect(service.sendWorkspaceInvite(input)).rejects.toThrow("withdrawn");
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
   it("fails closed when the connected Gmail account lacks send scope", async () => {
     const { service, fetchImpl } = setup({ accessToken: "secret-token", scope: "https://www.googleapis.com/auth/gmail.readonly" });
     const result = await service.sendWorkspaceInvite({
       projectId: "project-1",
       to: "invitee@example.com",
+      authorize: vi.fn(async () => {}),
       projectName: "Example",
       activationCode: "ABC234",
       inviteUrl: "https://beta.orchestraos.dev/login?invite_token=secret",
@@ -55,6 +110,7 @@ describe("AuthEmailService", () => {
     }, fetchImpl);
     const result = await service.sendWorkspaceInvite({
       projectId: "project-1",
+      authorize: vi.fn(async () => {}),
       to: "invitee@example.com\r\nBcc: attacker@example.com",
       projectName: "Example",
       activationCode: "ABC234",

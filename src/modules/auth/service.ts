@@ -1,14 +1,17 @@
 import jwt from "jsonwebtoken";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { Prisma, type GlobalRole, type PrismaClient, type ProjectRole, type User, type WorkspaceRoleDefault } from "@prisma/client";
+import { lockAccountSession, revokeSessionRows } from "../../lib/auth/session-revocation.js";
 import { AppError } from "../../app/errors.js";
 import type { AppEnv } from "../../config/env.js";
 import { hashToken, type JwtUser, type TypedJwtUser } from "../../lib/auth/jwt.js";
 import { hashPassword, verifyPassword } from "../../lib/auth/password.js";
+import { currentAuthenticatedRequest } from "../../lib/auth/request-context.js";
 import { normalizeEmail } from "../../lib/auth/email.js";
 import { toSlug } from "../../lib/utils/slug.js";
 import { AuditService } from "../audit/service.js";
 import { hashProjectJoinCode, normalizeProjectJoinCode } from "../projects/join-codes.js";
+import { lockMembershipProject, lockProjectManager } from "../projects/membership-authority.js";
 import type { AuthEmailService } from "./auth-email.service.js";
 import type { SessionMode } from "./browser-session.js";
 
@@ -44,6 +47,9 @@ type InvitationRecord = {
   projectId: string;
   orgId: string;
   codePrefix: string;
+  codeHash: string;
+  linkTokenHash: string | null;
+  redeemByLink: boolean;
   projectRole: ProjectRole;
   canApproveTruthChanges: boolean;
   maxUses: number;
@@ -77,8 +83,6 @@ type AuthorizedSessionContext = {
 };
 
 export class AuthService {
-  private readonly sessionContextRequests = new Map<string, Promise<AuthorizedSessionContext>>();
-
   constructor(
     private readonly prisma: PrismaClient,
     private readonly env: AppEnv,
@@ -123,7 +127,14 @@ export class AuthService {
             workspaceRoleDefault: "manager"
           }
         });
-        return { organization, user };
+        await this.auditService.recordWithClient(tx, {
+          orgId: organization.id, actorUserId: user.id, eventType: "user_signed_up",
+          entityType: "user", entityId: user.id, payload: { email: user.email }
+        });
+        const tokens = await this.issueTokens(tx, {
+          userId: user.id, orgId: organization.id, workspaceRoleDefault: "manager", globalRole: "owner"
+        }, input.sessionMode ?? "bearer", requestMetadata);
+        return { organization, user, ...tokens };
       });
     } catch (error) {
       if (isNormalizedEmailConflict(error)) {
@@ -131,29 +142,7 @@ export class AuthService {
       }
       throw error;
     }
-    const { organization, user } = created;
-
-    await this.auditService.record({
-      orgId: organization.id,
-      actorUserId: user.id,
-      eventType: "user_signed_up",
-      entityType: "user",
-      entityId: user.id,
-      payload: { email: user.email }
-    });
-
-    const tokens = await this.issueTokens({
-      userId: user.id,
-      orgId: organization.id,
-      workspaceRoleDefault: "manager",
-      globalRole: "owner"
-    }, input.sessionMode ?? "bearer", requestMetadata);
-
-    return {
-      organization,
-      user,
-      ...tokens
-    };
+    return created;
   }
 
   async login(input: { email: string; password: string; sessionMode?: SessionMode }, requestMetadata?: SessionRequestMetadata) {
@@ -171,33 +160,28 @@ export class AuthService {
       throw new AppError(401, "Invalid credentials", "invalid_credentials");
     }
 
-    const membership = await this.findActiveOrganizationMembership(user.orgId, user.id);
-    if (!membership) {
-      throw new AppError(401, "Invalid credentials", "invalid_credentials");
-    }
-
-    const loggedInAt = new Date();
-    await this.prisma.user.update({
-      where: { id: user.id },
-      data: { lastLoginAt: loggedInAt }
-    });
-
-    const tokens = await this.issueTokens({
-      userId: user.id,
-      orgId: user.orgId,
-      workspaceRoleDefault: membership.workspaceRoleDefault,
-      globalRole: membership.globalRole
-    }, input.sessionMode ?? "bearer", requestMetadata);
-
-    return {
-      user: {
-        ...user,
-        lastLoginAt: loggedInAt,
-        globalRole: membership.globalRole,
-        workspaceRoleDefault: membership.workspaceRoleDefault
-      },
-      ...tokens
-    };
+    // The expensive password verification stays outside the transaction.
+    // Both the verified hash and the membership must still be current when
+    // the session is inserted. Password changes take the same account lock.
+    return this.prisma.$transaction(async tx => {
+      const [current] = await tx.$queryRaw<{ id: string }[]>`
+        SELECT id FROM public.users WHERE id = ${user.id}::uuid AND is_active
+          AND org_id = ${user.orgId}::uuid AND normalized_email = ${email}
+          AND password_hash = ${user.passwordHash}
+        FOR NO KEY UPDATE`;
+      if (!current) throw new AppError(401, "Invalid credentials", "invalid_credentials");
+      const [active] = await tx.$queryRaw<{ id: string }[]>`
+        SELECT id FROM public.organization_memberships
+        WHERE organization_id = ${user.orgId}::uuid AND user_id = ${user.id}::uuid AND is_active FOR SHARE`;
+      if (!active) throw new AppError(401, "Invalid credentials", "invalid_credentials");
+      const membership = await this.findActiveOrganizationMembership(user.orgId, user.id, tx);
+      if (!membership) throw new AppError(401, "Invalid credentials", "invalid_credentials");
+      const updated = await tx.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
+      const roles = { workspaceRoleDefault: membership.workspaceRoleDefault, globalRole: membership.globalRole };
+      const tokens = await this.issueTokens(tx, { userId: user.id, orgId: user.orgId, ...roles },
+        input.sessionMode ?? "bearer", requestMetadata);
+      return { user: { ...updated, ...roles }, ...tokens };
+    }, { isolationLevel: "ReadCommitted" });
   }
 
   async joinWorkspace(input: {
@@ -259,8 +243,9 @@ export class AuthService {
             workspaceRoleDefault: workspaceRoleForProjectRole(invitation.projectRole)
           }
         });
-        return this.redeemInvitationInTransaction(tx, invitation, user);
-      });
+        const grant = await this.redeemInvitationInTransaction(tx, invitation, user);
+        return this.issueInvitationSession(tx, invitation, grant, input.sessionMode ?? "bearer", requestMetadata);
+      }, { isolationLevel: "ReadCommitted" });
     } catch (error) {
       if (isNormalizedEmailConflict(error)) {
         throw new AppError(
@@ -275,7 +260,7 @@ export class AuthService {
       throw error;
     }
 
-    return this.issueInvitationSession(invitation, redeemed, input.sessionMode ?? "bearer", requestMetadata);
+    return redeemed;
   }
 
   async redeemInvitationForExistingAccount(input: {
@@ -294,9 +279,10 @@ export class AuthService {
 
     let redeemed;
     try {
-      redeemed = await this.prisma.$transaction((tx) =>
-        this.redeemInvitationInTransaction(tx, invitation, user)
-      );
+      redeemed = await this.prisma.$transaction(async tx => {
+        const grant = await this.redeemInvitationInTransaction(tx, invitation, user);
+        return this.issueInvitationSession(tx, invitation, grant, input.sessionMode ?? "bearer", requestMetadata);
+      }, { isolationLevel: "ReadCommitted" });
     } catch (error) {
       if (isInvitationRedemptionConflict(error)) {
         throw new AppError(410, "Workspace invite code has already been redeemed", "join_code_already_redeemed");
@@ -304,7 +290,7 @@ export class AuthService {
       throw error;
     }
 
-    return this.issueInvitationSession(invitation, redeemed, input.sessionMode ?? "bearer", requestMetadata);
+    return redeemed;
   }
 
   private async loadAvailableInvitation(email: string, code?: string, inviteToken?: string): Promise<InvitationRecord> {
@@ -335,7 +321,7 @@ export class AuthService {
     if (normalizeEmail(invitation.invitedEmail) !== email) {
       throw new AppError(403, "Workspace invite is only valid for the invited email", "join_code_email_mismatch");
     }
-    return invitation;
+    return { ...invitation, redeemByLink: !normalizedCode };
   }
 
   private async redeemInvitationInTransaction(
@@ -343,7 +329,19 @@ export class AuthService {
     invitation: InvitationRecord,
     user: User
   ) {
-    const verifiedUser = user;
+    // A manual add or role change might have committed while the invitee
+    // authenticated. Never let a stale invite overwrite that active grant.
+    const project = await lockMembershipProject(tx, invitation.projectId);
+    if (project.orgId !== invitation.orgId) {
+      throw new AppError(410, "Workspace invite code is unavailable", "join_code_unavailable");
+    }
+    await lockProjectManager(tx, project, invitation.createdBy);
+    const [account] = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM users WHERE id = ${user.id}::uuid AND is_active
+        AND normalized_email = ${user.normalizedEmail} AND password_hash = ${user.passwordHash}
+      FOR SHARE`;
+    if (!account) throw new AppError(401, "Invalid credentials", "invalid_credentials");
+
     const existingProjectMember = await tx.projectMember.findUnique({
       where: { projectId_userId: { projectId: invitation.projectId, userId: user.id } }
     });
@@ -351,28 +349,30 @@ export class AuthService {
       throw new AppError(409, "This account is already an active member of the invited project", "invite_already_member");
     }
 
-    const currentMembership = await tx.organizationMembership.findUnique({
-      where: { organizationId_userId: { organizationId: invitation.orgId, userId: user.id } }
-    });
-    const invitedWorkspaceRole = workspaceRoleForProjectRole(invitation.projectRole);
-    const workspaceRoleDefault = strongerWorkspaceRole(
-      currentMembership?.workspaceRoleDefault,
-      invitedWorkspaceRole
-    );
-    const organizationMembership = await tx.organizationMembership.upsert({
-      where: { organizationId_userId: { organizationId: invitation.orgId, userId: user.id } },
-      create: {
+    // An invitation may enroll a new organization member. It must never
+    // reactivate or promote an existing workspace grant. A concurrent insert
+    // wins as-is, then the locked read sees its current authority.
+    await tx.organizationMembership.createMany({
+      data: {
         organizationId: invitation.orgId,
         userId: user.id,
         globalRole: "member",
-        workspaceRoleDefault,
+        workspaceRoleDefault: workspaceRoleForProjectRole(invitation.projectRole),
         isActive: true
       },
-      update: {
-        isActive: true,
-        workspaceRoleDefault
-      }
+      skipDuplicates: true
     });
+    const [organizationMembership] = await tx.$queryRaw<RedeemedInvitation["organizationMembership"][]>`
+      SELECT global_role::text AS "globalRole", workspace_role_default::text AS "workspaceRoleDefault"
+      FROM organization_memberships
+      WHERE organization_id = ${invitation.orgId}::uuid AND user_id = ${user.id}::uuid AND is_active
+      FOR SHARE`;
+    if (!organizationMembership) {
+      throw new AppError(403, "Active organization membership required", "auth_membership_inactive");
+    }
+    if (organizationMembership.workspaceRoleDefault === "client" && invitation.projectRole !== "client") {
+      throw new AppError(403, "Client users must use the client portal", "client_internal_access_forbidden");
+    }
 
     const canApproveTruthChanges = Boolean(invitation.canApproveTruthChanges);
     const projectMember = await tx.projectMember.upsert({
@@ -408,7 +408,19 @@ export class AuthService {
     const consumed = await tx.projectJoinCode.updateMany({
       where: {
         id: invitation.id,
+        projectId: project.id,
+        orgId: project.orgId,
+        createdBy: invitation.createdBy,
+        projectRole: invitation.projectRole,
+        canApproveTruthChanges: invitation.canApproveTruthChanges,
+        maxUses: 1,
+        ...(invitation.redeemByLink
+          ? { linkTokenHash: invitation.linkTokenHash, linkTokenExpiresAt: { gt: new Date() } }
+          : { codeHash: invitation.codeHash }),
         invitedEmail: user.normalizedEmail,
+        // Also cover old unrevoked codes issued before explicit revocation
+        // on manual membership changes was introduced.
+        ...(existingProjectMember ? { createdAt: { gt: existingProjectMember.updatedAt } } : {}),
         revokedAt: null,
         expiresAt: { gt: new Date() },
         useCount: { lt: invitation.maxUses }
@@ -435,10 +447,11 @@ export class AuthService {
       }
     });
 
-    return { user: verifiedUser, organizationMembership, projectMember, redemption };
+    return { user, organizationMembership, projectMember, redemption };
   }
 
   private async issueInvitationSession(
+    tx: Prisma.TransactionClient,
     invitation: InvitationRecord,
     redeemed: RedeemedInvitation,
     sessionMode: SessionMode,
@@ -451,7 +464,7 @@ export class AuthService {
       workspaceRoleDefault: redeemed.organizationMembership.workspaceRoleDefault
     };
 
-    const tokens = await this.issueTokens({
+    const tokens = await this.issueTokens(tx, {
       userId: user.id,
       orgId: invitation.orgId,
       workspaceRoleDefault: user.workspaceRoleDefault,
@@ -502,7 +515,7 @@ export class AuthService {
       throw new AppError(401, "Invalid refresh token", "refresh_invalid");
     }
     if (record.revokedAt || record.replacedAt || record.reuseDetectedAt) {
-      await this.revokeSessionFamily(sessionId, "refresh_reuse_detected", true);
+      await this.revokeSessionFamily(record.userId, sessionId, "refresh_reuse_detected", true);
       throw new AppError(401, "Refresh token reuse detected", "refresh_reused");
     }
     if (record.expiresAt < new Date()) {
@@ -530,9 +543,18 @@ export class AuthService {
     // replacement. INSERT failure rolls back the claim; a concurrent loser
     // inserts nothing. No begin/update/insert/commit network staircase.
     const rotated = await this.prisma.$executeRaw(Prisma.sql`
-      WITH claimed AS (
+      WITH holder AS MATERIALIZED (
+        SELECT u.id FROM public.users u
+        JOIN public.organization_memberships m ON m.user_id = u.id AND m.organization_id = ${record.orgId}::uuid
+        WHERE u.id = ${user.id}::uuid AND u.is_active AND m.is_active
+          AND m.id = ${membership.id}::uuid
+          AND m.workspace_role_default::text = ${membership.workspaceRoleDefault}
+          AND m.global_role::text = ${membership.globalRole}
+        FOR SHARE OF u, m
+      ), claimed AS (
         UPDATE public.refresh_tokens SET revoked_at = ${now}, replaced_at = ${now}
-        WHERE id = ${record.id}::uuid AND user_id = ${user.id}::uuid
+        WHERE id = ${record.id}::uuid AND user_id = (SELECT id FROM holder)
+          AND expires_at > clock_timestamp()
           AND org_id = ${record.orgId}::uuid
           AND revoked_at IS NULL AND replaced_at IS NULL AND reuse_detected_at IS NULL
         RETURNING id
@@ -552,7 +574,7 @@ export class AuthService {
     if (rotated !== 1) {
       // A separate statement sees the winner's committed replacement, so a
       // concurrent replay revokes the whole family, including that replacement.
-      await this.revokeSessionFamily(sessionId, "refresh_reuse_detected", true);
+      await this.revokeSessionFamily(record.userId, sessionId, "refresh_reuse_detected", true);
       throw new AppError(401, "Refresh token reuse detected", "refresh_reused");
     }
 
@@ -563,7 +585,7 @@ export class AuthService {
     const tokenHash = hashToken(refreshToken);
     const record = await this.prisma.refreshToken.findUnique({ where: { tokenHash } });
     if (!record) return;
-    await this.revokeSessionFamily(record.sessionId ?? record.id, "logout");
+    await this.revokeSessionFamily(record.userId, record.sessionId ?? record.id, "logout");
   }
 
   async assertSessionActive(sessionId: string | undefined, userId: string, orgId: string) {
@@ -583,27 +605,24 @@ export class AuthService {
       throw new AppError(401, "Session has been revoked", "session_revoked");
     }
     if (active.lastUsedAt.getTime() < Date.now() - 5 * 60 * 1000) {
-      await this.prisma.refreshToken.updateMany({
-        where: { sessionId, userId, orgId, revokedAt: null, reuseDetectedAt: null },
-        data: { lastUsedAt: new Date() }
-      });
+      await this.touchSession(sessionId, userId, orgId);
+      await this.loadSessionContext(sessionId, userId, orgId, false);
     }
   }
 
-  async authorizeSessionContext(sessionId: string, userId: string, orgId: string) {
-    const key = `${sessionId}:${userId}:${orgId}`;
-    const pending = this.sessionContextRequests.get(key);
-    if (pending) return pending;
-    const request = this.loadSessionContext(sessionId, userId, orgId);
-    this.sessionContextRequests.set(key, request);
-    const cleanup = () => {
-      if (this.sessionContextRequests.get(key) === request) this.sessionContextRequests.delete(key);
-    };
-    void request.then(cleanup, cleanup);
-    return request;
+  private async touchSession(sessionId: string, userId: string, orgId: string) {
+    await this.prisma.refreshToken.updateMany({
+      where: { sessionId, userId, orgId, revokedAt: null, replacedAt: null, reuseDetectedAt: null, expiresAt: { gt: new Date() } },
+      data: { lastUsedAt: new Date() }
+    });
   }
 
-  private async loadSessionContext(sessionId: string, userId: string, orgId: string): Promise<AuthorizedSessionContext> {
+  async authorizeSessionContext(sessionId: string, userId: string, orgId: string) {
+    // Never share a snapshot with an independently arriving request.
+    return this.loadSessionContext(sessionId, userId, orgId, true);
+  }
+
+  private async loadSessionContext(sessionId: string, userId: string, orgId: string, touch: boolean): Promise<AuthorizedSessionContext> {
     // Nested Prisma reads issue several serial SELECTs. Keep this hot-path
     // authorization fresh while fetching the exact same context in one round trip.
     const [active] = await this.prisma.$queryRaw<Array<{
@@ -635,17 +654,16 @@ export class AuthService {
       LEFT JOIN organizations o ON o.id = m.organization_id
       WHERE r.session_id = ${sessionId}::uuid AND r.user_id = ${userId}::uuid
         AND r.org_id = ${orgId}::uuid AND r.revoked_at IS NULL
-        AND r.reuse_detected_at IS NULL AND r.expires_at > ${new Date()}
+        AND r.replaced_at IS NULL AND r.reuse_detected_at IS NULL AND r.expires_at > clock_timestamp()
       LIMIT 1
     `);
     const membership = active?.user.organizationMemberships[0];
     if (!active) throw new AppError(401, "Session has been revoked", "session_revoked");
     if (!membership) throw new AppError(401, "Active organization membership required", "auth_membership_inactive");
-    if (active.lastUsedAt.getTime() < Date.now() - 5 * 60 * 1000) {
-      await this.prisma.refreshToken.updateMany({
-        where: { sessionId, userId, orgId, revokedAt: null, reuseDetectedAt: null },
-        data: { lastUsedAt: new Date() }
-      });
+    if (touch && active.lastUsedAt.getTime() < Date.now() - 5 * 60 * 1000) {
+      await this.touchSession(sessionId, userId, orgId);
+      // The write can wait behind a workspace switch or role change.
+      return this.loadSessionContext(sessionId, userId, orgId, false);
     }
     return {
       organizationMembershipId: membership.id,
@@ -727,17 +745,32 @@ export class AuthService {
     if (!user.emailVerifiedAt) throw new AppError(403, "Verify your email before changing your password", "email_verification_required");
     if (await verifyPassword(input.newPassword, user.passwordHash)) throw new AppError(400, "New password must be different", "password_unchanged");
     const passwordHash = await hashPassword(input.newPassword, this.env.PASSWORD_HASH_COST);
-    const now = new Date();
     await this.prisma.$transaction(async (tx) => {
+      const [valid] = await tx.$queryRaw<{ id: string }[]>`
+        SELECT id FROM public.users WHERE id = ${user.id}::uuid AND is_active
+          AND email_verified_at IS NOT NULL AND password_hash = ${user.passwordHash}
+        FOR NO KEY UPDATE`;
+      if (!valid) throw new AppError(401, "Current password is incorrect", "current_password_invalid");
+      const [active] = await tx.$queryRaw<{ id: string }[]>`
+        SELECT id FROM public.organization_memberships WHERE user_id = ${user.id}::uuid
+          AND organization_id = ${input.orgId}::uuid AND is_active FOR SHARE`;
+      if (!active) throw new AppError(401, "Active organization membership required", "auth_membership_inactive");
+      const check = await lockAccountSession(tx, user.id, input.orgId);
+      const now = new Date();
       await tx.user.update({ where: { id: user.id }, data: { passwordHash } });
       await tx.refreshToken.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: now, revokeReason: "password_changed" } });
       await this.auditService.recordWithClient(tx, { orgId: input.orgId, actorUserId: user.id, eventType: "password_changed", entityType: "user", entityId: user.id, payload: { allSessionsRevoked: true } });
-    });
+      check?.();
+    }, { isolationLevel: "ReadCommitted" });
     return { changed: true, sessionsRevoked: true };
   }
 
   async getMe(userId: string, orgId: string) {
-    const membership = await this.prisma.organizationMembership.findUnique({
+    return this.readProfile(this.prisma, userId, orgId);
+  }
+
+  private async readProfile(db: Pick<PrismaClient, "organizationMembership">, userId: string, orgId: string) {
+    const membership = await db.organizationMembership.findUnique({
       where: { organizationId_userId: { organizationId: orgId, userId } },
       select: {
         globalRole: true,
@@ -783,12 +816,17 @@ export class AuthService {
     currentOrgId: string;
     targetOrgId: string;
     projectId: string;
+    expectedGrant?: { role: ProjectRole; canApproveTruthChanges: boolean };
     sessionId?: string;
     requestMetadata?: SessionRequestMetadata;
   }) {
     if (!input.sessionId) {
       throw new AppError(409, "This session cannot switch workspaces; sign in again", "session_context_unavailable");
     }
+    const identity = currentAuthenticatedRequest();
+    const unavailable = () => new AppError(403, "Workspace access is no longer available", "workspace_access_forbidden");
+    if (identity && (identity.userId !== input.userId || identity.orgId !== input.currentOrgId ||
+        identity.sessionId !== input.sessionId)) throw unavailable();
     const [source, membership, projectMember] = await Promise.all([
       this.prisma.refreshToken.findFirst({
         where: {
@@ -796,6 +834,7 @@ export class AuthService {
           userId: input.userId,
           orgId: input.currentOrgId,
           revokedAt: null,
+          replacedAt: null,
           reuseDetectedAt: null,
           expiresAt: { gt: new Date() }
         },
@@ -809,27 +848,63 @@ export class AuthService {
           isActive: true,
           project: { orgId: input.targetOrgId, status: "active" }
         },
-        select: { id: true, projectRole: true }
+        select: { id: true, projectRole: true, canApproveTruthChanges: true }
       })
     ]);
-    if (!source || !membership || !projectMember) {
-      throw new AppError(403, "Workspace access is no longer available", "workspace_access_forbidden");
-    }
+    if (!source || !membership || !projectMember ||
+        (membership.workspaceRoleDefault === "client" && projectMember.projectRole !== "client")) throw unavailable();
+    const canApprove = projectMember.projectRole === "manager" ||
+      (projectMember.projectRole === "dev" && projectMember.canApproveTruthChanges);
+    if (input.expectedGrant && (input.expectedGrant.role !== projectMember.projectRole ||
+        input.expectedGrant.canApproveTruthChanges !== canApprove)) throw unavailable();
 
-    const tokens = this.buildTokenPair({
-      userId: input.userId,
-      orgId: input.targetOrgId,
-      workspaceRoleDefault: membership.workspaceRoleDefault,
-      globalRole: membership.globalRole,
-      sessionId: input.sessionId
-    });
-    const now = new Date();
+    const sessionId = input.sessionId;
     const metadata = this.resolveSessionMetadata(input.requestMetadata, source.clientType as SessionMode, source);
-    await this.prisma.$transaction(async (tx) => {
+    return this.prisma.$transaction(async tx => {
+      // Wait for audit storage before claiming the old session. Logout or a
+      // role change during that wait must win, and a failed claim rolls back
+      // the event together with every other effect of this switch.
+      await this.auditService.recordWithClient(tx, {
+        orgId: input.targetOrgId,
+        projectId: input.projectId,
+        actorUserId: input.userId,
+        eventType: "workspace.switched",
+        entityType: "project",
+        entityId: input.projectId,
+        payload: {
+          organizationChanged: input.currentOrgId !== input.targetOrgId,
+          persistedSessionContext: true,
+          projectRole: projectMember.projectRole
+        }
+      });
+
+      const originalMembership = identity?.organizationMembershipId ?? null;
+      const [grant] = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT pm.id FROM projects p
+        JOIN project_members pm ON pm.project_id = p.id
+        JOIN users u ON u.id = pm.user_id
+        JOIN organization_memberships target ON target.organization_id = p.org_id AND target.user_id = u.id
+        JOIN organization_memberships origin ON origin.organization_id = ${input.currentOrgId}::uuid AND origin.user_id = u.id
+        WHERE p.id = ${input.projectId}::uuid AND p.org_id = ${input.targetOrgId}::uuid AND p.status = 'active'
+          AND u.id = ${input.userId}::uuid AND u.is_active AND origin.is_active AND target.is_active AND pm.is_active
+          AND (${originalMembership}::uuid IS NULL OR origin.id = ${originalMembership}::uuid)
+          AND target.id = ${membership.id}::uuid AND target.global_role::text = ${membership.globalRole}
+          AND target.workspace_role_default::text = ${membership.workspaceRoleDefault}
+          AND pm.id = ${projectMember.id}::uuid AND pm.project_role::text = ${projectMember.projectRole}
+          AND pm.can_approve_truth_changes = ${projectMember.canApproveTruthChanges}
+          AND (pm.project_role = 'client' OR target.workspace_role_default <> 'client')
+        FOR SHARE OF p, pm, u, origin, target`;
+      if (!grant) throw unavailable();
+
+      const user = await this.readProfile(tx, input.userId, input.targetOrgId);
+      const now = new Date();
       const claimed = await tx.refreshToken.updateMany({
         where: {
           id: source.id,
-          sessionId: input.sessionId,
+          orgId: input.currentOrgId,
+          expiresAt: { gt: now },
+          replacedAt: null,
+          sessionId,
           userId: input.userId,
           revokedAt: null,
           reuseDetectedAt: null
@@ -841,19 +916,26 @@ export class AuthService {
       }
       await tx.refreshToken.updateMany({
         where: {
-          sessionId: input.sessionId,
+          sessionId,
           userId: input.userId,
           revokedAt: null,
           reuseDetectedAt: null
         },
         data: { revokedAt: now, replacedAt: now, revokeReason: "workspace_switched" }
       });
+      const tokens = this.buildTokenPair({
+        userId: input.userId,
+        orgId: input.targetOrgId,
+        workspaceRoleDefault: membership.workspaceRoleDefault,
+        globalRole: membership.globalRole,
+        sessionId
+      });
       await tx.refreshToken.create({
         data: {
           id: tokens.refreshTokenId,
           userId: input.userId,
           orgId: input.targetOrgId,
-          sessionId: input.sessionId,
+          sessionId,
           parentTokenId: source.id,
           clientType: source.clientType,
           activeProjectId: input.projectId,
@@ -863,33 +945,22 @@ export class AuthService {
           expiresAt: tokens.refreshExpiresAt
         }
       });
-      await this.auditService.recordWithClient(tx, {
-        orgId: input.targetOrgId,
-        projectId: input.projectId,
-        actorUserId: input.userId,
-        eventType: "workspace.switched",
-        entityType: "project",
-        entityId: input.projectId,
-        payload: {
-          previousOrganizationId: input.currentOrgId,
-          organizationChanged: input.currentOrgId !== input.targetOrgId,
-          persistedSessionContext: true,
-          projectRole: projectMember.projectRole
-        }
-      });
-    });
-
-    const user = await this.getMe(input.userId, input.targetOrgId);
-    return {
-      accessToken: tokens.accessToken,
-      refreshToken: tokens.refreshToken,
-      clientType: source.clientType as SessionMode,
-      user,
-      projectRole: projectMember.projectRole
-    };
+      if (!(source.expiresAt.getTime() > Date.now()) ||
+          (identity?.accessExpiresAt !== undefined && !(identity.accessExpiresAt * 1000 > Date.now()))) {
+        throw new AppError(401, "Session has expired", "session_revoked");
+      }
+      return {
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        clientType: source.clientType as SessionMode,
+        user,
+        projectRole: projectMember.projectRole
+      };
+    }, { isolationLevel: "ReadCommitted" });
   }
 
   private async issueTokens(
+    tx: Prisma.TransactionClient,
     user: JwtUser,
     clientType: SessionMode,
     requestMetadata?: SessionRequestMetadata,
@@ -897,7 +968,7 @@ export class AuthService {
   ) {
     const tokens = this.buildTokenPair({ ...user, sessionId: randomUUID() });
     const metadata = this.resolveSessionMetadata(requestMetadata, clientType);
-    await this.prisma.refreshToken.create({
+    await tx.refreshToken.create({
       data: {
         id: tokens.refreshTokenId,
         userId: user.userId,
@@ -934,9 +1005,9 @@ export class AuthService {
     };
   }
 
-  private async revokeSessionFamily(sessionId: string, reason: string, reuseDetected = false) {
+  private async revokeSessionFamily(userId: string, sessionId: string, reason: string, reuseDetected = false) {
     const now = new Date();
-    await this.prisma.refreshToken.updateMany({
+    await revokeSessionRows(this.prisma, userId, {
       where: { sessionId },
       data: {
         revokedAt: now,
@@ -946,8 +1017,8 @@ export class AuthService {
     });
   }
 
-  private async findActiveOrganizationMembership(organizationId: string, userId: string) {
-    const membership = await this.prisma.organizationMembership.findUnique({
+  private async findActiveOrganizationMembership(organizationId: string, userId: string, db: Prisma.TransactionClient = this.prisma) {
+    const membership = await db.organizationMembership.findUnique({
       where: {
         organizationId_userId: { organizationId, userId }
       }
@@ -1007,20 +1078,6 @@ function workspaceRoleForProjectRole(role: ProjectRole): WorkspaceRoleDefault {
   if (role === "manager") return "manager";
   if (role === "client") return "client";
   return "dev";
-}
-
-const WORKSPACE_ROLE_RANK: Record<WorkspaceRoleDefault, number> = {
-  client: 0,
-  dev: 1,
-  manager: 2
-};
-
-function strongerWorkspaceRole(
-  current: WorkspaceRoleDefault | undefined,
-  invited: WorkspaceRoleDefault
-): WorkspaceRoleDefault {
-  if (!current) return invited;
-  return WORKSPACE_ROLE_RANK[current] >= WORKSPACE_ROLE_RANK[invited] ? current : invited;
 }
 
 function isNormalizedEmailConflict(error: unknown) {

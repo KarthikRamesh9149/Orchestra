@@ -1,7 +1,8 @@
 import { lazy, Suspense, type ReactNode } from "react";
-import { Navigate, Outlet, Route, Routes, useLocation, useParams } from "react-router-dom";
+import { Link, Navigate, Outlet, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { useAuth } from "./context/AuthContext";
 import { useChatStore } from "./store/chatStore";
+import { useWorkspaceStore } from "./store/workspaceStore";
 import {isDesktop} from './lib/desktop';
 import {SharedServerBanner} from './components/shell/SharedServerBanner';
 const DesktopOnboardingPage=lazy(()=>import('./pages/DesktopOnboardingPage').then(module=>({default:module.DesktopOnboardingPage})));
@@ -73,15 +74,27 @@ function ClientWorkspaceRoute() {
   return <Outlet />;
 }
 
-function LegacyDocRedirect() {
-  const { docId = "1" } = useParams();
-  return <Navigate to={`/memory/docs/${docId}/view`} replace />;
+// Keep the original path, query and fragment intact. The reader validates
+// the document and each locator, including duplicate or malformed values.
+function ProjectDocument() {
+  const { projectId } = useParams();
+  const { activeProject, workspaceBusy } = useAuth();
+  const selected = useWorkspaceStore(state => state.activeProjectId);
+  if (workspaceBusy) return <RouteFallback />;
+  if (!projectId || projectId !== activeProject?.id || projectId !== selected) {
+    return <div className="p-6">
+      <p role="alert">This source belongs to another workspace. Select the matching workspace and reopen the link.</p>
+      <Link className="desk-link mt-4" to="/workspaces">Choose a workspace</Link>
+    </div>;
+  }
+  return <Deferred><LiveDocViewerPage /></Deferred>;
 }
 
 function SocratesRedirect() {
   const { search } = useLocation();
   const activeId = useChatStore((state) => state.activeId);
-  return <Navigate to={{ pathname: activeId ? `/chat/${activeId}` : "/chat", search }} replace />;
+  const prefill = new URLSearchParams(search).has("prefill");
+  return <Navigate to={{ pathname: activeId && !prefill ? `/chat/${activeId}` : "/chat", search }} replace />;
 }
 
 export default function App() {
@@ -115,6 +128,7 @@ export default function App() {
 
           <Route path="/memory" element={<Deferred><MemoryTimelinePage /></Deferred>} />
           <Route path="/memory/" element={<Deferred><MemoryTimelinePage /></Deferred>} />
+          <Route path="/projects/:projectId/docs/:docId/view" element={<ProjectDocument />} />
           <Route path="/memory/docs/:docId/view" element={<Deferred><LiveDocViewerPage /></Deferred>} />
           <Route path="/memory/docs/:docId/view/" element={<Deferred><LiveDocViewerPage /></Deferred>} />
           <Route path="/memory/context/:contextId" element={<Deferred><MemoryContextPage /></Deferred>} />
@@ -156,7 +170,6 @@ export default function App() {
       <Route path="/projects/:id" element={<Navigate to="/memory" replace />} />
       <Route path="/projects/:id/memory" element={<Navigate to="/memory" replace />} />
       <Route path="/projects/:id/connectors" element={<Navigate to="/settings" replace />} />
-      <Route path="/projects/:id/docs/:docId/view" element={<LegacyDocRedirect />} />
       <Route path="/projects/:id/*" element={<Navigate to="/memory" replace />} />
       <Route path="/requests" element={<Navigate to="/memory" replace />} />
       <Route path="*" element={<Navigate to="/workspaces" replace />} />

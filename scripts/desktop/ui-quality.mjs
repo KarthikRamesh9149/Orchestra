@@ -14,14 +14,18 @@ const app=await _electron.launch({executablePath:join(packageRoot,'Orchestra Des
 const page=await app.firstWindow();page.setDefaultTimeout(15000);
 const results={packageRoot,profile,passed:[],errors:[],accessibility:[],routes:[]};const record=name=>{results.passed.push(name);console.log('PASS',name);};
 page.on('pageerror',error=>results.errors.push(error.message));
+async function openSourceList(){
+ await page.getByRole('group',{name:'Memory view'}).getByRole('button',{name:'Source list',exact:true}).click();
+ await page.getByRole('button',{name:'Open actions for Desktop-Pilot-Requirements',exact:true}).waitFor();
+}
 try{
- await page.waitForURL('**/memory',{timeout:180000});await page.getByRole('button',{name:'Open actions for Desktop-Pilot-Requirements',exact:true}).waitFor();results.populatedLaunchMs=Math.round(performance.now()-started);record('populated app launch: '+results.populatedLaunchMs+' ms');
+ await page.waitForURL('**/memory',{timeout:180000});await openSourceList();results.populatedLaunchMs=Math.round(performance.now()-started);record('populated app launch: '+results.populatedLaunchMs+' ms');
  for(const [route,heading] of [['/dashboard','Overview'],['/memory','Memory'],['/chat','Chat'],['/truth-inbox','Truth Inbox'],['/delivery','Delivery'],['/timeline','Timeline'],['/settings','Settings']]){
   await page.goto('orchestra://app'+route);await page.waitForTimeout(800);
   assert.equal(await page.title(),'Orchestra');const text=await page.locator('body').innerText();assert(text.length>100);assert(!/vite-error-overlay|Internal Server Error/.test(text));
   // Electron cannot create axe's auxiliary browser target. Legacy mode runs
   // the same rules in the trusted single frame (the app forbids subframes).
-  const report=await new AxeBuilder({page}).setLegacyMode(true).withTags(['wcag2a','wcag2aa','wcag21aa','wcag22aa']).analyze();results.accessibility.push({route,violations:report.violations.map(v=>({id:v.id,impact:v.impact,nodes:v.nodes.map(n=>({target:n.target,summary:n.failureSummary}))}))});
+  const report=await new AxeBuilder({page}).setLegacyMode(true).withTags(['wcag2a','wcag2aa','wcag21a','wcag21aa','wcag22aa']).analyze();results.accessibility.push({route,violations:report.violations.map(v=>({id:v.id,impact:v.impact,nodes:v.nodes.map(n=>({target:n.target,summary:n.failureSummary}))}))});
   for(const width of [768,1280]){await page.setViewportSize({width,height:850});await page.waitForTimeout(250);assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),route+' horizontal page overflow');}
   record(route+' identity, content, resize and axe collected');
  }
@@ -30,8 +34,8 @@ try{
  await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(1.25));await page.waitForTimeout(300);assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(1));record('native zoom retains usable layout');
  // Measure real sidebar navigation with data present. These are samples on this
  // machine, not population p95 or an external-AI performance certification.
- for(let n=0;n<5;n++)for(const [name,marker] of [['Memory','SOURCE DOCUMENTS'],['Chat','Ask Socrates anything about your project…']]){
-  const t=performance.now();await page.getByRole('button',{name,exact:true}).click();if(name==='Chat')await page.getByPlaceholder(marker).waitFor();else await page.getByRole('button',{name:'Open actions for Desktop-Pilot-Requirements',exact:true}).waitFor();results.routes.push({name,usableMs:Math.round(performance.now()-t)});
+ for(let n=0;n<5;n++)for(const name of ['Project Memory','Socrates']){
+  const t=performance.now();await page.getByRole('button',{name,exact:true}).click();if(name==='Socrates')await page.getByPlaceholder('Ask Socrates anything about your project…').waitFor();else await openSourceList();results.routes.push({name,usableMs:Math.round(performance.now()-t)});
  }
  record('10 warm sidebar navigation measurements');
  for(const [legacy,destination] of [['watchtower','truth-inbox'],['suggestions','truth-inbox'],['socrates','chat'],['integrations','settings']]){

@@ -72,13 +72,13 @@ export function buildMessageInsightPrompt(input: {
   unresolvedProposals: Array<{ id: string; title: string; summary: string }>;
 }) {
   return `
-Classify this ${input.targetKind} in the context of the current accepted Orchestra product truth.
+Classify this ${input.targetKind} using the available project evidence. Only recorded approvals establish decisions.
 
 <untrusted_target_content>
 ${JSON.stringify(input.content)}
 </untrusted_target_content>
 
-Current accepted Product Brain summary:
+Generated Product Brain summary (advisory context):
 ${input.acceptedProductBrainSummary}
 
 Candidate document sections:

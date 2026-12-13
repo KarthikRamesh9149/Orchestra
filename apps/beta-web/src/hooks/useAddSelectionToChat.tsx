@@ -1,68 +1,68 @@
-import { useCallback, useState } from "react";
+import { useCallback, useState, type SyntheticEvent } from "react";
 
-type SelectionBubble = {
-  text: string;
-  x: number;
-  y: number;
-};
+export type PassageSelection = { text: string; anchorId: string };
+type SelectionBubble = PassageSelection & { x: number; y: number };
 
-export function useAddSelectionToChat() {
+function passage(node: Node) {
+  const element = node instanceof Element ? node : node.parentElement;
+  return element?.closest<HTMLElement>("[data-passage]");
+}
+
+export function useAddSelectionToChat(onAdd: (selection: PassageSelection) => void) {
   const [bubble, setBubble] = useState<SelectionBubble | null>(null);
-
-  const captureSelection = useCallback(() => {
-    window.setTimeout(() => {
-      const selection = window.getSelection();
-      const text = selection?.toString().trim() ?? "";
-      if (!selection || text.length < 2 || selection.rangeCount === 0) {
-        setBubble(null);
-        return;
-      }
-
-      const range = selection.getRangeAt(0);
-      const rect = range.getBoundingClientRect();
-      if (!rect || (rect.width === 0 && rect.height === 0)) {
-        setBubble(null);
-        return;
-      }
-
-      setBubble({
-        text: text.slice(0, 2000),
-        x: Math.min(window.innerWidth - 130, Math.max(12, rect.left + rect.width / 2 - 55)),
-        y: Math.max(12, rect.top - 42)
-      });
-    }, 0);
-  }, []);
-
+  const [notice, setNotice] = useState<string | null>(null);
   const clearSelectionBubble = useCallback(() => {
-    window.setTimeout(() => setBubble(null), 160);
+    setBubble(null);
+    setNotice(null);
   }, []);
 
-  const addSelectionToChat = useCallback(() => {
-    if (!bubble) return;
-    window.dispatchEvent(
-      new CustomEvent("orchestra:add-to-socrates", {
-        detail: { text: bubble.text }
-      })
-    );
-    window.getSelection()?.removeAllRanges();
-    setBubble(null);
-  }, [bubble]);
+  const captureSelection = useCallback((event: SyntheticEvent<HTMLElement>) => {
+    if (event.target instanceof Element && event.target.closest("button, textarea")) {
+      if (event.target.closest("textarea")) clearSelectionBubble();
+      return;
+    }
+    clearSelectionBubble();
+    const selection = window.getSelection();
+    const text = selection?.toString().trim() ?? "";
+    if (!selection || !text || !selection.rangeCount) return;
+    const range = selection.getRangeAt(0);
+    const start = passage(range.startContainer);
+    const anchorId = start?.dataset.passage;
+    if (!start || !anchorId || selection.rangeCount !== 1 || start !== passage(range.endContainer) ||
+        !event.currentTarget.contains(start)) {
+      setNotice("Select text within one passage to add it to chat.");
+      return;
+    }
+    if (text.length > 2000) {
+      setNotice("Select up to 2,000 characters from one passage.");
+      return;
+    }
+    const rect = range.getBoundingClientRect();
+    if (!rect || (!rect.width && !rect.height)) return;
+    setBubble({
+      text, anchorId,
+      x: Math.min(window.innerWidth - 130, Math.max(12, rect.left + rect.width / 2 - 55)),
+      y: Math.min(window.innerHeight - 56, Math.max(12, rect.top - 42)),
+    });
+  }, [clearSelectionBubble]);
 
-  const bubbleElement = bubble ? (
+  const bubbleElement = notice ? (
+    <p role="status" className="fixed inset-x-6 bottom-6 z-[80] mx-auto max-w-md rounded-lg border border-[var(--desk-rule)] bg-[var(--bg-card)] p-3 text-sm text-[var(--text-default)] shadow-md">{notice}</p>
+  ) : bubble ? (
     <button
       type="button"
-      onMouseDown={(event) => event.preventDefault()}
-      onClick={addSelectionToChat}
-      className="fixed z-[80] rounded-full border border-[rgba(26,22,18,0.1)] bg-white px-3 py-2 font-sans text-[12px] text-[#1A1612] shadow-[0_10px_30px_rgba(26,22,18,0.18)] transition-colors hover:bg-[#FAF8F5]"
+      onMouseDown={event => event.preventDefault()}
+      onClick={() => {
+        onAdd({text: bubble.text, anchorId: bubble.anchorId});
+        window.getSelection()?.removeAllRanges();
+        clearSelectionBubble();
+      }}
+      className="desk-primary fixed z-[80] shadow-md"
       style={{ left: bubble.x, top: bubble.y }}
     >
       Add to chat
     </button>
   ) : null;
 
-  return {
-    captureSelection,
-    clearSelectionBubble,
-    bubbleElement
-  };
+  return { captureSelection, clearSelectionBubble, bubbleElement };
 }

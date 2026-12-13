@@ -13,6 +13,18 @@ function LocationProbe() {
 }
 
 describe("[FIX-21] stable Timeline route", () => {
+  it("leaves source-only filters behind when moving to the decision log with the keyboard", async () => {
+    const user = userEvent.setup();
+    render(<MemoryRouter initialEntries={["/memory?view=sources&section=release.scope&revision=rev-1"]}>
+      <MemoryTimelinePage />
+      <LocationProbe />
+    </MemoryRouter>);
+    screen.getByRole("tab", { name: "memory" }).focus();
+    await user.keyboard("{ArrowRight}");
+    expect(screen.getByLabelText("Current route").textContent).toBe("/timeline");
+    expect(screen.getByRole("tab", { name: "timeline" })).toHaveFocus();
+  });
+
   it("loads Timeline directly and preserves its deep-link query across panel navigation", async () => {
     const user = userEvent.setup();
     render(

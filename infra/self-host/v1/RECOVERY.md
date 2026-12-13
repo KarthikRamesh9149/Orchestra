@@ -19,10 +19,18 @@ the server operator should have access. It never connects to managed Orchestra.
 - Schedule downtime. API, worker, web and TLS are stopped while the snapshot is
   taken and their previously running services are restarted afterward. Do not run
   other maintenance, one-off writers, or manually start services during this window.
-- The bounded v1 tool supports at most 128 MiB of decoded database/files/queue
-  content combined, 64 MB of private files, 10,000 files and 100,000 queue keys.
-  Larger installations need a separately qualified streaming backup tool. A size
-  failure is not a successful backup and never permits truncation.
+- The v1 archive holds up to 128 MiB of decoded database, files and queue
+  content combined. Each object must fit the 100 MiB storage limit. Up to
+  10,000 files and 100,000 queue keys are supported. The encoded file and
+  queue snapshot, including names and metadata, must fit 180 MiB. The
+  complete plaintext archive must fit 256 MiB. A project transfer can carry
+  64 MiB of originals. All existing files and quarantined data count too.
+- Allow time for two database dumps. The first measures the live dump, file
+  sizes, file count and Redis contents while services remain available. An
+  unsuccessful preflight leaves the services running. The tool repeats all
+  checks after stopping writers. Growth between checks can still cause a
+  refusal. Confirm the services restarted before retrying. A failed capture
+  does not produce a usable backup. Never truncate data to meet a limit.
 
 The tool creates `.recovery.lock` in the private configuration directory to reject
 overlapping invocations. A forced process kill can leave that lock behind. Check
@@ -55,11 +63,43 @@ validated transfer namespace that are absent from document and attachment file
 references qualify. **The encrypted backup is completed first.** Referenced files
 and unrelated files stay untouched. No files are deleted.
 
-Candidates move into the private `transfer-quarantine` directory. Its manifest
-records original keys before moves begin, so an interrupted move remains
-recoverable. Quarantine does not reclaim disk space. Recover from the preceding
-backup into an isolated stack if investigation requires the original files; do
-not blindly move quarantined files into a running server.
+The tool reopens the synced encrypted archive and checks it byte for byte.
+While writers are still stopped it checks database references, then verifies
+the current file contents against that copy. Each qualifying file moves to
+`transfer-quarantine/<operation-id>/<original-key>`. The path retains its
+original name even if the operation is interrupted. Earlier quarantine
+manifests are preserved. No extra manifest is needed for new moves. If a
+move would put the next snapshot over its limit, the originals stay in place.
+Quarantine does not reclaim disk space. Use the preceding archive in an
+isolated restore if investigation requires the original files. Never move
+quarantined files into a running server.
+
+## Larger installations
+
+For a workspace outside these limits, keep the original data and involve
+the infrastructure operator. Qualify a cold volume recovery on an isolated
+copy before scheduling a production cutover. This is a separate procedure
+from the bounded archive command, and requires a storage platform with a
+verified full-volume backup and restore facility.
+
+1. Record the exact Compose project, image digests, PostgreSQL major version,
+   Redis version, configuration and volume identities. Reserve secure
+   capacity for the complete volumes, a verified external backup and a
+   fresh isolated restore. Keep credentials in separate protected storage.
+2. During an approved maintenance window stop application writers and other
+   maintenance processes, then cleanly stop PostgreSQL and Redis. Confirm all
+   writers have exited. Preserve the complete `shared-postgres`,
+   `shared-redis` and `shared-files` volumes together at that point in time,
+   including database logs, Redis persistence and quarantine. Use encrypted
+   storage snapshots or a qualified streaming volume backup preserving file
+   ownership, permissions and all bytes. Verify the external copies and their
+   checksums before resuming the source. Keep the source intact.
+3. Restore all three volumes into a fresh, network-isolated stack with the
+   recorded versions and protected configuration. Verify database startup,
+   queue persistence, exact original hashes, decisions and access boundaries.
+   Keep any copy with the same server identity out of the production network.
+   Only a verified restore can qualify that backup method. No automatic
+   streaming restore or cross-version volume conversion is provided here.
 
 ## Restore into a new isolated project
 

@@ -1,4 +1,9 @@
-import type { PrismaClient } from "@prisma/client";
+import { workerErrorCode } from "../../lib/jobs/worker-errors.js";
+import { withAiDispatch } from "../../lib/ai/dispatch.js";
+import { withCommittedWorkerRead } from "../../lib/jobs/committed-read.js";
+import { canReadCommunicationMessage, readableCommunicationSelect } from "../../lib/retrieval/source-access.js";
+import { lineageDigest } from "../../lib/retrieval/lineage-digest.js";
+import type { Prisma, PrismaClient } from "@prisma/client";
 import type { AppEnv } from "../../config/env.js";
 import { AppError } from "../../app/errors.js";
 import type { EmbeddingProvider } from "../../lib/ai/provider.js";
@@ -9,6 +14,51 @@ import { JobNames, type JobDispatcher } from "../../lib/jobs/types.js";
 import { chunkText } from "../../lib/retrieval/chunking.js";
 import { AuditService } from "../audit/service.js";
 
+type Db = Prisma.TransactionClient;
+type IndexJob = { messageId: string; sourceBodyHash?: string; idempotencyKey?: string };
+const skip = (skippedReason: string) => ({ indexed: false, chunkCount: 0, skippedReason });
+
+function loadSource(db: Db, id: string) {
+  return db.communicationMessage.findUnique({
+    where: { id },
+    include: {
+      thread: true,
+      connector: readableCommunicationSelect.connector,
+      attachments: { select: { filename: true, projectId: true, connectorId: true, provider: true }, orderBy: { id: "asc" } },
+      project: { select: { orgId: true, status: true } }
+    }
+  });
+}
+
+type Source = NonNullable<Awaited<ReturnType<typeof loadSource>>>;
+
+function eligible(message: Source) {
+  return message.project.status === "active" && canReadCommunicationMessage(message) &&
+    message.attachments.every(row => row.projectId === message.projectId && row.connectorId === message.connectorId &&
+      row.provider === message.provider) &&
+    message.bodyHash === stableBodyHash(message.bodyText, message.bodyHtml);
+}
+
+// Seal everything sent to the embedding provider, including attribution,
+// attachment names and Fireflies segments that can change without a body edit.
+function signature(message: Source) {
+  return lineageDigest({
+    ...buildProviderChunkMetadata(message), orgId: message.project.orgId, projectId: message.projectId, bodyHash: message.bodyHash,
+    senderLabel: message.senderLabel, senderEmail: message.senderEmail,
+    subject: message.thread.subject, participants: message.thread.participantsJson,
+    filenames: message.attachments.map(row => row.filename),
+    segments: message.provider === "fireflies_ai" ? extractFirefliesSegments(message.rawMetadataJson) : [],
+    metadata: extractSafeProviderEvidenceMetadata(message.rawMetadataJson)
+  });
+}
+
+function stillCurrent(db: Db, id: string, original: string) {
+  return withCommittedWorkerRead(db, async fresh => {
+    const row = await loadSource(fresh, id);
+    return !!row && eligible(row) && signature(row) === original;
+  });
+}
+
 export class MessageIndexingService {
   constructor(
     private readonly prisma: PrismaClient,
@@ -18,7 +68,7 @@ export class MessageIndexingService {
     private readonly env?: Pick<AppEnv, "BETA_COMMUNICATION_CHANGE_DETECTION_ENABLED" | "BETA_COMMUNICATION_AUTO_CLASSIFY_ENABLED">
   ) {}
 
-  async runIndexJob(input: { messageId: string; idempotencyKey?: string }) {
+  async runIndexJob(input: IndexJob) {
     if (input.idempotencyKey) {
       await this.prisma.jobRun.upsert({
         where: { idempotencyKey: input.idempotencyKey },
@@ -41,7 +91,7 @@ export class MessageIndexingService {
     }
 
     try {
-      const result = await this.indexCommunicationMessage(input.messageId);
+      const result = await this.indexCommunicationMessage(input.messageId, input);
       if (input.idempotencyKey) {
         await this.prisma.jobRun.update({
           where: { idempotencyKey: input.idempotencyKey },
@@ -60,7 +110,7 @@ export class MessageIndexingService {
           data: {
             status: "failed",
             finishedAt: new Date(),
-            lastError: error instanceof Error ? error.message : "Unknown communication indexing error"
+            lastError: workerErrorCode(error)
           }
         });
       }
@@ -68,36 +118,22 @@ export class MessageIndexingService {
     }
   }
 
-  async indexCommunicationMessage(messageId: string) {
-    const message = await this.prisma.communicationMessage.findUnique({
-      where: { id: messageId },
-      include: {
-        thread: true,
-        connector: true,
-        attachments: true,
-        project: true
-      }
-    });
-
-    if (!message) {
-      throw new AppError(404, "Communication message not found", "communication_message_not_found");
-    }
-
+  async indexCommunicationMessage(messageId: string, job?: IndexJob) {
+    const message = await loadSource(this.prisma, messageId);
+    if (!message) return skip("source_unavailable");
     if (message.isDeletedByProvider) {
+      // A delayed cleanup must never delete a newer, restored version.
       await this.prisma.communicationMessageChunk.deleteMany({
-        where: { messageId }
+        where: { messageId, message: { isDeletedByProvider: true } }
       });
-      return { indexed: false, chunkCount: 0, skippedReason: "provider_deleted" };
+      return skip("provider_deleted");
     }
-
-    const expectedBodyHash = stableBodyHash(message.bodyText, message.bodyHtml);
-    if (message.bodyHash !== expectedBodyHash) {
-      await this.prisma.communicationMessage.update({
-        where: { id: message.id },
-        data: { bodyHash: expectedBodyHash }
-      });
-    }
-
+    if (!eligible(message)) return skip("source_unavailable");
+    const expectedBodyHash = message.bodyHash;
+    if (job && ((!job.idempotencyKey && !job.sourceBodyHash) ||
+      (job.idempotencyKey && job.idempotencyKey !== jobKeys.indexCommunicationMessage(messageId, expectedBodyHash)) ||
+      (job.sourceBodyHash && job.sourceBodyHash !== expectedBodyHash))) return skip("source_changed");
+    const contentSignature = signature(message);
     const existingChunks = await this.prisma.communicationMessageChunk.findMany({
       where: { messageId },
       orderBy: { chunkIndex: "asc" }
@@ -107,15 +143,6 @@ export class MessageIndexingService {
     const attachmentNames = message.attachments
       .map((attachment) => attachment.filename)
       .filter((value): value is string => Boolean(value && value.trim().length > 0));
-    const contextualBody = buildMessageContextualContent({
-      provider: message.provider,
-      senderLabel: message.senderLabel,
-      senderEmail: message.senderEmail,
-      sentAt: message.sentAt,
-      bodyText: message.bodyText,
-      thread: message.thread,
-      attachmentNames
-    });
     const lexicalContent = buildMessageLexicalContent({
       bodyText: message.bodyText,
       senderLabel: message.senderLabel,
@@ -123,28 +150,6 @@ export class MessageIndexingService {
       subject: message.thread.subject,
       attachmentNames
     });
-    // Hash source inputs, never previous index output (which contains this hash).
-    const contentSignature = stableBodyHash(contextualBody, JSON.stringify({
-      bodyHtml: message.bodyHtml, firefliesSegments,
-      metadata: extractSafeProviderEvidenceMetadata(message.rawMetadataJson)
-    }));
-
-    const existingSignature = existingChunks[0]?.metadataJson;
-    if (
-      existingChunks.length > 0 &&
-      typeof existingSignature === "object" &&
-      existingSignature !== null &&
-      "contentSignature" in existingSignature &&
-      (existingSignature as { contentSignature?: unknown }).contentSignature === contentSignature &&
-      (this.embeddingProvider.unavailable || (existingSignature as {semanticIndexed?:unknown}).semanticIndexed !== false)
-    ) {
-      return { indexed: false, chunkCount: existingChunks.length };
-    }
-
-    await this.prisma.communicationMessageChunk.deleteMany({
-      where: { messageId }
-    });
-
     const chunks =
       firefliesSegments.length > 0
         ? firefliesSegments.map((segment, index) => ({
@@ -179,7 +184,16 @@ export class MessageIndexingService {
             }
           }));
 
-    let indexedCount = 0;
+    if (existingChunks.length && existingChunks.length === chunks.length && existingChunks.every((row, index) => {
+      const metadata = row.metadataJson as {sourceBodyHash?: unknown; contentSignature?: unknown; semanticIndexed?: unknown} | null;
+      return row.chunkIndex === index && row.content === chunks[index]?.content &&
+        metadata?.sourceBodyHash === expectedBodyHash && metadata.contentSignature === contentSignature &&
+        (this.embeddingProvider.unavailable || metadata.semanticIndexed === true);
+    })) return { indexed: false, chunkCount: existingChunks.length };
+
+    // Keep the complete previous index intact if a provider fails. Do not hold
+    // source locks during an external request or publish an incomplete batch.
+    const prepared: Array<{chunk: typeof chunks[number]; chunkContext: string; embedding?: number[]}> = [];
     for (const chunk of chunks) {
       const firefliesMetadata = "metadata" in chunk ? (chunk.metadata as Record<string, unknown>) : null;
       const chunkContext =
@@ -203,34 +217,51 @@ export class MessageIndexingService {
       // indexing. Never substitute mock vectors or claim semantic completion.
       let embedding: number[] | undefined;
       if (!this.embeddingProvider.unavailable) {
-        try { embedding = await this.embeddingProvider.embedText(chunkContext); }
-        catch (error) {
+        if (!await stillCurrent(this.prisma, messageId, contentSignature)) return skip("source_changed");
+        try {
+          embedding = await withAiDispatch(async () => {
+            if (!await stillCurrent(this.prisma, messageId, contentSignature)) {
+              throw new AppError(409, "The message changed before indexing.", "source_access_changed");
+            }
+          }, () =>
+            this.embeddingProvider.embedText(chunkContext));
+        } catch (error) {
+          if (error instanceof AppError && error.code === "source_access_changed") return skip("source_changed");
           if (!(error instanceof AppError) || !['ai_request_budget_exceeded', 'embedding_not_configured'].includes(error.code)) throw error;
         }
       }
-      const created = await this.prisma.communicationMessageChunk.create({
-        data: {
-          messageId: message.id,
-          threadId: message.threadId,
-          projectId: message.projectId,
-          connectorId: message.connectorId,
-          provider: message.provider,
-          chunkIndex: chunk.chunkIndex,
-          content: chunk.content,
-          contextualContent: chunkContext,
-          lexicalContent,
-          tokenCount: chunk.tokenCount,
-          metadataJson: { ...chunk.metadata, semanticIndexed: !!embedding }
-        }
-      });
-
-      if(embedding)await this.prisma.$executeRawUnsafe(
-        "UPDATE communication_message_chunks SET embedding = CAST($1 AS extensions.vector) WHERE id = CAST($2 AS uuid)",
-        `[${embedding.join(",")}]`,
-        created.id
-      );
-      indexedCount += 1;
+      prepared.push({chunk, chunkContext, embedding});
     }
+
+    if (!await stillCurrent(this.prisma, messageId, contentSignature)) return skip("source_changed");
+    const published = await this.prisma.$transaction(async tx => {
+      // Lock in ingestion order only for the publication step. Connector and
+      // thread changes must complete before this check or wait until commit.
+      await tx.$queryRaw`SELECT id FROM projects WHERE id=${message.projectId}::uuid FOR SHARE`;
+      await tx.$queryRaw`SELECT id FROM communication_connectors WHERE id=${message.connectorId}::uuid FOR SHARE`;
+      await tx.$queryRaw`SELECT id FROM communication_threads WHERE id=${message.threadId}::uuid FOR SHARE`;
+      await tx.$queryRaw`SELECT id FROM communication_messages WHERE id=${message.id}::uuid FOR UPDATE`;
+      if (!await stillCurrent(tx, messageId, contentSignature)) return false;
+      await tx.communicationMessageChunk.deleteMany({ where: { messageId } });
+      for (const {chunk, chunkContext, embedding} of prepared) {
+        const created = await tx.communicationMessageChunk.create({
+          data: {
+            messageId, threadId: message.threadId, projectId: message.projectId,
+            connectorId: message.connectorId, provider: message.provider,
+            chunkIndex: chunk.chunkIndex, content: chunk.content, contextualContent: chunkContext,
+            lexicalContent, tokenCount: chunk.tokenCount,
+            metadataJson: { ...chunk.metadata, sourceBodyHash: expectedBodyHash, semanticIndexed: !!embedding }
+          }
+        });
+        if (embedding) await tx.$executeRawUnsafe(
+          "UPDATE communication_message_chunks SET embedding = CAST($1 AS extensions.vector) WHERE id = CAST($2 AS uuid)",
+          `[${embedding.join(",")}]`, created.id
+        );
+      }
+      return true;
+    }, { timeout: 30000 });
+    if (!published) return skip("source_changed");
+    const indexedCount = prepared.length;
 
     await this.auditService.record({
       orgId: message.project.orgId,

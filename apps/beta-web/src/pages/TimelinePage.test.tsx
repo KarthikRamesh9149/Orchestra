@@ -67,10 +67,70 @@ describe("[FIX-21] Timeline authoritative interactions", () => {
     mocks.getProjectTimeline.mockResolvedValue([providerEvent, driveEvent]);
   });
 
+  it.each([
+    ["event=event-id","project_event",{eventId:"event-id"}],
+    ["decision=decision-id","decision_record",{decisionRecordId:"decision-id"}],
+  ] as const)("focuses the exact server target for %s even for an atomic timeline item", async (query, targetType, targetRef) => {
+    mocks.getProjectTimeline.mockResolvedValue([{...providerEvent, id:"manual:row",tier:"atomic",openTarget:{targetType,targetRef}}]);
+    render(<MemoryRouter initialEntries={["/timeline?" + query]}><TimelinePage /></MemoryRouter>);
+    await screen.findByText("Release task");
+    await waitFor(() => expect(document.getElementById("event-manual:row")).toHaveFocus());
+  });
+
+  it("never highlights a different decision when the requested id is absent", async () => {
+    mocks.getProjectTimeline.mockResolvedValue([{...providerEvent, openTarget:{targetType:"decision_record",targetRef:{decisionRecordId:"other"}}}]);
+    render(<MemoryRouter initialEntries={["/timeline?decision=missing"]}><TimelinePage /></MemoryRouter>);
+    await waitFor(() => expect(screen.getByText(/linked decision is unavailable/)).toHaveFocus());
+  });
+
+  it("supports keyboard selection, dismissal and Tab out of the source menu", async () => {
+    const user = userEvent.setup();
+    render(<MemoryRouter initialEntries={["/timeline?source=clickup"]}><TimelinePage /><LocationProbe />
+      <button type="button">End of page</button></MemoryRouter>);
+    await screen.findByText("Release task");
+    const trigger = screen.getByRole("button", {name:"ClickUp"});
+    trigger.focus();
+    await user.keyboard("{Enter}");
+    const selected = screen.getByRole("menuitemradio", {name:"ClickUp"});
+    const lastOption = () => {
+      const rows = screen.getAllByRole("menuitemradio");
+      return rows[rows.length - 1];
+    };
+    expect(selected).toHaveFocus();
+    expect(selected).toHaveAttribute("aria-checked","true");
+    expect(trigger).toHaveAttribute("aria-controls", screen.getByRole("menu").id);
+    await user.keyboard("{Home}");
+    expect(screen.getByRole("menuitemradio", {name:"All Sources"})).toHaveFocus();
+    await user.keyboard("{ArrowUp}");
+    expect(lastOption()).toHaveFocus();
+    await user.keyboard("{ArrowDown}");
+    expect(screen.getByRole("menuitemradio", {name:"All Sources"})).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(trigger).toHaveFocus();
+    expect(screen.queryByRole("menu")).toBeNull();
+    await user.keyboard("{ArrowDown}g");
+    expect(screen.getByRole("menuitemradio", {name:"Google Drive"})).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(trigger).toHaveFocus();
+    expect(trigger).toHaveAccessibleName("Google Drive");
+    expect(screen.getByLabelText("Current route")).toHaveTextContent("source=google_drive");
+    await user.keyboard("{ArrowUp}{End}");
+    expect(lastOption()).toHaveFocus();
+    await user.tab();
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(trigger).not.toHaveFocus();
+    expect(document.body).not.toHaveFocus();
+    await user.click(trigger);
+    await user.tab({shift:true});
+    expect(trigger).toHaveFocus();
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
   it("derives source filters from backend events, hides raw UUIDs, and preserves deep links", async () => {
     const user = userEvent.setup();
     render(<MemoryRouter initialEntries={["/timeline?source=clickup&event=clickup%3Atask-1"]}><TimelinePage /><LocationProbe /></MemoryRouter>);
 
+    expect(screen.getByRole("heading", { name: "Decision log", level: 1 })).toBeVisible();
     expect(await screen.findByText("Release task")).toBeInTheDocument();
     expect(screen.queryByText(providerEvent.sourceRef)).not.toBeInTheDocument();
     expect(screen.queryByText(/demo/i)).not.toBeInTheDocument();
@@ -120,14 +180,17 @@ describe("[FIX-21] Timeline authoritative interactions", () => {
     expect(await screen.findByText("Manual release checkpoint")).toBeVisible();
   });
 
-  it("shows proposal rejection errors without hiding the authoritative event", async () => {
+  it("requires review of the exact packet before any decision and retains the timeline event", async () => {
     mocks.getProjectTimeline.mockResolvedValue([pendingEvent]);
-    mocks.acceptTimelineProposal.mockRejectedValue(new Error("Truth approver required"));
     const user = userEvent.setup();
-    render(<MemoryRouter initialEntries={["/timeline"]}><TimelinePage /></MemoryRouter>);
-
-    await user.click(await screen.findByRole("button", { name: "Approve" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Truth approver required");
+    render(<MemoryRouter initialEntries={["/timeline"]}><TimelinePage /><LocationProbe /></MemoryRouter>);
+    const link = await screen.findByRole("link", { name: "Review proposal" });
+    expect(link).toHaveAttribute("href", "/truth-inbox/proposal%3Aproposal-1");
+    expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+    await user.click(link);
+    expect(screen.getByLabelText("Current route")).toHaveTextContent("/truth-inbox/proposal%3Aproposal-1");
+    expect(mocks.acceptTimelineProposal).not.toHaveBeenCalled();
+    expect(mocks.rejectTimelineProposal).not.toHaveBeenCalled();
     expect(screen.getByText("Approve login copy")).toBeVisible();
     expect(mocks.getProjectTimeline).toHaveBeenCalledTimes(1);
   });

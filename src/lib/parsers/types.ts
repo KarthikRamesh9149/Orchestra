@@ -9,4 +9,5 @@ export interface ParsedSection {
 export interface ParsedDocument {
   text: string;
   sections: ParsedSection[];
+  warning?: { code: "document_pdf_pages_without_text"; pagesWithoutText: number[] };
 }

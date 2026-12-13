@@ -100,8 +100,8 @@ export function projectBrainForClient(
     versionNumber: artifact.versionNumber,
     acceptedAt: artifact.acceptedAt?.toISOString() ?? null,
     summary: {
-      whatTheProductIs: clientSafeTextValue(payload["executiveSummary"]),
-      whoItIsFor: clientSafeTextValue(payload["targetAudience"]),
+      whatTheProductIs: clientSafeTextValue(payload["whatTheProductIs"] ?? payload["executiveSummary"]),
+      whoItIsFor: clientSafeTextValue(payload["whoItIsFor"] ?? payload["targetAudience"]),
       mainFlows: clientSafeTextArray(payload["mainFlows"]),
       modules: clientSafeTextArray(payload["modules"]),
       constraints: clientSafeTextArray(payload["constraints"]),
@@ -323,8 +323,8 @@ export function buildClientProjectSummary(input: {
       previewUrl: input.project.previewUrl
     },
     summary: {
-      whatTheProductIs: clientSafeTextValue(payload?.["executiveSummary"]),
-      whoItIsFor: clientSafeTextValue(payload?.["targetAudience"]),
+      whatTheProductIs: clientSafeTextValue(payload?.["whatTheProductIs"] ?? payload?.["executiveSummary"]),
+      whoItIsFor: clientSafeTextValue(payload?.["whoItIsFor"] ?? payload?.["targetAudience"]),
       mainFlows: clientSafeTextArray(payload?.["mainFlows"]),
       currentScope: clientSafeTextArray(payload?.["modules"]),
       recentAcceptedChanges,

@@ -244,8 +244,8 @@ export function buildContext(input: {
     agentContextPackService
   );
   const betaTimelineService = new BetaTimelineService(input.prisma, projectService, auditService);
-  const agentRunMemoryService = new AgentRunMemoryService(input.prisma, projectService, auditService);
-  const agentQualityDriftService = new AgentQualityDriftService(input.prisma, input.env, projectService, auditService);
+  const agentRunMemoryService = new AgentRunMemoryService(input.prisma, projectService, auditService, input.env);
+  const agentQualityDriftService = new AgentQualityDriftService(input.prisma, input.env, projectService, auditService, agentContextPackService);
   const agentFilesService = new AgentFilesService(input.prisma, input.env, projectService, auditService);
   const githubIntegrationService = new GitHubIntegrationService(input.prisma, input.env, projectService, auditService);
   const meService = new MeService(input.prisma, auditService);

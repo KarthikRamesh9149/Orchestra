@@ -1,3 +1,4 @@
+import { isCurrentTruthEvidence } from "./source-selection.js";
 import type { AgentContextExportRequestInput } from "./schemas.js";
 import { redactAgentContextText, validateAgentContextCitation, validateAgentContextOpenTarget } from "./citations.js";
 import { estimateAgentContextTokens } from "./token-estimator.js";
@@ -112,6 +113,14 @@ export function renderAgentContextExport(
   const filtered = filterAndRedactSources(pack.sources, request, options);
   if (pack.status === "archived") filtered.warnings.push("Export generated from an archived Agent Context Pack.");
   const sections = normalizeSections(pack.sectionsJson);
+  // Reconstruct every evidence-bearing summary from the allowed projection.
+  // Persisted sections predate these export filters and may contain raw text.
+  if (pack.visibility === "redacted") {
+    filtered.sources = filtered.sources.map(source => ({ ...source, excerpt: null, summary: null, provider: null }));
+  }
+  sections.relevantSourceEvidence = filtered.sources.map(formatEvidenceLine);
+  sections.currentAcceptedTruth = pack.visibility === "redacted" ? [] :
+    filtered.sources.filter(isCurrentTruthEvidence).map(formatEvidenceLine);
   const metadata = buildMetadata(pack, request, generatedAt, filtered.sources);
   const title = request.titleOverride ?? pack.title;
   const renderInput = {
@@ -174,7 +183,11 @@ function filterAndRedactSources(
       continue;
     }
     const validated = validateSourceRefs(redactSource(source, request.redactionMode), warnings);
-    allowed.push(validated);
+    if (!isCurrentTruthEvidence(validated) && ["current_accepted_truth", "accepted_change", "accepted_decision"].includes(validated.evidenceStatus)) {
+      allowed.push({...validated, relationship: "derived_context", evidenceStatus: "derived_artifact"});
+    } else {
+      allowed.push(validated);
+    }
   }
   return { sources: allowed.slice(0, budgetSourceLimit(request.budgetPreset)), warnings: unique(warnings) };
 }
@@ -183,11 +196,14 @@ function redactSource(source: PackSource, redactionMode: AgentContextExportRedac
   const communicationLike = ["communication_evidence", "transcript_evidence", "manual_context"].includes(source.evidenceStatus);
   const sanitized = sanitizeSource(source);
   if (redactionMode === "internal") return sanitized;
+  // Older packs copied up to 1,000 characters of the excerpt into summary.
+  // Only a separate summary may survive implementation-only projection.
+  const independent = source.summary && source.excerpt && !source.excerpt.includes(source.summary) ? sanitized.summary : null;
   return {
     ...sanitized,
     excerpt: communicationLike ? null : sanitized.excerpt,
     summary: communicationLike
-      ? sanitized.summary ?? sanitized.whyItMatters ?? "Internal communication evidence is summarized for implementation-only export."
+      ? independent ?? "Communication text withheld for implementation-only export."
       : sanitized.summary,
     provider: null,
     openTargetJson: communicationLike ? null : source.openTargetJson

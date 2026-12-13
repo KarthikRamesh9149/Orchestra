@@ -108,13 +108,13 @@ export async function writeEsbuildNotices(metafile, {root, cwd, outdir}) {
 }
 
 export function createViteNoticePlugin({root}) {
-  return {name: 'orchestra-build-notices', apply: 'build', enforce: 'post',
+  return {name: 'orchestra-build-notices', apply: /** @type {const} */ ('build'), enforce: /** @type {const} */ ('post'),
     // Vite's own post-build generateBundle hooks can still rewrite preload
     // markers after user enforce:post plugins. Hash the actual emitted bytes,
     // after earlier parallel write hooks have completed, not an intermediate
     // in-memory chunk. The artifact checker remains responsible for detecting
     // any subsequent modification after this exact-build snapshot.
-    writeBundle: {order: 'post', sequential: true, async handler(options, bundle) {
+    writeBundle: {order: /** @type {const} */ ('post'), sequential: true, async handler(options, bundle) {
       if (!options.dir) throw new Error('Frontend notice evidence requires a written output directory');
       const outdir = await realpath(resolve(options.dir));
       const modules = new Set(), outputs = [];

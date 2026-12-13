@@ -33,3 +33,28 @@ describe("Socrates answer presentation", () => {
     expect(targetForCitation({ refId: "doc:1", sourceType: "document", label: "Plan", excerpt: "", openTargetId: "target:1" }, targets)).toBe(targets[0]);
   });
 });
+
+describe("Socrates evidence destinations", () => {
+  it("keeps historical Live Doc evidence pinned and gives sections distinct names", () => {
+    const target = { id: "livedoc:rev-1", sourceType: "live_doc_marker", targetType: "live_doc_section", targetRef: { sectionKey: "main-flows" } };
+    expect(resolveOpenTarget(target)).toEqual({
+      href: "/memory?section=main-flows&revision=rev-1", label: "Open Main Flows", external: false,
+    });
+    expect(resolveOpenTarget({ ...target, id: "other", targetRef: { sectionKey: "overview" } }))
+      .toEqual({ href: "/memory?section=overview", label: "Open Product Overview", external: false });
+    expect(resolveOpenTarget({ ...target, targetRef: { sectionKey: "overview", revisionId: "unrelated" } })).toBeNull();
+  });
+
+  it("opens a change proposal in its review packet", () => {
+    expect(resolveOpenTarget({ targetType: "change_proposal", targetRef: { proposalId: "rev+1" } })?.href)
+      .toBe("/truth-inbox/proposal%3Arev%2B1");
+  });
+
+  it("never replaces broken or ambiguous citation identity with another source", () => {
+    const citation = { refId: "doc:1", sourceType: "document", label: "Plan", excerpt: "", openTargetId: "target:1" };
+    const target = { id: "target:1", sourceType: "document", targetType: "document_section", targetRef: { documentId: "doc-1" } };
+    expect(targetForCitation(citation, [{ ...target, id: "other" }])).toBeUndefined();
+    expect(targetForCitation(citation, [target, target])).toBeUndefined();
+    expect(targetForCitation({ ...citation, openTargetId: undefined }, [target])).toBe(target);
+  });
+});

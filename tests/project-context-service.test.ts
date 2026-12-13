@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import { AppError } from "../src/app/errors.js";
 import { ProjectContextService, buildManualContextSummary } from "../src/modules/projects/context.service.js";
 import { createProjectContextEntrySchema } from "../src/modules/projects/context.schemas.js";
+import { lineageDigest } from "../src/lib/retrieval/lineage-digest.js";
 
 const createdAt = new Date("2026-05-01T10:00:00.000Z");
 const updatedAt = new Date("2026-05-02T10:00:00.000Z");
@@ -101,8 +103,9 @@ function createDeps() {
       deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
       findFirst: vi.fn().mockResolvedValue({
         id: "attachment-1",
-        contextEntryId: contextId,
+        contextEntryId: contextId, orgId: "org-1",
         storageKey: "projects/project-1/context/ctx/attachment/hash.png",
+        fileSize: 12n, checksumSha256: createHash("sha256").update("stored-image").digest("hex"),
         storageStatus: "stored",
         mimeType: "image/png",
         originalFilename: "chart.png",
@@ -133,9 +136,10 @@ function createDeps() {
       ])
     },
     $transaction: vi.fn(async (callback: any) => callback(prisma)),
+    $queryRaw: vi.fn().mockResolvedValue([{ id: contextId }]),
     $executeRawUnsafe: vi.fn().mockResolvedValue(1),
     jobRun: {
-      upsert: vi.fn().mockResolvedValue({})
+      upsert: vi.fn(async ({ create }) => ({ ...create, attemptCount: 0 }))
     }
   } as any;
   const projectService = {
@@ -174,6 +178,162 @@ function createDeps() {
 }
 
 describe("ProjectContextService", () => {
+  it("never sends a direct entry to the embedding provider after the project is archived", async () => {
+    const { prisma, projectService, auditService, jobs, embeddings, telemetry, storage, env } = createDeps();
+    const service = new ProjectContextService(prisma, env, storage, projectService, auditService, jobs, embeddings, telemetry);
+    prisma.project.findUnique.mockResolvedValue(null);
+    await expect(service.indexContextEntry(contextId)).rejects.toMatchObject({ code: "source_access_changed" });
+    expect(embeddings.embedText).not.toHaveBeenCalled();
+    expect(prisma.projectContextChunk.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it.each(["membership", "bytes", "key", "truncated"])("does not release a stale attachment after a %s change", async cause => {
+    const { prisma, projectService, auditService, jobs, embeddings, telemetry, storage, env } = createDeps();
+    const service = new ProjectContextService(prisma, env, storage, projectService, auditService, jobs, embeddings, telemetry);
+    const stream = Readable.from((async function*() {
+      yield Buffer.from(cause === "bytes" ? "forged-image" : cause === "truncated" ? "short" : "stored-image");
+      if (cause === "membership") prisma.$queryRaw.mockResolvedValue([]);
+      if (cause === "key") {
+        const current = await prisma.projectContextAttachment.findFirst({});
+        prisma.projectContextAttachment.findFirst.mockResolvedValue({ ...current, storageKey: "replacement" });
+      }
+    })());
+    storage.getObjectStream.mockResolvedValue({ stream });
+    await expect(service.getContextAttachmentFile("project-1", contextId, "attachment-1", "manager-1"))
+      .rejects.toMatchObject({ code: cause === "membership" ? "project_access_denied" :
+        cause === "key" ? "source_access_changed" : "document_bytes_changed" });
+    expect(stream.destroyed).toBe(true);
+  });
+
+  it("drops management authority during storage and rolls back the private upload", async () => {
+    const { prisma, projectService, auditService, jobs, embeddings, telemetry, storage, env } = createDeps();
+    const service = new ProjectContextService(prisma, env, storage, projectService, auditService, jobs, embeddings, telemetry);
+    storage.putObject.mockImplementation(async ({ key, body }: any) => {
+      prisma.$queryRaw.mockResolvedValue([]);
+      return { key, size: body.length };
+    });
+    await expect(service.createContextFromUpload("project-1", "manager-1", {
+      type: "chart_image", title: "A new diagram", caption: "Context from the workshop",
+      file: { filename: "test.png", mimeType: "image/png", size: pngHeader.length, buffer: pngHeader }
+    } as any)).rejects.toMatchObject({ code: "project_access_denied" });
+    expect(storage.putObject).toHaveBeenCalledTimes(1);
+    expect(storage.deleteObject).toHaveBeenCalledWith(storage.putObject.mock.calls[0][0].key);
+    expect(prisma.projectContextEntry.create).not.toHaveBeenCalled();
+    expect(prisma.jobRun.upsert).not.toHaveBeenCalled();
+  });
+
+  it("keeps explicitly applied Socrates notes private through list, updates, attachment and index paths", async () => {
+    const { prisma, projectService, auditService, jobs, embeddings, telemetry, storage, env } = createDeps();
+    const service = new ProjectContextService(prisma, env, storage, projectService, auditService, jobs, embeddings, telemetry);
+    const message = { id: "private-message", role: "user", content: "Private conversation", answerPayloadJson: null };
+    const ref = { kind: "socrates_message", id: message.id, hash: lineageDigest([message.content, null]) };
+    const lineage = { v: 1 as const, refs: [ref] };
+    prisma.projectMember.findFirst.mockResolvedValue({ projectRole: "manager", project: { orgId: "org-1" } });
+    prisma.socratesMessage = { findMany: vi.fn(async ({ where }) => where.session.userId === "owner" ? [message] : []) };
+    const input = createProjectContextEntrySchema.parse({ type: "manual_note", title: "Private suggestion", body: "Private body" });
+    const created = await service.createContext("project-1", "owner", input, { lineage });
+    expect(prisma.projectContextEntry.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ source: "socrates", lineageJson: { __lineage: lineage } })
+    }));
+    expect(JSON.stringify(created)).not.toContain("__lineage");
+    expect(JSON.stringify(auditService.recordWithClient.mock.calls.map((call: unknown[]) => call[1]))).not.toContain(input.title);
+    const entry = makeContextRow({ ...input, source: "socrates", lineageJson: { __lineage: lineage } });
+    prisma.projectContextEntry.findFirst.mockResolvedValue(entry);
+    prisma.projectContextEntry.findUnique.mockResolvedValue(entry);
+    prisma.projectContextEntry.findMany.mockResolvedValue([entry]);
+    expect((await service.getContext("project-1", contextId, "owner")).title).toBe("Private suggestion");
+    const list = await service.listContext("project-1", "another", { q: "Private", page: 1, pageSize: 10, includeDeleted: false });
+    expect(list.items).toEqual([]);
+    expect(list.meta.totalCount).toBe(0);
+    for (const read of [
+      () => service.getContext("project-1", contextId, "another"),
+      () => service.getContextAttachmentSignedUrl("project-1", contextId, "attachment-1", "another"),
+      () => service.getContextAttachmentFile("project-1", contextId, "attachment-1", "another"),
+      () => service.updateContext("project-1", contextId, "another", { title: "Changed" }),
+      () => service.deleteContext("project-1", contextId, "another"),
+      () => service.reindexContext("project-1", contextId, "another")
+    ]) await expect(read()).rejects.toMatchObject({ code: "source_access_changed" });
+    expect(prisma.projectContextEntry.update).not.toHaveBeenCalled();
+    expect(storage.getSignedUrl).not.toHaveBeenCalled();
+    expect((await service.buildContextSummary("project-1")).totalCount).toBe(0);
+    expect(await service.indexContextEntry(contextId)).toMatchObject({ skipped: "private", chunkCount: 0 });
+    expect(embeddings.embedText).not.toHaveBeenCalled();
+    message.content = "Replacement";
+    await expect(service.getContext("project-1", contextId, "owner")).rejects.toMatchObject({ code: "source_access_changed" });
+    await expect(service.createContext("project-1", "owner", input, { lineage })).rejects.toMatchObject({ code: "source_access_changed" });
+    expect(prisma.projectContextEntry.create).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["before indexing", "during embedding"])("does not publish saved research revoked %s", async when => {
+    const { prisma, projectService, auditService, jobs, embeddings, telemetry, storage, env } = createDeps();
+    const service = new ProjectContextService(prisma, env, storage, projectService, auditService, jobs, embeddings, telemetry);
+    const project = { name: "Example", description: null };
+    const projectRef = { kind: "project", id: "project-1", hash: lineageDigest(project) };
+    const report = { id: "research-run", resultsJson: { __lineage: { v: 1, refs: [projectRef] } } };
+    const refs = [projectRef, { kind: "research", id: report.id, hash: lineageDigest(report.resultsJson) }];
+    const entry = makeContextRow({ source: "generated", deepResearchRunId: report.id, lineageJson: { __lineage: { v: 1, refs } } });
+    prisma.project.findFirst = vi.fn().mockResolvedValue(project);
+    prisma.projectContextEntry.findUnique.mockResolvedValue(entry);
+    prisma.deepResearchRun = { findMany: vi.fn().mockResolvedValue([]) };
+    if (when === "during embedding") prisma.deepResearchRun.findMany.mockResolvedValueOnce([report]);
+    await expect(service.indexContextEntry(contextId)).rejects.toMatchObject({ code: "source_access_changed" });
+    expect(embeddings.embedText.mock.calls.length > 0).toBe(when === "during embedding");
+    expect(prisma.projectContextChunk.create).not.toHaveBeenCalled();
+    expect(prisma.projectContextChunk.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it.each(["deleted", "body", "title", "attachment", "withdrawn", "reassigned", "research"])(
+    "stops a multi-chunk provider job when the entry changes after one send (%s)", async change => {
+      const { prisma, projectService, auditService, jobs, embeddings, telemetry, storage, env } = createDeps();
+      const service = new ProjectContextService(prisma, env, storage, projectService, auditService, jobs, embeddings, telemetry);
+      const entry = makeContextRow({ body: "Retired onboarding instructions. ".repeat(800) });
+      prisma.projectContextEntry.findUnique.mockResolvedValue(entry);
+      const changed = { deleted: { deletedAt: new Date() }, body: { body: "Other text" }, title: { title: "Other" },
+        attachment: { attachments: [{ id: "new", caption: "Changed" }] },
+        withdrawn: { lineageJson: { __lineage: { v: 1, refs: [] } } }, reassigned: { projectId: "project-2" },
+        research: { deepResearchRunId: "replaced" } }[change];
+      embeddings.embedText.mockImplementationOnce(async () => {
+        prisma.projectContextEntry.findUnique.mockResolvedValue({ ...entry, ...changed });
+        return [0.25];
+      });
+      await expect(service.indexContextEntry(contextId)).rejects.toMatchObject({ code: "source_access_changed" });
+      expect(embeddings.embedText).toHaveBeenCalledTimes(1);
+      expect(prisma.projectContextChunk.deleteMany).not.toHaveBeenCalled();
+      expect(prisma.projectContextChunk.create).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each(["offline", "budget"])("keeps verified lexical context with no fabricated vectors (%s)", async mode => {
+    const { prisma, projectService, auditService, jobs, embeddings, telemetry, storage, env } = createDeps();
+    const service = new ProjectContextService(prisma, env, storage, projectService, auditService, jobs, embeddings, telemetry);
+    if (mode === "offline") embeddings.unavailable = true;
+    else embeddings.embedText.mockRejectedValue(new AppError(429, "Budget", "ai_request_budget_exceeded"));
+    const result = await service.indexContextEntry(contextId);
+    expect(result).toMatchObject({ chunkCount: 1, embeddedChunkCount: 0 });
+    expect(embeddings.embedText).toHaveBeenCalledTimes(mode === "offline" ? 0 : 1);
+    expect(prisma.projectContextChunk.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+      metadataJson: expect.objectContaining({ semanticIndexed: false, bodyHash: makeContextRow().bodyHash })
+    }) });
+    expect(prisma.$executeRawUnsafe).not.toHaveBeenCalled();
+  });
+
+  it("does not misclassify a provider outage as a completed lexical reindex", async () => {
+    const { prisma, projectService, auditService, jobs, embeddings, telemetry, storage, env } = createDeps();
+    const service = new ProjectContextService(prisma, env, storage, projectService, auditService, jobs, embeddings, telemetry);
+    embeddings.embedText.mockRejectedValue(new Error("Outage"));
+    await expect(service.indexContextEntry(contextId)).rejects.toThrow("Outage");
+    expect(prisma.projectContextChunk.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("rechecks the entry body before an older index job can replace current chunks", async () => {
+    const { prisma, projectService, auditService, jobs, embeddings, telemetry, storage, env } = createDeps();
+    const service = new ProjectContextService(prisma, env, storage, projectService, auditService, jobs, embeddings, telemetry);
+    prisma.projectContextEntry.findUnique.mockResolvedValueOnce(makeContextRow()).mockResolvedValueOnce(makeContextRow({ bodyHash: "updated" }));
+    await expect(service.indexContextEntry(contextId)).rejects.toMatchObject({ code: "source_access_changed" });
+    expect(prisma.projectContextChunk.deleteMany).not.toHaveBeenCalled();
+    expect(prisma.projectContextChunk.create).not.toHaveBeenCalled();
+  });
+
   it("rejects unsafe markup and reserved generated types at schema boundary", () => {
     expect(() =>
       createProjectContextEntrySchema.parse({
@@ -515,7 +675,7 @@ describe("ProjectContextService", () => {
     expect(storage.putObject).toHaveBeenCalledWith(expect.objectContaining({ contentType: "application/octet-stream" }));
   });
 
-  it("returns signed URLs only after scoped attachment validation", async () => {
+  it("keeps remote files behind the authenticated content route after scoped attachment validation", async () => {
     const { prisma, projectService, auditService, jobs, embeddings, telemetry, storage, env } = createDeps();
     const service = new ProjectContextService(prisma, env, storage, projectService, auditService, jobs, embeddings, telemetry);
 
@@ -528,16 +688,16 @@ describe("ProjectContextService", () => {
           id: "attachment-1",
           projectId: "project-1",
           contextEntryId: contextId,
-          contextEntry: { status: "active" }
+          contextEntry: { projectId: "project-1", status: "active", deletedAt: null }
         })
       })
     );
-    expect(storage.getSignedUrl).toHaveBeenCalledWith("projects/project-1/context/ctx/attachment/hash.png");
+    expect(storage.getSignedUrl).not.toHaveBeenCalled();
     expect(result).toMatchObject({
       attachmentId: "attachment-1",
       contextId,
-      url: "signed://context-attachment",
-      expiresInSeconds: 3600
+      url: `/v1/projects/project-1/context/${contextId}/attachments/attachment-1/content`,
+      expiresInSeconds: 0
     });
   });
 

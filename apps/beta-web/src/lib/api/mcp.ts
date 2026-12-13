@@ -19,6 +19,7 @@ export type McpToken = {
   mode: string;
   status: string;
   projectIds: string[];
+  contextPackId?: string;
   allowedTools: string[];
   readOnly: boolean;
   allowControlledWrites: boolean;
@@ -30,12 +31,13 @@ export type McpToken = {
 
 export const getMcpReadiness = () => apiJson<McpReadiness>("/v1/mcp/readiness");
 export const listMcpTokens = () => apiJson<McpToken[]>("/v1/mcp/tokens");
-export const createMcpToken = (input: { label: string; projectId: string; includePostflight: boolean }) => apiJson<{ token: string; tokenSecretShownOnce: true; tokenRecord: McpToken }>("/v1/mcp/tokens", {
+export const createMcpToken = (input: { label: string; projectId: string; contextPackId: string; includePostflight: boolean }) => apiJson<{ token: string; tokenSecretShownOnce: true; tokenRecord: McpToken }>("/v1/mcp/tokens", {
   method: "POST",
   body: JSON.stringify({
     label: input.label,
     mode: "team_internal",
     projectIds: [input.projectId],
+    contextPackId: input.contextPackId,
     allowedTools: ["orchestra.get_context_pack", ...(input.includePostflight ? ["orchestra.record_agent_run"] : [])],
     allowControlledWrites: input.includePostflight
   })

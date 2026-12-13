@@ -13,6 +13,22 @@ describe("API read-through performance cache", () => {
     await expect(apiJson("/v1/malformed")).rejects.toMatchObject({ code: "invalid_response" });
   });
 
+  it.each([
+    "/v1/projects/alpha/threads", "/v1/projects/alpha/documents", "/v1/projects/alpha/connectors/readiness",
+    "/v1/projects/alpha/truth-inbox", "/v1/projects/alpha/delivery", "/v1/me/sessions", "/v1/me/profile",
+  ])("rechecks protected GET %s even immediately after a successful read", async path => {
+    const requests: string[] = [];
+    server.use(http.get(api + path, ({ request }) => {
+      requests.push(request.cache);
+      return requests.length === 1 ? HttpResponse.json({ data: { visible: true } }) :
+        HttpResponse.json({ error: { code: "withdrawn", message: "Access ended" } }, { status: 403 });
+    }));
+    await expect(apiJson(path)).resolves.toEqual({ visible: true });
+    await expect(apiJson(path, { signal: new AbortController().signal })).rejects.toMatchObject({ status: 403 });
+    await expect(apiJson(path, { cache: "force-cache" })).rejects.toMatchObject({ status: 403 });
+    expect(requests).toEqual(["no-store", "no-store", "no-store"]);
+  });
+
   it("preserves response metadata without joining apiJson's read cache", async () => {
     const reads = vi.fn();
     server.use(http.get(`${api}/v1/page-probe`, () => {
@@ -204,22 +220,22 @@ describe("API read-through performance cache", () => {
     let releaseSecond: (() => void) | undefined;
     const secondReady = new Promise<void>((resolve) => { releaseSecond = resolve; });
     let call = 0;
+    const aborted: number[] = [];
     server.use(
       http.get(`${api}/v1/performance-probe`, async ({ request }) => {
-        call += 1;
-        if (call === 1) {
-          await new Promise<void>((_resolve, reject) => {
-            request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true });
-          });
-        }
+        const version = ++call;
+        // The transport owns cancellation. Even a successful late response
+        // from the server cannot complete the cancelled caller's read.
+        request.signal.addEventListener("abort", () => aborted.push(version), { once: true });
         await secondReady;
-        return HttpResponse.json({ data: { version: call }, meta: null, error: null });
+        return HttpResponse.json({ data: { version }, meta: null, error: null });
       })
     );
 
     const first = new AbortController();
     const second = new AbortController();
     const firstRequest = apiJson("/v1/performance-probe", { signal: first.signal });
+    await vi.waitFor(() => expect(call).toBe(1));
     const secondRequest = apiJson("/v1/performance-probe", { signal: second.signal });
     await vi.waitFor(() => expect(call).toBe(2));
     first.abort();
@@ -227,6 +243,8 @@ describe("API read-through performance cache", () => {
 
     await expect(firstRequest).rejects.toMatchObject({ code: "cancelled" });
     await expect(secondRequest).resolves.toEqual({ version: 2 });
+    expect(aborted).toEqual([1]);
+    expect(second.signal.aborted).toBe(false);
   });
 });
 

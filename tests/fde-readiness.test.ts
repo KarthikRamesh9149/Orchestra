@@ -1,3 +1,5 @@
+import { registryRef } from "../src/modules/engineering-evidence/access.js";
+import { engineeringFixture } from "./engineering-authority-fixture.js";
 import { describe, expect, it, vi } from "vitest";
 import { AppError } from "../src/app/errors.js";
 import { FdeReadinessIntelligenceService } from "../src/modules/fde-readiness/service.js";
@@ -32,7 +34,7 @@ function createService(evidence: any[] = [], overrides: Record<string, any> = {}
       findMany: vi.fn().mockResolvedValue([
         { id: "decision-1", projectId, title: "Use billing API", statement: "src/api/billing.ts implements billing", status: "accepted", acceptedAt: new Date("2026-05-20T00:00:00Z"), acceptedBy: "user-1" }
       ]),
-      findFirst: vi.fn().mockResolvedValue({ id: "decision-1", projectId, status: "accepted" })
+      findFirst: vi.fn().mockImplementation(async ({where}:any)=>({ id: where.id, projectId, status:"accepted",acceptedBy:actor.userId,acceptedAt:new Date("2026-05-20T00:00:00Z") }))
     },
     fdeReadinessRun: {
       create: vi.fn().mockResolvedValue({ id: "run-1" }),
@@ -48,17 +50,29 @@ function createService(evidence: any[] = [], overrides: Record<string, any> = {}
       findMany: vi.fn().mockResolvedValue([traceRow])
     },
     fdeRationaleTraceHop: { create: vi.fn().mockImplementation(({ data }) => Promise.resolve({ id: `hop-${data.hopOrder}`, ...data })) },
+    decisionReceipt: { findFirst: vi.fn().mockResolvedValue(null) },
     fdeDecisionEngineeringLink: {
+      findUnique: vi.fn().mockResolvedValue(null),
       upsert: vi.fn().mockImplementation(({ create }) => Promise.resolve({ id: "decision-link-1", createdAt: new Date(), ...create })),
       findMany: vi.fn().mockResolvedValue([])
     },
     ...overrides
   };
-  const projectService = { ensureProjectAccess: vi.fn().mockResolvedValue({}) };
-  const auditService = { record: vi.fn().mockResolvedValue({}) };
+  const grant = { id: "member-1", projectId, userId: actor.userId, projectRole: "manager", canApproveTruthChanges: true, isActive: true };
+  const projectService = { ensureProjectAccess: vi.fn().mockResolvedValue(grant) };
+  const auditService = { record: vi.fn().mockResolvedValue({}), recordWithClient: vi.fn().mockResolvedValue({}) };
+  const {db,revoked}=engineeringFixture(prisma,actor.orgId);
+  db.$queryRaw = vi.fn(async (sql: TemplateStringsArray) => {
+    const query = sql.join("");
+    if (query.includes("dashboard snapshot")) return [{ snapshot: "1:2:" }];
+    if (query.includes("dashboard delivery")) return [{ id: actor.userId, snapshot: "1:2:" }];
+    if (query.includes("FROM project_members pm")) return [grant];
+    return [];
+  });
   return {
+    revoked,
     service: new FdeReadinessIntelligenceService(
-      prisma as any,
+      db as any,
       { FDE_READINESS_INTELLIGENCE_ENABLED: true, FDE_READINESS_MAX_EVIDENCE_ITEMS: 500, MVP_MODE: false } as any,
       projectService as any,
       auditService as any
@@ -70,6 +84,51 @@ function createService(evidence: any[] = [], overrides: Record<string, any> = {}
 }
 
 describe("FdeReadinessIntelligenceService", () => {
+  it("hides findings and traces after the source is withdrawn or a required hop is missing", async () => {
+    const evidence=evidenceItem({id:"evt",filePath:"src/api/billing.ts",title:"Restricted implementation"});
+    const {service,prisma,revoked}=createService([evidence]);
+    await service.refreshLiveWorkingMap(projectId,actor);
+    const storedFinding = await prisma.fdeReadinessFinding.upsert.mock.results[0].value;
+    storedFinding.id="finding";
+    prisma.fdeReadinessFinding.findMany.mockResolvedValue([storedFinding]);
+    const readFindings = ()=>service.listLiveWorkingMap(projectId,actor,{limit:10});
+    expect((await readFindings()).items).toHaveLength(1);
+    const stored:any={id:"trace-1",projectId,updatedAt:new Date(),hops:[]};
+    prisma.fdeRationaleTrace.create.mockImplementation(async ({data}:any)=>Object.assign(stored,data));
+    prisma.fdeRationaleTraceHop.create.mockImplementation(async ({data}:any)=>{stored.hops.push(data);return data;});
+    prisma.fdeRationaleTrace.findFirst.mockResolvedValue(stored);
+    prisma.fdeRationaleTrace.findMany.mockResolvedValue([stored]);
+    const trace=await service.createRationaleTrace(projectId,actor,{anchorType:"file",anchorRef:"src/api/billing.ts",includeWeakSemantic:false});
+    expect(trace.hops).toHaveLength(1);
+    expect(trace.hops[0]).toMatchObject({sourceRef:"evt",title:"Restricted implementation"});
+    expect((await service.listRationaleTraces(projectId,actor)).items).toHaveLength(1);
+    const hop=stored.hops.pop();
+    await expect(service.getRationaleTrace(projectId,stored.id,actor)).rejects.toMatchObject({statusCode:404});
+    stored.hops.push(hop);
+    revoked.add("raw-evt");
+    expect((await readFindings()).items).toEqual([]);
+    expect((await service.listRationaleTraces(projectId,actor)).items).toEqual([]);
+    await expect(service.getRationaleTrace(projectId,stored.id,actor)).rejects.toMatchObject({statusCode:404});
+  });
+
+  it("treats the persisted decision link as evidence only while its typed source remains readable", async()=>{
+    const id="44444444-4444-4444-8444-444444444444";
+    const {service,prisma,revoked}=createService([evidenceItem({id})]);
+    await service.createDecisionEngineeringLink(projectId,actor,{
+      decisionId:"33333333-3333-4333-8333-333333333333",targetType:"file",targetRef:"private.ts",
+      confidence:"manual_linked",relationshipType:"implements_decision",evidenceIds:[id],
+      citations:[],openTargets:[],limitations:[],metadata:{__lineage:{v:1,refs:[]}}
+    });
+    const stored=await prisma.fdeDecisionEngineeringLink.upsert.mock.results[0].value;
+    expect(stored.metadataJson.__lineage.refs).toEqual(expect.arrayContaining([
+      expect.objectContaining({kind:"engineering_evidence",id,hash:expect.any(String)})
+    ]));
+    prisma.fdeDecisionEngineeringLink.findMany.mockResolvedValue([stored]);
+    expect((await service.listDecisionEngineeringLinks(projectId,actor)).items).toHaveLength(1);
+    revoked.add("raw-"+id);
+    expect((await service.listDecisionEngineeringLinks(projectId,actor)).items).toEqual([]);
+  });
+
   it("detects overlapping PR edits, duplicate work, live activity, and safe-to-touch red", async () => {
     const evidence = [
       evidenceItem({ id: "ev-pr-1", filePath: "src/api/billing.ts", pullRequestNumber: 10, branch: "feature/billing-a", sourceSubType: "changed_file" }),
@@ -115,6 +174,7 @@ describe("FdeReadinessIntelligenceService", () => {
         create: vi.fn().mockResolvedValue({ id: "trace-1" }),
         findFirst: vi.fn().mockImplementation(async () => ({
           id: "trace-1",
+          metadataJson:prisma.fdeRationaleTrace.create.mock.calls[0][0].data.metadataJson,
           projectId,
           anchorType: "file",
           anchorRef: "src/api/billing.ts",
@@ -138,6 +198,42 @@ describe("FdeReadinessIntelligenceService", () => {
     const persisted = JSON.stringify(prisma.fdeRationaleTraceHop.create.mock.calls);
     expect(persisted).not.toContain("sk-1234567890");
     expect(persisted).toContain("[redacted]");
+  });
+
+  it("keeps the original link bytes and audit on exact replay and refuses to overwrite receipt evidence", async () => {
+    const { service, prisma, auditService } = createService();
+    const create = (metadata: Record<string, unknown>) => service.createDecisionEngineeringLink(projectId, actor, {
+      decisionId: "33333333-3333-4333-8333-333333333333", targetType: "file", targetRef: "client.ts",
+      relationshipType: "implements_decision", confidence: "manual_linked", evidenceIds: [],
+      citations: [], openTargets: [], limitations: [], metadata
+    });
+    const first = await create({ source: "test", count: 1 });
+    const stored = await prisma.fdeDecisionEngineeringLink.upsert.mock.results[0].value;
+    prisma.fdeDecisionEngineeringLink.findUnique.mockResolvedValue(stored);
+    prisma.decisionReceipt.findFirst.mockResolvedValue({ id: "receipt" });
+    expect(await create({ count: 1, source: "test" })).toEqual(first);
+    await expect(create({ source: "changed" })).rejects.toMatchObject({ statusCode: 409 });
+    expect(prisma.fdeDecisionEngineeringLink.upsert).toHaveBeenCalledTimes(1);
+    expect(auditService.recordWithClient).toHaveBeenCalledTimes(1);
+    expect(auditService.record).not.toHaveBeenCalled();
+  });
+
+  it("preserves legacy empty defaults when redelivering the same link", async () => {
+    const { service, prisma, auditService } = createService();
+    const create = () => service.createDecisionEngineeringLink(projectId, actor, {
+      decisionId: "33333333-3333-4333-8333-333333333333", targetType: "file", targetRef: "client.ts",
+      relationshipType: "implements_decision", confidence: "manual_linked", evidenceIds: [],
+      citations: [], openTargets: [], limitations: [], metadata: {}
+    });
+    const first = await create();
+    const stored = await prisma.fdeDecisionEngineeringLink.upsert.mock.results[0].value;
+    prisma.fdeDecisionEngineeringLink.findUnique.mockResolvedValue({
+      ...stored, citationsJson: [], openTargetsJson: [], limitationsJson: []
+    });
+    prisma.decisionReceipt.findFirst.mockResolvedValue({ id: "historical" });
+    expect(await create()).toEqual({ ...first, citations: [], openTargets: [], limitations: [] });
+    expect(prisma.fdeDecisionEngineeringLink.upsert).toHaveBeenCalledTimes(1);
+    expect(auditService.recordWithClient).toHaveBeenCalledTimes(1);
   });
 
   it("creates decision engineering links only for existing accepted decisions", async () => {
@@ -184,6 +280,7 @@ describe("FdeReadinessIntelligenceService", () => {
   it("orders listed findings by readiness severity before recency", async () => {
     const older = new Date("2026-05-23T00:00:00Z");
     const newer = new Date("2026-05-24T00:00:00Z");
+    const evidence = evidenceItem({id:"sample"});
     const row = (id: string, severity: string, updatedAt: Date) => ({
       id,
       projectId,
@@ -199,7 +296,8 @@ describe("FdeReadinessIntelligenceService", () => {
       whyItMatters: null,
       suggestedAction: null,
       sourceDomainsJson: ["github"],
-      evidenceIdsJson: [],
+      evidenceIdsJson: [evidence.id],
+      metadataJson:{__lineage:{v:1,refs:[registryRef(evidence)]}},
       affectedJson: {},
       actorsJson: [],
       citationsJson: [],
@@ -209,7 +307,7 @@ describe("FdeReadinessIntelligenceService", () => {
       warningsJson: [],
       updatedAt
     });
-    const { service, prisma } = createService([], {
+    const { service, prisma } = createService([evidence], {
       fdeReadinessFinding: {
         upsert: vi.fn(),
         findMany: vi.fn().mockResolvedValue([
@@ -280,7 +378,7 @@ function evidenceItem(overrides: Record<string, unknown>) {
     summary: null,
     citationJson: { source: "github" },
     openTargetJson: { targetType: "github" },
-    metadataJson: {},
+    metadataJson: {githubEvidenceId:"raw-"+String(overrides.id??"ev")},
     archivedAt: null,
     createdAt: new Date("2026-05-24T00:00:00Z"),
     updatedAt: new Date("2026-05-24T00:00:00Z"),

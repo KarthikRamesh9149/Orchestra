@@ -1,3 +1,4 @@
+import { offlinePublication } from './publication.js';
 import { timingSafeEqual,createHmac } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { PrismaClient } from '@prisma/client';
@@ -15,10 +16,18 @@ import { PostgresWorker } from '../lib/jobs/postgres-worker.js';
 import { PostgresAiLimiter } from '../lib/ai-ops/postgres-limits.js';
 import { createJobHandlers } from '../lib/jobs/handlers.js';
 import { acquireDatabaseOwnership } from './database-ownership.js';
+import { trackLocalHttpRequests } from './http-drain.js';
 import { requiresExternalGeneration } from './offline-jobs.js';
 import {DesktopAiProvider,desktopAiSchema,desktopAiEnvironment,resolveDesktopEmbeddingIdentity,type DesktopAi} from './ai-provider.js';
 import {ensureDesktopEmbeddingIdentity} from './embedding-identity.js';
 import {AppError} from '../app/errors.js';
+
+/** Synchronous boundary shared by explicit revocation and ordinary shutdown.
+ * No draft flush, HTTP drain or active transaction can delay cancellation. */
+export function revokeEngineAi(worker:Pick<PostgresWorker,'stopClaims'>, provider?:Pick<DesktopAiProvider,'revoke'>){
+  worker.stopClaims();
+  provider?.revoke();
+}
 
 /** Engine composition only. Native ownership, onboarding and packaging belong
  * to subsequent steps. No environment credentials are implicitly inherited. */
@@ -63,10 +72,13 @@ export async function createLocalEngine(input:{databaseUrl:string; installationR
       generationProvider:externalAi??new OfflineGenerationProvider(),embeddingProvider:semanticReady?externalAi!:new OfflineEmbeddingProvider(),
       transcriptionProvider:new OfflineTranscriptionProvider(),telemetry:new TelemetryService(),aiLimiter:limiter};
     const context=buildContext({...shared,prisma,jobs:new PostgresJobDispatcher(prisma)});
+    let sourceChangePending=false;
     const app=await buildApp(context);
+    const drain=trackLocalHttpRequests(app.server);
     // Additional installation authority, never a substitute for actor/project
     // authorization. The desktop main process will hold this token, not UI code.
     app.addHook('onRequest',async(request,reply)=>{
+      if(sourceChangePending)return reply.code(409).header('Cache-Control','no-store').send({error:{code:'source_access_changed'}});
       const supplied=request.headers['x-orchestra-local-token'];
       const expected=Buffer.from(secrets.loopback);
       const actual=Buffer.from(typeof supplied==='string'?supplied:'');
@@ -81,13 +93,32 @@ export async function createLocalEngine(input:{databaseUrl:string; installationR
         if(requiresExternalGeneration(name)&&!externalAi)
           handlers[name]=async()=>{throw new Error('ai_not_configured');};
       return handlers;
-    });
-    let closed=false;
-    return {app,context,worker,semanticSearchAvailable:semanticReady,semanticSearchReason,
+    }, undefined, undefined, externalAi ? undefined : offlinePublication(profile.databaseUrl));
+    let closed=false,closing:Promise<void>|undefined;
+    const revokeAi=()=>revokeEngineAi(worker,externalAi);
+    const setSourceChangePending=(value:boolean)=>{
+      sourceChangePending=value;
+      externalAi?.setSourceChangePending(value);
+    };
+    return {app,context,worker,revokeAi,setSourceChangePending,semanticSearchAvailable:semanticReady,semanticSearchReason,
       /** Privileged harness/supervisor only; never serialize this object. */
       localToken:secrets.loopback,
       async start(){if(closed)throw new Error('Engine is closed');await app.listen({host:profile.host,port});worker.start();},
-      async close(){if(closed)return;closed=true;try{await app.close();await worker.close();externalAi?.revoke();await limiter!.close();await prisma.$disconnect();}finally{externalAi?.revoke();await releaseOwnership!();}}
+      close(){
+        if(closing)return closing;
+        closed=true;
+        revokeAi();
+        closing=(async()=>{
+          try{
+            const results=await Promise.allSettled([drain(()=>app.close()),worker.close()]);
+            if(results.some(result=>result.status==='rejected'))throw new Error('Local engine drain failed');
+          }finally{
+            try{await limiter!.close();}
+            finally{try{await prisma.$disconnect();}finally{await releaseOwnership!();}}
+          }
+        })();
+        return closing;
+      }
     };
   }catch(error){await limiter?.close();await prisma.$disconnect();await releaseOwnership?.();throw error;}
 }

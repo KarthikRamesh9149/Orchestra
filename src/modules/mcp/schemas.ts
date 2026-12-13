@@ -71,6 +71,7 @@ export const createMcpTokenSchema = z
     label: safeText("label", 2, 120),
     mode: mcpTokenModeSchema.default("local_dev"),
     projectIds: z.array(z.string().guid()).min(1).max(100),
+    contextPackId: z.string().guid().optional(),
     allowedTools: z.array(mcpToolNameSchema).max(50).optional(),
     allowControlledWrites: z.boolean().default(false),
     expiresAt: z.coerce.date().optional()

@@ -62,7 +62,8 @@ export type TruthImpactProposal = {
   decisionRecordId: string | null;
   impactSummaryJson: unknown;
   links: Array<{ linkType: string; linkRefId: string; relationship: string }>;
-  decisionRecord: { id: string; title: string; statement: string; status: string } | null;
+  decisionRecord: { id: string; title: string; statement: string; status: string;
+    acceptedBy: string | null; acceptedAt: Date | null; projectId: string } | null;
 };
 
 export type TruthImpactBrainNode = {

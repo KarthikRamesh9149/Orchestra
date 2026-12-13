@@ -2,9 +2,10 @@ import {sharedCachePolicySchema} from '../../../src/desktop/shared-contract.js';
 
 const uuid='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
 const documents=new RegExp(`^/v1/projects/${uuid}/documents(?:/${uuid})?$`);
+export function isSharedDocumentMetadata(pathname:string){return documents.test(pathname);}
 export function isCacheableSharedRead(path:string){
  const url=new URL(path,'https://cache.invalid');
- return path.startsWith('/v1/')&&path.length<=4096&&url.origin==='https://cache.invalid'&&documents.test(url.pathname);
+ return path.startsWith('/v1/')&&path.length<=4096&&url.origin==='https://cache.invalid'&&isSharedDocumentMetadata(url.pathname);
 }
 type Entry={body:string;bytes:number;expires:number};
 
@@ -26,6 +27,7 @@ export class SharedReadCache{
   clearTimeout(this.timer);this.timer=undefined;this.entries.clear();
   const visible=this.served;this.served=false;this.servedDeadline=Infinity;if(visible)this.invalidateView();
  }
+ evict(path:string){if(this.entries.delete(path))this.schedule();}
  close(){this.clear();this.identity=null;}
  canStore(path:string){return this.policy.enabled&&this.identity!==null&&isCacheableSharedRead(path);}
  get(path:string){

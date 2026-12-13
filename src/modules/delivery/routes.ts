@@ -1,3 +1,4 @@
+import { internalProjectRead } from "../dashboard/internal-project-read.js";
 import type { FastifyPluginAsync } from "fastify";
 import { internalAuthGuard } from "../../app/auth.js";
 import {
@@ -26,18 +27,20 @@ export const registerDeliveryRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/delivery/traces/:itemId",
-    internalAuthGuard(async (request) => {
+    internalProjectRead(async (request) => {
       const params = deliveryItemParamsSchema.parse(request.params);
       const data = await request.appContext.services.deliveryIntelligenceService.getTrace(params.projectId, params.itemId, actorFrom(request));
       return { data, meta: null, error: null };
-    })
+    }, ({ data: { generatedAt: _clock, ...content } }) => content)
   );
 
   app.post(
     "/projects/:projectId/delivery/receipts/:itemId",
     internalAuthGuard(async (request, reply) => {
       const params = deliveryItemParamsSchema.parse(request.params);
-      const data = await request.appContext.services.deliveryIntelligenceService.issueReceipt(params.projectId, params.itemId, actorFrom(request));
+      const data = await request.appContext.services.deliveryIntelligenceService.issueReceipt(
+        params.projectId, params.itemId, actorFrom(request), request.projectAuthorization
+      );
       reply.code(201);
       return { data, meta: null, error: null };
     })

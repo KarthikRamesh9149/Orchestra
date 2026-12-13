@@ -1,3 +1,4 @@
+import { validateHeaderValue } from "node:http";
 import type { FastifyPluginAsync } from "fastify";
 import { internalAuthGuard as authGuard, requireManager } from "../../app/auth.js";
 import { AppError } from "../../app/errors.js";
@@ -13,12 +14,31 @@ import {
   documentParamsSchema,
   documentSearchQuerySchema,
   multipartUploadMetadataSchema,
+  originalFileQuerySchema,
   paginationQuerySchema,
   pastedTextUploadSchema,
   uploadOperationIdSchema,
   uploadOperationParamsSchema,
   viewerQuerySchema
 } from "./schemas.js";
+
+// Keep the MIME extension and truncate only at a Unicode scalar boundary.
+// The legacy filename must remain safe even for clients that ignore filename*.
+function originalDisposition(fileName: string) {
+  const extension = fileName.match(/\.[A-Za-z0-9]{1,12}$/)?.[0] ?? "";
+  let stem = "", bytes = 0;
+  for (const char of fileName.slice(0, fileName.length - extension.length)) {
+    const safe = /[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069\ud800-\udfff/\\]/u.test(char) ? "_" : char;
+    bytes += Buffer.byteLength(safe);
+    if (bytes > 180) break;
+    stem += safe;
+  }
+  stem = stem.trim().replace(/^\.+/, "") || "document";
+  const fallback = stem.replace(/[^A-Za-z0-9 ._-]+/g, "_").slice(0, 96).trim() || "document";
+  const encoded = encodeURIComponent(stem + extension).replace(/[!'()*]/g, char =>
+    "%" + char.charCodeAt(0).toString(16).toUpperCase());
+  return `inline; filename="${fallback}${extension}"; filename*=UTF-8''${encoded}`;
+}
 
 export const registerDocumentRoutes: FastifyPluginAsync = async (app) => {
   app.get(
@@ -219,16 +239,52 @@ export const registerDocumentRoutes: FastifyPluginAsync = async (app) => {
     "/projects/:projectId/documents/:documentId/file",
     authGuard(async (request, reply) => {
       const params = documentParamsSchema.parse(request.params);
+      const query = originalFileQuerySchema.parse(request.query);
+      reply.header("cache-control", "no-store");
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      reply.raw.once("close", cancel);
+      if (reply.raw.destroyed) cancel();
       const result = await request.appContext.services.documentService.getOriginalFile(
         params.projectId,
         params.documentId,
-        request.authUser!.userId
-      );
-      return reply
-        .header("content-type", result.contentType)
-        .header("content-length", result.size)
-        .header("content-disposition", `inline; filename="${result.fileName.replace(/"/g, "")}"`)
-        .send(result.stream);
+        request.authUser!.userId,
+        controller.signal
+      ).finally(() => reply.raw.off("close", cancel));
+      // A version is only an expectation. Never resolve an old version or
+      // publish details of a replacement in response to a stale save.
+      if (controller.signal.aborted || reply.raw.destroyed || (query.versionId && query.versionId !== result.versionId)) {
+        result.stream.destroy();
+        throw new AppError(409, "Cannot verify access. Reopen the source and try again.", "source_access_changed");
+      }
+      if (query.verify) {
+        result.stream.destroy();
+        return { data: { versionId: result.versionId, checksumSha256: result.checksumSha256 }, meta: null, error: null };
+      }
+      // Fastify can defer validation until Node starts writing the response.
+      // Validate before handing off the stream, which owns the snapshot budget.
+      const headers: Record<string, string> = {};
+      const dispose = () => result.stream.destroy();
+      reply.raw.once("close", dispose);
+      result.stream.once("close", () => reply.raw.off("close", dispose));
+      try {
+        const local = request.appContext.env.RUNTIME_PROFILE === "desktop-local";
+        if (query.versionId || local) {
+          headers["x-orchestra-document-version"] = result.versionId;
+          headers["x-orchestra-document-sha256"] = result.checksumSha256;
+          if (local) headers["x-orchestra-document-grant"] = result.grantBinding;
+          else headers["access-control-expose-headers"] = "x-orchestra-document-version, x-orchestra-document-sha256";
+        }
+        headers["content-type"] = result.contentType;
+        headers["content-length"] = String(result.size);
+        headers["content-disposition"] = originalDisposition(result.fileName);
+        for (const [name, value] of Object.entries(headers)) validateHeaderValue(name, value);
+        return reply.headers(headers).send(result.stream);
+      } catch {
+        dispose();
+        if (!reply.raw.headersSent) for (const name of Object.keys(headers)) reply.removeHeader(name);
+        throw new AppError(503, "The original file is unavailable.", "document_bytes_unavailable");
+      }
     })
   );
 

@@ -3,21 +3,22 @@ import { apiEnvelope, apiJson, ApiError } from "./client";
 
 export {
   addDeepResearchToMemory,
+  cancelDeepResearchRun,
   downloadDeepResearchReport,
   getDeepResearchRun,
   getDeepResearchUsage,
   getProjectContextEntry,
   startDeepResearch
 } from "../api";
-export type { DeepResearchResults, DeepResearchSourceKey, DeepResearchUsage, ProjectContextEntry } from "../api";
+export type { DeepResearchResults, DeepResearchRun, DeepResearchSourceKey, DeepResearchUsage, ProjectContextEntry } from "../api";
 
-export const setResearchActionCompletion = (projectId: string, runId: string, actionId: string, completed: boolean) =>
+export const setResearchActionCompletion = (projectId: string, runId: string, actionId: string, completed: boolean, signal?: AbortSignal) =>
   apiJson<{ actionId: string; completed: boolean }>(`/v1/projects/${projectId}/deep-research/${runId}/actions/${encodeURIComponent(actionId)}`, {
-    method: "PUT", body: JSON.stringify({ completed })
+    signal, method: "PUT", body: JSON.stringify({ completed })
   });
 
-export const getResearchSourcePreview = (projectId: string, runId: string, sourceRef: string) =>
-  apiJson<{ title: string; detail: string | null; text: string }>(`/v1/projects/${projectId}/deep-research/${runId}/sources/${encodeURIComponent(sourceRef)}`);
+export const getResearchSourcePreview = (projectId: string, runId: string, sourceRef: string, signal?: AbortSignal) =>
+  apiJson<{ title: string; detail: string | null; text: string }>(`/v1/projects/${projectId}/deep-research/${runId}/sources/${encodeURIComponent(sourceRef)}`, { signal, cache: "no-store" });
 
 export type SavedResearchPage = {
   items: ProjectContextEntry[];

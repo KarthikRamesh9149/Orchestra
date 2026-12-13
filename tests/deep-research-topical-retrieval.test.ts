@@ -43,6 +43,11 @@ describe("Deep Research natural-question uploaded-document retrieval", () => {
     expect(computeStats(merged, [], Date.now()).docs).toBe(2);
     const sourceFiltered = filterCardsBySources([...derived, ...cards] as any, new Set(["docs"]));
     expect(sourceFiltered.map(card => card.sourceType)).toEqual(["document_chunk", "document_chunk"]);
+    const mixed = [...derived, ...["product_brain", "live_doc_section", "project_context_chunk"].map(
+      sourceType => ({ ...derived[0], sourceType })), ...cards];
+    for (const additional of ["web", "calendar", "slack", "github"]) {
+      expect(filterCardsBySources(mixed as any, new Set(["docs", additional]))).toEqual(cards);
+    }
   });
 
   it("does not query raw documents when only another source was selected", async () => {

@@ -1,20 +1,22 @@
 import { useWorkspaceStore } from "../store/workspaceStore";
 import { useChatStore } from "../store/chatStore";
-import { isSharedDesktop } from "./desktop";
 import type { AnchorProvenance, Doc, DocViewerPayload, IntegrationStatus, UserRole } from "./types";
 import type { TimelineEvent } from "./types/timeline";
 import type { LinkedAccount, Session, User } from "./types/profile";
 import type { Integration, Member, MemberRole, Workspace, WorkspaceInvite } from "./types/integrations";
 import {
   API_BASE_URL,
+  ApiError,
   apiBlob,
+  apiEnvelope,
   apiJson,
   apiUploadJson,
   bootstrapBrowserSession,
   ensureCsrfToken,
   rawJson,
   refreshAccessToken,
-  resetApiSession
+  resetApiSession,
+  streamResponseError
 } from "./api/client";
 export { ApiError } from "./api/client";
 export type { UploadProgress } from "./api/client";
@@ -192,18 +194,14 @@ export async function getMe() {
 }
 
 export async function logout() {
-  let confirmed=false;
-  try {
-    const token = await ensureCsrfToken();
-    await rawJson("/v1/auth/logout", {
-      method: "POST",
-      headers: { "X-CSRF-Token": token }
-    });
-    confirmed=true;
-  } finally {
-    // Native shared grants live in main; do not imply sign-out while one remains active.
-    if(confirmed||!isSharedDesktop())clearAuth();
-  }
+  // Neither a lost response nor a malformed success revokes a browser cookie.
+  const token = await ensureCsrfToken();
+  const receipt = await rawJson<{ ok: boolean }>("/v1/auth/logout", {
+    method: "POST",
+    headers: { "X-CSRF-Token": token }
+  });
+  if (receipt?.ok !== true) throw new Error("Sign-out was not confirmed.");
+  clearAuth();
 }
 
 export async function listProjects() {
@@ -226,7 +224,25 @@ type WorkspaceSwitchPayload = {
   user: AuthUser;
 };
 
-function toProjectSummary(workspace: WorkspacePayload): ProjectSummary {
+const unconfirmedWorkspace = () => new ApiError({
+  status: 409, code: "workspace_receipt_invalid",
+  message: "The server could not confirm workspace access. Check the connection and try again."
+});
+const workspaceKey = (value: unknown) => typeof value === "string" && /^[a-zA-Z0-9_-]+$/.test(value);
+type WorkspaceScope = Pick<AuthUser, "id" | "orgId" | "workspaceRoleDefault">;
+
+// Never infer staff access from a missing role or a truthy "current" value.
+// A person can hold different grants in other organizations on the same list.
+function toProjectSummary(workspace: WorkspacePayload, scope?: WorkspaceScope): ProjectSummary {
+  if (!workspaceKey(workspace?.projectId) || !workspaceKey(workspace.organizationId) ||
+      typeof workspace.name !== "string" || !workspace.name.trim() ||
+      (workspace.organizationName !== undefined && typeof workspace.organizationName !== "string") ||
+      (workspace.organizationSlug !== undefined && typeof workspace.organizationSlug !== "string") ||
+      typeof workspace.current !== "boolean" || !["manager", "dev", "client"].includes(workspace.role) ||
+      (scope && workspace.current && workspace.organizationId !== scope.orgId) ||
+      (scope?.orgId === workspace.organizationId && scope.workspaceRoleDefault === "client" && workspace.role !== "client")) {
+    throw unconfirmedWorkspace();
+  }
   return {
     id: workspace.projectId,
     name: workspace.name,
@@ -238,9 +254,20 @@ function toProjectSummary(workspace: WorkspacePayload): ProjectSummary {
   };
 }
 
+function readWorkspaces(rows: WorkspacePayload[], scope?: WorkspaceScope) {
+  if (!Array.isArray(rows) || (scope && (!workspaceKey(scope.id) || !workspaceKey(scope.orgId) ||
+      !["manager", "dev", "client"].includes(scope.workspaceRoleDefault)))) throw unconfirmedWorkspace();
+  const projects = rows.map(row => toProjectSummary(row, scope));
+  if (new Set(projects.map(row => row.id)).size !== projects.length || projects.filter(row => row.current).length > 1) {
+    throw unconfirmedWorkspace();
+  }
+  return projects;
+}
+
 export async function loadBootstrap() {
   const result = await bootstrapBrowserSession<{ user: AuthUser; workspaces: WorkspacePayload[] }>();
-  const projects = result.workspaces.map(toProjectSummary);
+  if (!result?.user) throw unconfirmedWorkspace();
+  const projects = readWorkspaces(result.workspaces, result.user);
   const activeProject = projects.find(project => project.current) ?? null;
   applyUser(result.user);
   if (activeProject) useWorkspaceStore.getState().setActiveProject(activeProject.id, activeProject.name);
@@ -248,26 +275,22 @@ export async function loadBootstrap() {
   return { user: result.user, projects, activeProject };
 }
 
-export async function listWorkspaces() {
+export async function listWorkspaces(scope?: WorkspaceScope) {
   const workspaces = await apiJson<WorkspacePayload[]>("/v1/me/workspaces");
-  return workspaces.map(toProjectSummary);
+  return readWorkspaces(workspaces, scope);
 }
 
 export async function createProject(input: { name: string; description?: string | null }) {
-  return apiJson<ProjectSummary>("/v1/projects", {
+  return apiJson<ProjectSummary & { orgId?: string; createdBy?: string }>("/v1/projects", {
     method: "POST",
     body: JSON.stringify(input)
   });
 }
 
-export async function loadActiveProject() {
-  const projects = await listWorkspaces();
+export async function loadActiveProject(scope?: WorkspaceScope) {
+  const projects = await listWorkspaces(scope);
   const project = projects.find((item) => item.current) ?? null;
-  if (project) {
-    useWorkspaceStore.getState().setActiveProject(project.id, project.name);
-  } else {
-    useWorkspaceStore.getState().clearActiveProject();
-  }
+  // AuthContext persists the result only if this read still owns the selection.
   return { projects, activeProject: project };
 }
 
@@ -275,15 +298,43 @@ export function setActiveProject(project: ProjectSummary) {
   useWorkspaceStore.getState().setActiveProject(project.id, project.name);
 }
 
-export async function switchWorkspace(projectId: string) {
+async function requestWorkspaceSwitch(projectId: string) {
   const result = await apiJson<WorkspaceSwitchPayload>("/v1/me/workspaces/switch", {
     method: "POST",
     body: JSON.stringify({ projectId })
   });
-  const project = toProjectSummary({ ...result.workspace, current: true });
-  applyUser(result.user);
-  useWorkspaceStore.getState().setActiveProject(project.id, project.name);
+  if (result?.workspace?.projectId !== projectId || result.workspace.current !== true ||
+      !workspaceKey(result.user?.id) || result.user.orgId !== result.workspace.organizationId ||
+      !["manager", "dev", "client"].includes(result.user.workspaceRoleDefault)) {
+    throw unconfirmedWorkspace();
+  }
+  const project = toProjectSummary(result.workspace, result.user);
   return { project, user: result.user };
+}
+
+export async function switchWorkspace(projectId: string, expected?: Pick<AuthUser, "id" | "orgId">) {
+  const result = await requestWorkspaceSwitch(projectId);
+  if (expected && (result.user.id !== expected.id || result.user.orgId !== expected.orgId)) throw unconfirmedWorkspace();
+  applyUser(result.user);
+  setActiveProject(result.project);
+  return result;
+}
+
+// A create receipt proves the project exists. Keep its ID separate from the
+// published selection until the session and a fresh membership read agree.
+export async function openCreatedWorkspace(projectId: string, creator: Pick<AuthUser, "id" | "orgId">, isCurrent: () => boolean) {
+  const { user, project } = await requestWorkspaceSwitch(projectId);
+  if (!isCurrent() || user.id !== creator.id || user.orgId !== creator.orgId || project.projectRole !== "manager") {
+    throw new Error("Could not confirm workspace ownership.");
+  }
+  const { activeProject, projects } = await loadActiveProject(user);
+  if (!isCurrent() || activeProject?.id !== projectId || activeProject.organizationId !== creator.orgId ||
+      activeProject.projectRole !== "manager" || projects.filter(item => item.current).length !== 1) {
+    throw new Error("Could not confirm the active workspace.");
+  }
+  applyUser(user);
+  setActiveProject(activeProject);
+  return { user, project: activeProject, projects };
 }
 
 export async function createJoinCode(projectId: string) {
@@ -304,11 +355,27 @@ export async function revokeJoinCode(projectId: string, codeId: string) {
   });
 }
 
-export const getDocs = async (projectId: string, page = 1): Promise<Doc[]> => {
-  const rows = await apiJson<any[]>(`/v1/projects/${projectId}/documents${page > 1 ? `?page=${page}&pageSize=25` : ""}`);
-  const list = Array.isArray(rows) ? rows : (rows as { items?: unknown[] })?.items ?? [];
-  return list.filter(Boolean).map(toDoc);
-};
+const documentPagePath = (projectId: string, page: number) =>
+  `/v1/projects/${projectId}/documents${page > 1 ? `?page=${page}&pageSize=25` : ""}`;
+
+function documentRows(data: unknown): Doc[] {
+  const rows = Array.isArray(data) ? data : (data as { items?: unknown[] } | null)?.items;
+  if (!Array.isArray(rows)) throw new Error("The document list could not be verified.");
+  return rows.filter(Boolean).map(toDoc);
+}
+
+export const getDocs = async (projectId: string, page = 1): Promise<Doc[]> =>
+  documentRows(await apiJson(documentPagePath(projectId, page)));
+
+// The mounted source list must recheck permissions even if a prefetch completed recently.
+export async function getDocumentPage(projectId: string, page = 1, signal?: AbortSignal) {
+  const { data, meta } = await apiEnvelope<unknown, { hasMore?: boolean; page?: number }>(
+    documentPagePath(projectId, page), { signal },
+  );
+  if (meta?.page != null && meta.page !== page) throw new Error("The document page could not be verified.");
+  const rows = documentRows(data);
+  return { rows, hasMore: typeof meta?.hasMore === "boolean" ? meta.hasMore : rows.length === 25 };
+}
 
 export const getDocumentStatus = async (projectId:string,documentId:string,signal?:AbortSignal):Promise<Doc> =>
   toDoc(await apiJson<any>(`/v1/projects/${projectId}/documents/${documentId}`,{signal,cache:'no-store'}));
@@ -424,7 +491,7 @@ export interface SocratesAnswer {
   limitations: string[];
   artifact: SocratesArtifact | null;
   sourceStates: Record<string, SocratesSourceState>;
-  modelMetadata: { provider?: string; model?: string | null; degraded?: boolean };
+  modelMetadata: { provider?: string; model?: string | null; degraded?: boolean; guidanceVersion?: number };
   sessionId: string;
   message: {
     sessionId?: string;
@@ -461,6 +528,7 @@ export interface SocratesSessionRecord {
 }
 
 export interface SocratesHistoryMessage {
+  withheld?: boolean;
   id: string;
   sessionId: string;
   role: "user" | "assistant";
@@ -474,7 +542,7 @@ export interface SocratesHistoryMessage {
     limitations?: string[];
     artifact?: SocratesArtifact | null;
     sourceStates?: Record<string, SocratesSourceState>;
-    modelMetadata?: { provider?: string; model?: string | null; degraded?: boolean };
+    modelMetadata?: { provider?: string; model?: string | null; degraded?: boolean; guidanceVersion?: number };
   } | null;
   createdAt: string;
   citations?: Array<{
@@ -499,7 +567,7 @@ export interface SocratesHistoryMessage {
 }
 
 export const listSocratesSessions = (projectId: string, signal?: AbortSignal) =>
-  apiJson<SocratesSessionSummary[]>(`/v1/projects/${projectId}/socrates/sessions?limit=30`, { signal });
+  apiJson<SocratesSessionSummary[]>(`/v1/projects/${projectId}/socrates/sessions?limit=30`, { signal, cache: "no-store" });
 
 export const createSocratesSession = (projectId: string, signal?: AbortSignal) =>
   apiJson<SocratesSessionRecord>(`/v1/projects/${projectId}/socrates/sessions`, {
@@ -511,7 +579,7 @@ export const createSocratesSession = (projectId: string, signal?: AbortSignal) =
 export const getSocratesHistory = (projectId: string, sessionId: string, signal?: AbortSignal) =>
   apiJson<SocratesHistoryMessage[]>(
     `/v1/projects/${projectId}/socrates/sessions/${sessionId}/messages`,
-    { signal }
+    { signal, cache: "no-store" }
   );
 
 export const deleteSocratesSession = (projectId: string, sessionId: string) =>
@@ -535,10 +603,20 @@ const SOCRATES_SCOPE_SOURCES: Record<Exclude<SocratesScope, "All">, string[]> = 
 
 const SOCRATES_ALL_SOURCES = ["all"];
 
+export type SocratesQuestionSource =
+  | { kind: "document"; documentId: string; versionId: string; parseRevision: number; title: string; anchorId?: string; quote?: string }
+  | { kind: "suggestion"; messageId: string }
+  | { kind: "prior_question"; sessionId: string; messageId: string; questionDigest: string };
+
+export function isSocratesAccessDenied(error: unknown): error is ApiError {
+  return error instanceof ApiError && ([401, 403, 404].includes(error.status) ||
+    error.code === "source_access_changed" || error.code === "socrates_message_not_found");
+}
+
 export const askSocratesV1 = async (
   projectId: string,
   question: string,
-  opts?: { scope?: SocratesScope; sessionId?: string; signal?: AbortSignal }
+  opts?: { scope?: SocratesScope; sessionId?: string; signal?: AbortSignal; questionSource?: SocratesQuestionSource }
 ): Promise<SocratesAnswer> => {
   const scope = opts?.scope ?? "All";
   const selectedSources = scope === "All" ? SOCRATES_ALL_SOURCES : SOCRATES_SCOPE_SOURCES[scope];
@@ -551,13 +629,14 @@ export const askSocratesV1 = async (
     limitations?: string[];
     artifact?: SocratesArtifact | null;
     sourceStates?: Record<string, SocratesSourceState>;
-    modelMetadata?: { provider?: string; model?: string | null; degraded?: boolean };
+    modelMetadata?: { provider?: string; model?: string | null; degraded?: boolean; guidanceVersion?: number };
     sessionId: string;
     message: SocratesAnswer["message"];
   }>(`/v1/projects/${projectId}/socrates/v1/ask`, {
     method: "POST",
     body: JSON.stringify({
       question,
+      questionSource: opts?.questionSource,
       sessionId: opts?.sessionId,
       selectedSources,
       includeArtifacts: true,
@@ -596,16 +675,23 @@ export async function consumeSocratesSse(
     onEvent({ event, data: parsed, id });
   };
 
-  while (true) {
-    if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
-    const { done, value } = await reader.read();
-    buffer += decoder.decode(value, { stream: !done });
-    const frames = buffer.split(/\r?\n\r?\n/);
-    buffer = frames.pop() ?? "";
-    frames.forEach(dispatch);
-    if (done) break;
+  try {
+    while (true) {
+      if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+      const { done, value } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() ?? "";
+      frames.forEach(dispatch);
+      if (done) break;
+    }
+    if (buffer.trim()) dispatch(buffer);
+  } catch (error) {
+    void reader.cancel().catch(() => undefined);
+    throw error;
+  } finally {
+    reader.releaseLock();
   }
-  if (buffer.trim()) dispatch(buffer);
 }
 
 function normalizeSocratesAnswer(result: any, fallbackMessage: SocratesAnswer["message"]): SocratesAnswer {
@@ -653,7 +739,7 @@ export const streamSocratesV1 = async (
   projectId: string,
   question: string,
   sessionId: string | null,
-  opts?: { scope?: SocratesScope; signal?: AbortSignal; handlers?: SocratesStreamHandlers }
+  opts?: { scope?: SocratesScope; signal?: AbortSignal; handlers?: SocratesStreamHandlers; questionSource?: SocratesQuestionSource }
 ): Promise<SocratesAnswer> => {
   const selectedSources = !opts?.scope || opts.scope === "All" ? SOCRATES_ALL_SOURCES : SOCRATES_SCOPE_SOURCES[opts.scope];
   let created: SocratesAnswer["message"] | null = null;
@@ -688,6 +774,12 @@ export const streamSocratesV1 = async (
         createdAt: new Date().toISOString()
       });
     } else if (event === "error") {
+      // An SSE response has already committed HTTP 200. A later withdrawal
+      // is terminal even if a buffered delta or done frame follows it.
+      const status = payload?.status ?? (payload?.code === "source_access_changed" ? 409
+        : payload?.code === "socrates_message_not_found" ? 404 : 0);
+      const denied = new ApiError({status, code: payload?.code ?? "stream_error", message: "Chat access changed."});
+      if (isSocratesAccessDenied(denied)) throw denied;
       const error = new Error(payload?.message ?? "Socrates streaming failed.");
       error.name = payload?.code === "generation_cancelled" ? "AbortError" : "SocratesStreamError";
       terminalError = error;
@@ -703,14 +795,11 @@ export const streamSocratesV1 = async (
       method: "POST",
       credentials: "include",
       headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
-      body: JSON.stringify({ question, sessionId, selectedSources, includeArtifacts: true, mode: "ask" }),
+      body: JSON.stringify({ question, questionSource: opts?.questionSource, sessionId, selectedSources, includeArtifacts: true, mode: "ask" }),
       signal: opts?.signal
     });
-    if (response.status === 401 && retryAuth && await refreshAccessToken()) return openInitialStream(false);
-    if (!response.ok) {
-      const payload = await response.json().catch(() => null);
-      throw new Error(payload?.error?.message ?? `Socrates stream failed: ${response.status}`);
-    }
+    if (response.status === 401 && retryAuth && await refreshAccessToken().catch(() => false)) return openInitialStream(false);
+    if (!response.ok) throw await streamResponseError(response);
     return response;
   };
 
@@ -718,7 +807,7 @@ export const streamSocratesV1 = async (
     await consumeSocratesSse(await openInitialStream(), handleEvent, opts?.signal);
   } catch (error) {
     if (opts?.signal?.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
-    if (!created) throw error;
+    if (!created || isSocratesAccessDenied(error)) throw error;
   }
   if (terminalError) throw terminalError;
   if (completed) return completed;
@@ -733,16 +822,17 @@ export const streamSocratesV1 = async (
           `${API_BASE_URL}/v1/projects/${projectId}/socrates/sessions/${acceptedSessionId}/messages/${acceptedAssistantMessageId}/stream?offset=${encodeURIComponent(String(accumulated.length))}`,
           { credentials: "include", signal: opts?.signal }
         );
-        if (response.status === 401 && retryAuth && await refreshAccessToken()) return openResume(false);
+        if (response.status === 401 && retryAuth && await refreshAccessToken().catch(() => false)) return openResume(false);
         return response;
       };
       const response = await openResume();
-      if (!response.ok) throw new Error(`Could not reconnect to Socrates: ${response.status}`);
+      if (!response.ok) throw await streamResponseError(response);
       await consumeSocratesSse(response, handleEvent, opts?.signal);
       if (terminalError) throw terminalError;
       if (completed) return completed;
     } catch (error) {
       if (opts?.signal?.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
+      if (isSocratesAccessDenied(error)) throw error;
       if (attempt === maxReconnects) throw error;
     }
   }
@@ -758,14 +848,50 @@ export const cancelSocratesV1 = (
   { method: "POST", body: JSON.stringify({}) }
 );
 
-export const getDocViewer = async (projectId: string, docId: string, target?: { versionId?: string; anchorId?: string }, signal?: AbortSignal): Promise<DocViewerPayload> => {
-  const query = target ? `?${new URLSearchParams({ ...(target.versionId ? { versionId: target.versionId } : {}), ...(target.anchorId ? { anchorId: target.anchorId } : {}) })}` : "";
-  return apiJson<DocViewerPayload>(`/v1/projects/${projectId}/documents/${docId}/view${query}`, { signal });
+export const getDocViewer = async (projectId: string, docId: string, target?: {
+  versionId?: string; anchorId?: string; page?: number; pageSize?: number;
+}, signal?: AbortSignal): Promise<DocViewerPayload> => {
+  const params = new URLSearchParams();
+  if (target?.versionId) params.set("versionId", target.versionId);
+  if (target?.anchorId) params.set("anchorId", target.anchorId);
+  else if (target?.page) {
+    params.set("page", String(target.page));
+    if (target.pageSize) params.set("pageSize", String(target.pageSize));
+  }
+  const query = params.size ? `?${params}` : "";
+  return apiJson<DocViewerPayload>(`/v1/projects/${projectId}/documents/${docId}/view${query}`, { signal, cache: "no-store" });
 };
 
-export const getDocFileBlob = async (projectId: string, docId: string, signal?: AbortSignal): Promise<Blob> => {
-  const { blob } = await apiBlob(`/v1/projects/${projectId}/documents/${docId}/file`, { signal });
-  return blob;
+const unverifiedDocument = () => new ApiError({
+  status: 409, code: "source_access_changed", message: "Cannot verify access. Reopen the source and try again."
+});
+
+export const getDocFileBlob = async (projectId: string, docId: string, versionId: string, signal?: AbortSignal): Promise<Blob> => {
+  if (typeof versionId !== "string" || !versionId.trim()) throw unverifiedDocument();
+  const path = `/v1/projects/${projectId}/documents/${docId}/file?versionId=${encodeURIComponent(versionId)}`;
+  try {
+    const { blob } = await apiBlob(path, { signal, async verify(response, bytes, transferSignal) {
+      const digest = response.headers.get("x-orchestra-document-sha256");
+      if (response.status !== 200 || !bytes.size || bytes.size > 55 * 1024 * 1024 ||
+          response.headers.get("x-orchestra-document-version") !== versionId ||
+          !digest || !/^[a-f0-9]{64}$/.test(digest)) throw unverifiedDocument();
+      const hash = await crypto.subtle.digest("SHA-256", await bytes.arrayBuffer());
+      const actual = Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, "0")).join("");
+      if (actual !== digest) throw unverifiedDocument();
+
+      // The transfer and digest can outlive access. Recheck the same current
+      // revision before releasing any bytes to the browser's download action.
+      transferSignal.throwIfAborted();
+      const current = await apiJson<{ versionId: string; checksumSha256: string }>(
+        path + "&verify=1", { signal: transferSignal, cache: "no-store" }
+      );
+      if (current?.versionId !== versionId || current.checksumSha256 !== digest) throw unverifiedDocument();
+    } });
+    return blob;
+  } catch (error) {
+    if (signal?.aborted || (error instanceof ApiError && [401, 403, 404, 410].includes(error.status))) throw error;
+    throw unverifiedDocument();
+  }
 };
 
 export const getAnchorProvenance = async (
@@ -900,11 +1026,15 @@ function toDoc(row: any): Doc {
   const sourceLabel = externalSource ? (row.sourceLabel || row.sourceProvider) : "Uploaded";
   return {
     id: row.id ?? row.documentId,
+    // A historical or fallback display row is never a save expectation.
+    currentVersionId: typeof row.currentVersion?.id === "string" && row.currentVersion.isCurrent !== false &&
+      (row.currentVersionId === undefined || row.currentVersionId === row.currentVersion.id)
+      ? row.currentVersion.id : undefined,
     name: title,
     type: version.mimeType?.includes("wordprocessingml") ? "srs" : "spec",
     fileName,
     size: fileSize > 0 ? `${(fileSize / 1024 / 1024).toFixed(1)} MB` : sourceLabel,
-    pages: version.pageCount ?? 1,
+    pages: Number.isSafeInteger(version.pageCount) && version.pageCount > 0 ? version.pageCount : undefined,
     status: version.status === "failed" ? "failed" : version.status === "ready" ? "ready" : version.status === "partial" ? "partial" : "processing",
     uploadedBy: "Project member",
     uploadedAt: row.createdAt ? new Date(row.createdAt).toLocaleDateString() : "Recently",
@@ -974,27 +1104,33 @@ export interface ProjectContextEntry {
 export const getProjectContextEntry = async (projectId: string, contextId: string) =>
   apiJson<ProjectContextEntry>(`/v1/projects/${projectId}/context/${contextId}`);
 
-export const startDeepResearch = async (projectId: string, input: DeepResearchInput): Promise<DeepResearchRun> => {
+export const startDeepResearch = async (projectId: string, input: DeepResearchInput, signal?: AbortSignal): Promise<DeepResearchRun> => {
   return apiJson<DeepResearchRun>(`/v1/projects/${projectId}/deep-research`, {
-    method: "POST",
+    signal, method: "POST",
     body: JSON.stringify(input)
   });
 };
 
-export const getDeepResearchRun = async (projectId: string, runId: string): Promise<DeepResearchRun> => {
-  return apiJson<DeepResearchRun>(`/v1/projects/${projectId}/deep-research/${runId}`);
+export const getDeepResearchRun = async (projectId: string, runId: string, signal?: AbortSignal): Promise<DeepResearchRun> => {
+  return apiJson<DeepResearchRun>(`/v1/projects/${projectId}/deep-research/${runId}`, { signal, cache: "no-store" });
 };
 
-export const getDeepResearchUsage = async (projectId: string): Promise<DeepResearchUsage> => {
-  return apiJson<DeepResearchUsage>(`/v1/projects/${projectId}/deep-research/usage`);
+export const cancelDeepResearchRun = (projectId: string, runId: string, signal?: AbortSignal) =>
+  apiJson<DeepResearchRun>(`/v1/projects/${encodeURIComponent(projectId)}/deep-research/${encodeURIComponent(runId)}/cancel`, {
+    method: "POST", body: JSON.stringify({}), signal
+  });
+
+export const getDeepResearchUsage = async (projectId: string, signal?: AbortSignal): Promise<DeepResearchUsage> => {
+  return apiJson<DeepResearchUsage>(`/v1/projects/${projectId}/deep-research/usage`, { signal, cache:"no-store" });
 };
 
 export const addDeepResearchToMemory = async (
   projectId: string,
-  runId: string
+  runId: string,
+  signal?: AbortSignal
 ): Promise<{ success: boolean; memoryEntryId: string; createdAt: string; destination: { type: "project_context"; route: string; apiPath: string } }> => {
   return apiJson(`/v1/projects/${projectId}/deep-research/${runId}/add-to-memory`, {
-    method: "POST",
+    signal, method: "POST",
     body: JSON.stringify({})
   });
 };
@@ -1006,14 +1142,20 @@ export const downloadDeepResearchReport = async (
   signal?: AbortSignal
 ): Promise<void> => {
   const { blob, filename } = await apiBlob(`/v1/projects/${projectId}/deep-research/${runId}/export?format=${format}`, { signal });
+  // A transport can deliver a buffered response after the dialog has closed.
+  signal?.throwIfAborted();
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
   link.download = filename ?? `deep-research-report.${format === "pdf" ? "pdf" : "md"}`;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(url);
+  try {
+    document.body.appendChild(link);
+    signal?.throwIfAborted();
+    link.click();
+  } finally {
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
 };
 
 // ─── Shared mapping helpers ─────────────────────────────────────────────────
@@ -1076,14 +1218,6 @@ export const createProjectTimelineEvent = async (
     body: JSON.stringify(input)
   });
   return mapTimelineEvent(item);
-};
-
-export const acceptTimelineProposal = async (projectId: string, proposalId: string): Promise<void> => {
-  await apiJson(`/v1/projects/${projectId}/change-proposals/${proposalId}/accept`, { method: "POST", body: JSON.stringify({}) });
-};
-
-export const rejectTimelineProposal = async (projectId: string, proposalId: string): Promise<void> => {
-  await apiJson(`/v1/projects/${projectId}/change-proposals/${proposalId}/reject`, { method: "POST", body: JSON.stringify({}) });
 };
 
 // ─── Settings: integrations ─────────────────────────────────────────────────
@@ -1322,7 +1456,7 @@ export const disconnectIntegration = async (projectId: string, provider: string,
 
 // ─── Settings: workspace + members ──────────────────────────────────────────
 export const getWorkspace = async (projectId: string): Promise<Workspace> => {
-  const s = await apiJson<any>(`/v1/projects/${projectId}/settings`);
+  const s = await apiJson<any>(`/v1/projects/${projectId}/settings`, { cache: "no-store" });
   return { id: s.projectId, name: s.name, slug: s.slug, createdAt: s.createdAt, plan: "beta" };
 };
 
@@ -1331,9 +1465,7 @@ export const updateWorkspace = async (projectId: string, input: { name: string }
     method: "PATCH",
     body: JSON.stringify({ name: input.name })
   });
-  const workspace = { id: s.projectId, name: s.name, slug: s.slug, createdAt: s.createdAt, plan: "beta" as const };
-  useWorkspaceStore.getState().setWorkspaceName(workspace.name);
-  return workspace;
+  return { id: s.projectId, name: s.name, slug: s.slug, createdAt: s.createdAt, plan: "beta" };
 };
 
 function mapMember(m: any, currentEmail: string | null): Member {
@@ -1345,7 +1477,8 @@ function mapMember(m: any, currentEmail: string | null): Member {
     initials: initialsFor(name),
     avatarColor: colorForSeed(m.userId ?? m.id),
     role: m.projectRole as MemberRole,
-    canApproveTruthChanges: m.projectRole === "manager" || Boolean(m.canApproveTruthChanges),
+    canApproveTruthChanges: m.isActive === true && m.user?.isActive !== false &&
+      (m.projectRole === "manager" || m.projectRole === "dev") && m.canApproveTruthChanges === true,
     status: m.isActive ? "active" : "pending",
     isCurrentUser: Boolean(currentEmail && m.user?.email && m.user.email === currentEmail)
   };
@@ -1353,7 +1486,7 @@ function mapMember(m: any, currentEmail: string | null): Member {
 
 export const getMembersList = async (projectId: string): Promise<Member[]> => {
   const currentEmail = useWorkspaceStore.getState().profileEmail ?? null;
-  const result = await apiJson<{ members: any[] }>(`/v1/projects/${projectId}/members`);
+  const result = await apiJson<{ members: any[] }>(`/v1/projects/${projectId}/members`, { cache: "no-store" });
   return (result.members ?? []).filter((m) => m.isActive !== false).map((m) => mapMember(m, currentEmail));
 };
 
@@ -1387,7 +1520,7 @@ function mapWorkspaceInvite(value: any): WorkspaceInvite {
 }
 
 export const listWorkspaceInvites = async (projectId: string): Promise<WorkspaceInvite[]> => {
-  const result = await apiJson<any[]>(`/v1/projects/${projectId}/join-codes`);
+  const result = await apiJson<any[]>(`/v1/projects/${projectId}/join-codes`, { cache: "no-store" });
   return result.map(mapWorkspaceInvite);
 };
 

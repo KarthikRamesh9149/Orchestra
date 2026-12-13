@@ -1,3 +1,4 @@
+import { lineageDigest } from "../src/lib/retrieval/lineage-digest.js";
 import { describe, expect, it, vi } from "vitest";
 import { BrainService } from "../src/modules/brain/service.js";
 import {
@@ -7,9 +8,44 @@ import {
   sourcePackageSchema
 } from "../src/modules/brain/schemas.js";
 
+const manager = { projectMember: { findFirst: vi.fn(async () => ({ projectRole: "manager", project: { orgId: "org-1" } })) } };
+const manifest = { __lineage: { v: 1, refs: [] } };
 describe("BrainService", () => {
+  it("denies even independent decisions and empty history after project withdrawal", async () => {
+    const prisma = {
+      projectMember: { findFirst: vi.fn().mockResolvedValue(null) },
+      artifactVersion: { findFirst: vi.fn().mockResolvedValue(null), findMany: vi.fn().mockResolvedValue([]) },
+      decisionRecord: { findMany: vi.fn().mockResolvedValue([
+        { id: "protected", statement: "No longer visible", acceptedBy: "actor", acceptedAt: new Date(), status: "accepted" }
+      ]) },
+      specChangeProposal: { findMany: vi.fn().mockResolvedValue([]) }
+    };
+    const service = new BrainService(prisma as never, {} as never, {} as never,
+      { ensureProjectAccess: async () => ({ projectRole: "manager" }) } as never, {} as never);
+    await expect(service.getCurrentBrain("project-1", "user-1")).rejects.toMatchObject({ code: "source_access_changed" });
+    await expect(service.getBrainVersions("project-1", "user-1")).rejects.toMatchObject({ code: "source_access_changed" });
+  });
+
+  it("denies a now-client reader an earlier internal role even without a signed route", async () => {
+    const prisma = {
+      projectMember: { findFirst: vi.fn().mockResolvedValue({ projectRole: "client", project: { orgId: "org-1" } }) },
+      project: { findFirst: vi.fn().mockResolvedValue({ name: "Project", description: null }) },
+      artifactVersion: { findFirst: vi.fn().mockResolvedValue(null), findMany: vi.fn().mockResolvedValue([]) },
+      decisionRecord: { findMany: vi.fn().mockResolvedValue([
+        { id: "private", statement: "Internal decision", acceptedBy: "actor", acceptedAt: new Date(), status: "accepted" }
+      ]) },
+      specChangeProposal: { findMany: vi.fn().mockResolvedValue([]) }
+    };
+    const service = new BrainService(prisma as never, {} as never, {} as never,
+      { ensureProjectAccess: async () => ({ projectRole: "dev" }) } as never, {} as never);
+    await expect(service.getCurrentBrain("project-1", "user-1")).rejects.toMatchObject({ code: "source_access_changed" });
+    await expect(service.getBrainVersions("project-1", "user-1")).rejects.toMatchObject({ code: "source_access_changed" });
+  });
+
   it("returns unresolved areas and accepted decisions in the current brain read model", async () => {
     const prisma = {
+      ...manager,
+      project: { findFirst: vi.fn().mockResolvedValue({ name: "Project", description: null }) },
       artifactVersion: {
         findFirst: vi
           .fn()
@@ -17,6 +53,7 @@ describe("BrainService", () => {
             id: "brain-1",
             versionNumber: 3,
             payloadJson: {
+              ...manifest,
               whatTheProductIs: "A product brain",
               whoItIsFor: ["Managers"],
               mainFlows: ["Ingest docs"],
@@ -44,6 +81,7 @@ describe("BrainService", () => {
             id: "decision-1",
             title: "Keep managers as approvers",
             statement: "Managers remain the only truth approvers",
+            acceptedBy: "manager-1", acceptedAt: new Date(),
             status: "accepted"
           }
         ])
@@ -73,12 +111,14 @@ describe("BrainService", () => {
   it("invalidates Socrates suggestions when a new accepted artifact version is created", async () => {
     const deleteMany = vi.fn().mockResolvedValue(undefined);
     const prisma = {
+      ...manager,
       artifactVersion: {
         findFirst: vi
           .fn()
           .mockResolvedValueOnce({
             id: "source-1",
             payloadJson: {
+              ...manifest,
               projectSummary: "Product source " + "x".repeat(20_000),
               actors: ["Manager"],
               features: ["Upload"],
@@ -94,6 +134,7 @@ describe("BrainService", () => {
           .mockResolvedValueOnce({
             id: "clarified-1",
             payloadJson: {
+              ...manifest,
               summary: "Clarified truth",
               targetUsers: ["Manager"],
               flows: ["Upload"],
@@ -109,6 +150,7 @@ describe("BrainService", () => {
           .mockResolvedValueOnce({
             id: "graph-1",
             payloadJson: {
+              ...manifest,
               nodes: [],
               edges: [],
               criticalPaths: [],
@@ -133,11 +175,13 @@ describe("BrainService", () => {
       },
       $transaction: vi.fn(async (callback) =>
         callback({
+          ...manager,
+          $queryRaw: vi.fn(async () => [{ id: "project-1" }]),
+          specChangeProposal: prisma.specChangeProposal, decisionRecord: prisma.decisionRecord, jobRun: prisma.jobRun,
           artifactVersion: {
-            findFirst: vi
-              .fn()
-              .mockResolvedValueOnce({ id: "old-brain", versionNumber: 2, changeSummary: "old" })
-              .mockResolvedValueOnce({ id: "old-brain", versionNumber: 2, changeSummary: "old" }),
+            findMany: vi.fn(async () => Promise.all(prisma.artifactVersion.findFirst.mock.results.slice(0, 3)
+              .map(async ({ value }: any) => ({ ...(await value), status: "accepted" })))),
+            findFirst: prisma.artifactVersion.findFirst,
             updateMany: vi.fn().mockResolvedValue(undefined),
             create: vi.fn().mockResolvedValue({
               id: "new-brain",
@@ -190,7 +234,7 @@ describe("BrainService", () => {
     });
   });
 
-  it("generates source packages from current parsed document versions only", async () => {
+  it.each([0, 60])("uses current source versions with %i withheld context chunks before the first eligible entry", async hidden => {
     const now = new Date("2026-01-05T00:00:00.000Z");
     const oldVersion = {
       id: "ver-old",
@@ -260,6 +304,11 @@ describe("BrainService", () => {
       },
       documentVersion: {
         findMany: vi.fn(async (args?: any) => {
+          if (args?.select?.checksumSha256) return [currentVersion, partialVersion, generatedVersion].map(v => ({
+            ...v, document: { currentVersionId: v.id },
+            lineageJson: v === generatedVersion ? { __lineage: { v: 1, refs: [{ kind: "project", id: "project-1",
+              hash: lineageDigest({ name: "test", description: null }) }] } } : null
+          }));
           if (args?.where?.id?.in) {
             return [currentVersion, partialVersion, generatedVersion];
           }
@@ -302,6 +351,9 @@ describe("BrainService", () => {
         findMany: vi.fn().mockResolvedValue([
           {
             id: "context-chunk-1",
+            chunkIndex: 0,
+            rawText: "Client PM said onboarding must support KYC before payment setup.",
+            lexicalText: "KYC onboarding decision\ndecision_note\n\n\n\nClient PM said onboarding must support KYC before payment setup.",
             contextEntryId: "context-1",
             contextualText: "Manual context: decision_note / KYC onboarding decision — Client PM said onboarding must support KYC before payment setup.",
             updatedAt: now,
@@ -309,7 +361,7 @@ describe("BrainService", () => {
               id: "context-1",
               title: "KYC onboarding decision",
               type: "decision_note",
-              bodyHash: "context-hash-1"
+              status: "active", body: "Client PM said onboarding must support KYC before payment setup.", bodyHash: "context-hash-1"
             }
           }
         ])
@@ -317,7 +369,10 @@ describe("BrainService", () => {
       artifactVersion: {
         findFirst: vi.fn()
       },
+      projectContextEntry: { findMany: vi.fn(async () => [{ id: "context-1", source: "manual", bodyHash: "context-hash-1" }]) },
       project: {
+        findUnique: vi.fn().mockResolvedValue({ orgId: "org-1" }),
+        findFirst: vi.fn(async () => ({ name: "test", description: null })),
         findUniqueOrThrow: vi.fn().mockResolvedValue({ id: "project-1", orgId: "org-1" })
       },
       jobRun: {
@@ -328,6 +383,8 @@ describe("BrainService", () => {
       },
       $transaction: vi.fn(async (callback) =>
         callback({
+          ...prisma, ...manager,
+          $queryRaw: vi.fn(async () => [{ orgId: "org-1" }]),
           artifactVersion: {
             findFirst: vi.fn().mockResolvedValue(null),
             updateMany: vi.fn().mockResolvedValue(undefined),
@@ -346,10 +403,19 @@ describe("BrainService", () => {
       { generateObject } as any,
       { enqueue: vi.fn() } as any,
       { ensureProjectAccess: vi.fn(), ensureProjectManager: vi.fn() } as any,
-      { record: vi.fn() } as any
+      { recordWithClient: vi.fn() } as any
     );
 
+    if (hidden) {
+      const [candidate] = await prisma.projectContextChunk.findMany();
+      prisma.projectContextChunk.findMany.mockClear();
+      prisma.projectContextChunk.findMany.mockResolvedValueOnce(Array.from({ length: hidden }, (_, i) => ({
+        ...candidate, id: "withheld-chunk-" + i, contextEntryId: "withheld-" + i,
+        contextEntry: { ...candidate.contextEntry, id: "withheld-" + i }
+      })));
+    }
     await service.generateSourcePackage("project-1", "manager-1");
+    if (hidden) expect(prisma.projectContextChunk.findMany).toHaveBeenCalledWith(expect.objectContaining({ skip: 60 }));
 
     expect(generateObject).not.toHaveBeenCalled();
     const persistedPayload = JSON.stringify(artifactCreate.mock.calls[0][0].data.payloadJson);
@@ -357,6 +423,7 @@ describe("BrainService", () => {
     expect(persistedPayload).toContain("Partial current parsed section should feed the source package");
     expect(persistedPayload).toContain("Generated onboarding section should feed the source package");
     expect(persistedPayload).toContain("KYC onboarding decision");
+    expect(persistedPayload).not.toContain("withheld-");
     expect(persistedPayload).not.toContain("Old stale billing section");
     expect(artifactCreate.mock.calls[0][0].data.sourceRefsJson).toEqual(
       expect.arrayContaining([
@@ -447,6 +514,13 @@ describe("BrainService", () => {
 
   it("returns a client-safe current brain projection", async () => {
     const prisma = {
+      projectMember: { findFirst: vi.fn(async () => ({ projectRole: "client", project: { orgId: "org-1" } })) },
+      documentSection: { findMany: vi.fn(async () => [{
+        id: "sec-shared", documentVersionId: "version-shared", normalizedText: "Shared excerpt", parseRevision: 1
+      }]) },
+      documentVersion: { findMany: vi.fn(async () => [{
+        id: "version-shared", document: { currentVersionId: "version-shared" }, parseRevision: 1
+      }]) },
       artifactVersion: {
         findFirst: vi
           .fn()
@@ -465,7 +539,8 @@ describe("BrainService", () => {
               recentAcceptedChanges: [{ proposalId: "proposal-internal", title: "Internal proposal", summary: "Internal summary" }],
               evidenceRefs: [
                 { documentId: "doc-shared", excerpt: "Shared excerpt" },
-                { documentId: "doc-internal", excerpt: "Internal excerpt" }
+                { documentId: "doc-internal", excerpt: "Internal excerpt" },
+                { documentId: "doc-shared", excerpt: "Shared excerpt", contextChunkId: "Internal identifier" }
               ]
             },
             sourceRefsJson: [],
@@ -506,7 +581,7 @@ describe("BrainService", () => {
           })
       },
       document: {
-        findMany: vi.fn().mockResolvedValue([{ id: "doc-shared" }])
+        findMany: vi.fn().mockResolvedValue([{ id: "doc-shared", currentVersionId: "version-shared" }])
       },
       decisionRecord: {
         findMany: vi.fn().mockResolvedValue([
@@ -535,6 +610,8 @@ describe("BrainService", () => {
     expect(result.acceptedDecisions).toEqual([]);
     expect(result.recentAcceptedChanges).toEqual([]);
     expect(result.currentBrain).not.toBeNull();
+    expect(JSON.stringify(result)).not.toContain("Internal");
+    expect(JSON.stringify(result)).not.toContain("Pending launch wording");
     expect(result.currentBrain!.payload!.evidenceRefs).toEqual([{ documentId: "doc-shared", excerpt: "Shared excerpt" }]);
   });
 });

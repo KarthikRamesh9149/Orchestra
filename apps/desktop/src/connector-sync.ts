@@ -1,3 +1,4 @@
+import {verifySourceAccess,reconcileSourceAccess} from './source-access.js';
 import {createHash} from 'node:crypto';
 import {finishedTarget,syncTargetSchema,type SyncTarget,type SyncCheckpoint} from './connector-sync-state.js';
 import type {ProtectedSettingsStore} from './protected-settings.js';
@@ -54,33 +55,47 @@ export async function refreshSelectedSource(target:SyncTarget,settings:Protected
  const fetcher:typeof fetch=(input,options)=>fetch(input,{...options,signal:signal?AbortSignal.any([signal,...(options?.signal?[options.signal]:[])]):options?.signal});
  const available=await host.request({operation:'workspace.list'});
  if(!available.ok||!Array.isArray(available.data)||!available.data.some(p=>p.id===target.projectId))throw new Error('Workspace access unavailable');
- let state=await settings.read();
+ let state=await reconcileSourceAccess(settings,host);
+ // A queued target may predate a replacement OAuth grant. Use only the
+ // selection and continuation saved under the current protected settings.
+ const saved=state.syncTargets?.find(row=>row.id===target.id&&row.projectId===target.projectId&&
+  row.provider===target.provider&&selectionId(row)===selectionId(target));
+ if(!saved)throw new Error(target.provider==='drive'?'Drive selection changed':'Source grant changed');
+ target=saved;
  const persist=async(command:Parameters<HostClient['request']>[0])=>{signal?.throwIfAborted();const result=await host.request(command);if(!result.ok)throw new Error('Source persistence failed');return result.data;};
  if(target.provider==='github'){
   if(!state.github||target.resourceIds.length!==1)throw new Error('GitHub disconnected');
-  const credential=await refreshGitHub(state.github,fetcher,signal);await settings.write({...state,github:credential});
-  const {checkpoint,...snapshot}=await readGitHubSnapshot(credential,Number(target.resourceIds[0]),fetcher,
-   target.checkpoint?.provider==='github'?target.checkpoint.cursor:undefined);
-  const data=await persist({operation:'desktop.github.ingest',projectId:target.projectId,...snapshot});
-  await saveCheckpoint(settings,target,checkpoint?{provider:'github',cursor:checkpoint}:null);
-  return {...data as object,inProgress:!!checkpoint};
+  return verifySourceAccess(settings,host,'github',target.resourceIds[0],async access=>{
+   const credential=await refreshGitHub(state.github!,fetcher,signal);await access.save({...state,github:credential});
+   const {checkpoint,...snapshot}=await readGitHubSnapshot(credential,Number(target.resourceIds[0]),fetcher,
+    target.checkpoint?.provider==='github'?target.checkpoint.cursor:undefined,access.inventory);
+   const data=await persist({operation:'desktop.github.ingest',projectId:target.projectId,...snapshot});
+   await saveCheckpoint(settings,target,checkpoint?{provider:'github',cursor:checkpoint}:null);
+   return {...data as object,inProgress:!!checkpoint};
+  },state);
  }
  if(target.provider==='slack'){
   if(!state.slack||state.slack.teamId!==target.teamId||target.resourceIds.length!==1)throw new Error('Slack grant changed');
-  const credential=await refreshSlack(state.slack,fetcher);await settings.write({...state,slack:credential});
-  const channel=(await listSlackChannels(credential,fetcher)).find(c=>c.id===target.resourceIds[0]);if(!channel)throw new Error('Selected channel unavailable');
-  const {checkpoint,...snapshot}=await readSlackChannel(credential,channel,fetcher,
-   target.checkpoint?.provider==='slack'?target.checkpoint.cursor:undefined);
-  const data=await persist({operation:'desktop.slack.ingest',projectId:target.projectId,teamId:credential.teamId,teamName:credential.teamName,channel,...snapshot});
-  const historyLimited=!checkpoint&&!snapshot.snapshot.complete;
-  await saveCheckpoint(settings,target,checkpoint?{provider:'slack',cursor:checkpoint}:null,historyLimited);
-  return {...data as object,inProgress:!!checkpoint,historyLimited};
+  return verifySourceAccess(settings,host,'slack',target.resourceIds[0],async access=>{
+   const credential=await refreshSlack(state.slack!,fetcher);await access.save({...state,slack:credential});
+   const channels=await listSlackChannels(credential,fetcher);
+   await access.inventory(channels);
+   const channel=channels.find(c=>c.id===target.resourceIds[0]);if(!channel)throw new Error('Selected channel unavailable');
+   const {checkpoint,...snapshot}=await readSlackChannel(credential,channel,fetcher,
+    target.checkpoint?.provider==='slack'?target.checkpoint.cursor:undefined);
+   const data=await persist({operation:'desktop.slack.ingest',projectId:target.projectId,teamId:credential.teamId,teamName:credential.teamName,channel,...snapshot});
+   const historyLimited=!checkpoint&&!snapshot.snapshot.complete;
+   await saveCheckpoint(settings,target,checkpoint?{provider:'slack',cursor:checkpoint}:null,historyLimited);
+   return {...data as object,inProgress:!!checkpoint,historyLimited};
+  },state);
  }
  if(!state.drive||target.resourceIds.some(id=>!state.drive!.fileIds.includes(id)))throw new Error('Drive selection changed');
  const files=[];
  for(const id of target.resourceIds){
-  signal?.throwIfAborted();const credential=await refreshDrive(state.drive!,fetcher);state={...state,drive:credential};await settings.write(state);
-  files.push(await importSelectedDriveRevision(target.projectId,credential,id,host,signal,fetcher));
+  files.push(await verifySourceAccess(settings,host,'drive',id,async access=>{
+   signal?.throwIfAborted();const credential=await refreshDrive(state.drive!,fetcher);state={...state,drive:credential};await access.save(state);
+   return importSelectedDriveRevision(target.projectId,credential,id,host,signal,fetcher);
+  },state));
  }
  return {saved:files.length,files};
 }

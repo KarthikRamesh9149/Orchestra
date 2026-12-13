@@ -10,6 +10,67 @@ const sessionId = "22222222-2222-4222-8222-222222222222";
 describe("Socrates session API", () => {
   beforeEach(() => clearAuth());
 
+  it.each([
+    {code:"source_access_changed", status:undefined, expected:409},
+    {code:"socrates_message_not_found", status:undefined, expected:404},
+    {code:"forbidden", status:403, expected:403},
+  ])("ends the stream immediately after $code, without a later delta or reconnect", async ({code,status,expected}) => {
+    const onDelta = vi.fn();
+    const onReconnect = vi.fn();
+    server.use(
+      http.get(`${api}/v1/auth/csrf`, () => HttpResponse.json({data:{csrfToken:"test"}})),
+      http.post(`${api}/v1/projects/${projectId}/socrates/messages/stream/v1`, () =>
+        new HttpResponse('event: message_created\ndata: {"sessionId":"accepted","userMessageId":"user","assistantMessageId":"answer"}\n\n' +
+          'event: error\ndata: ' + JSON.stringify({code,status}) + '\n\nevent: delta\ndata: {"text":"blocked"}\n\n',
+          { headers: {"Content-Type":"text/event-stream"} })),
+    );
+    await expect(streamSocratesV1(projectId, "Question", null, {handlers:{onDelta,onReconnect}}))
+      .rejects.toMatchObject({name:"ApiError",status:expected,code});
+    expect(onDelta).not.toHaveBeenCalled();
+    expect(onReconnect).not.toHaveBeenCalled();
+  });
+
+  it("sends the exact document binding on a direct ask and a streamed question", async () => {
+    const questionSource = {kind:"document" as const,documentId:"doc",versionId:"v1",parseRevision:2,title:"Pilot",anchorId:"a",quote:"Pilot quote"};
+    const bodies: unknown[] = [];
+    const result = {answer_md:"OK",message:{userMessageId:"user",assistantMessageId:"answer",createdAt:"2026-12-12T00:00:00Z"}};
+    server.use(
+      http.get(`${api}/v1/auth/csrf`, () => HttpResponse.json({data:{csrfToken:"test"}})),
+      http.post(`${api}/v1/projects/${projectId}/socrates/messages/stream/v1`, async ({request}) => {
+        bodies.push(await request.json());
+        return new HttpResponse("event: done\ndata: " + JSON.stringify(result) + "\n\n",{headers:{"Content-Type":"text/event-stream"}});
+      }),
+      http.post(`${api}/v1/projects/${projectId}/socrates/v1/ask`, async ({request}) => {
+        bodies.push(await request.json());
+        return HttpResponse.json({data:result});
+      }),
+    );
+    await askSocratesV1(projectId,"Question", {questionSource});
+    await streamSocratesV1(projectId,"Question", null, {questionSource});
+    expect(bodies).toEqual([expect.objectContaining({questionSource}),expect.objectContaining({questionSource})]);
+  });
+
+  it.each([401, 403, 404])("retains HTTP %i on an initial or resumed message and stops reconnecting", async status => {
+    const denial = () => HttpResponse.json({error:{code:"access_changed",message:"Access changed"}}, {status});
+    let attempts = 0;
+    server.use(
+      http.get(`${api}/v1/auth/csrf`, () => HttpResponse.json({data:{csrfToken:"test"}})),
+      http.post(`${api}/v1/auth/refresh`, denial),
+      http.post(`${api}/v1/projects/${projectId}/socrates/messages/stream/v1`, denial),
+      http.post(`${api}/v1/projects/${projectId}/socrates/sessions/${sessionId}/messages/stream/v1`, () =>
+        new HttpResponse('event: message_created\ndata: {"userMessageId":"user","assistantMessageId":"answer"}\n\n',
+          {headers: {"Content-Type":"text/event-stream"}})),
+      http.get(`${api}/v1/projects/${projectId}/socrates/sessions/${sessionId}/messages/answer/stream`, () => {
+        attempts++;
+        return denial();
+      }),
+    );
+    const error = { name:"ApiError", code:"access_changed", status };
+    await expect(streamSocratesV1(projectId, "New message", null)).rejects.toMatchObject(error);
+    await expect(streamSocratesV1(projectId, "Follow-up", sessionId)).rejects.toMatchObject(error);
+    expect(attempts).toBe(1);
+  });
+
   it("creates a CSRF-protected server session and sends its ID with the first ask", async () => {
     server.use(
       http.get(`${api}/v1/auth/csrf`, () =>

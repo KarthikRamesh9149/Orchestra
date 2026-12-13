@@ -92,6 +92,25 @@ describe("browser cookie authentication", () => {
     expect(called).toBe(true);
   });
 
+  it.each(["503", "aborted", "no receipt"])("keeps cookie session state until a verified logout after %s", async (failure) => {
+    useWorkspaceStore.getState().setProfile("Test user", "member@example.invalid");
+    let attempts = 0;
+    server.use(
+      http.get(`${api}/v1/auth/csrf`, () => HttpResponse.json({ data: { csrfToken: "fixture" } })),
+      http.post(`${api}/v1/auth/logout`, () => {
+        if (++attempts === 2) return HttpResponse.json({ data: { ok: true } });
+        if (failure === "aborted") return HttpResponse.error();
+        if (failure === "no receipt") return HttpResponse.json({ data: {} });
+        return HttpResponse.json({ error: { code: "unavailable", message: "Service unavailable." } }, { status: 503 });
+      }),
+    );
+    await expect(logout()).rejects.toThrow();
+    expect(useWorkspaceStore.getState().profileEmail).toBe("member@example.invalid");
+    await logout();
+    expect(useWorkspaceStore.getState().profileEmail).not.toBe("member@example.invalid");
+    expect(attempts).toBe(2);
+  });
+
   it("preserves shared login state when the server cannot confirm logout", async () => {
     window.orchestraShared={connection:{id:'test',name:'Test',origin:'https://test.invalid',serverId:'test'},close:async()=>{},copyText:async()=>({ok:true,data:{copied:true}})};
     useWorkspaceStore.getState().setProfile('Test user','test@example.invalid');

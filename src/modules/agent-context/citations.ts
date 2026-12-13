@@ -49,3 +49,12 @@ export function redactAgentContextText(text: string) {
   unsafeValuePattern.lastIndex = 0;
   return text.replace(unsafeValuePattern, "[redacted]");
 }
+
+// Keep the authorized source intact. Clean all outward copies, including
+// nested labels in citation metadata, rather than only the main excerpt.
+export function safeAgentProjection<T>(value: T): T {
+  if (typeof value === "string") return redactAgentContextText(value) as T;
+  if (!value || typeof value !== "object" || value instanceof Date) return value;
+  if (Array.isArray(value)) return value.map(safeAgentProjection) as T;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, safeAgentProjection(item)])) as T;
+}

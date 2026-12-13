@@ -13,8 +13,3 @@ export function sanitizeCommunicationErrorMessage(message: string | null | undef
     .replace(/(client_secret=)[^&\s]+/gi, "$1[redacted]")
     .replace(/(webhook_secret=)[^&\s]+/gi, "$1[redacted]");
 }
-
-export function errorMessageForPersistence(error: unknown, fallback: string) {
-  const message = error instanceof Error ? error.message : fallback;
-  return sanitizeCommunicationErrorMessage(message) ?? fallback;
-}

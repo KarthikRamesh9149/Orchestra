@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { server } from "../test/server";
 import { clearAuth, getAnchorProvenance, getIntegrationsList, getMembersList } from "./api";
 import { ApiError } from "./api/client";
@@ -19,8 +19,30 @@ function failure(status: number, code: string, message: string, details?: unknow
 describe("truthful API operational states", () => {
   beforeEach(() => clearAuth());
 
+  it("trusts the effective approval flag without restoring a manager badge from the assigned role", async () => {
+    const members = [
+      { projectRole: "manager", canApproveTruthChanges: false },
+      { projectRole: "manager" },
+      { projectRole: "manager", canApproveTruthChanges: true },
+      { projectRole: "dev", canApproveTruthChanges: true },
+      { projectRole: "client", canApproveTruthChanges: true },
+      { projectRole: "dev", canApproveTruthChanges: "false" },
+      { projectRole: "manager", canApproveTruthChanges: true, user: { isActive: false } }
+    ].map((member, i) => ({ ...member, id: String(i), isActive: true }));
+    server.use(http.get(`${api}/v1/projects/${projectId}/members`, () =>
+      HttpResponse.json({ data: { members }, meta: null, error: null })));
+    const result = await getMembersList(projectId);
+    expect(result.map(m => m.canApproveTruthChanges)).toEqual([false, false, true, true, false, false, false]);
+    expect(result[0].role).toBe("manager");
+  });
+
   it("preserves the backend status, code, message, details, and Retry-After value", async () => {
+    const subscriptions = vi.fn();
     server.use(
+      http.get(`${api}/v1/projects/${projectId}/subscriptions`, () => {
+        subscriptions();
+        return HttpResponse.json({ data: [], meta: null, error: null });
+      }),
       http.get(`${api}/v1/projects/${projectId}/mission-control`, () =>
         HttpResponse.json(
           {
@@ -45,6 +67,7 @@ describe("truthful API operational states", () => {
       details: { refreshId: "refresh-1" },
       retryAfter: "15"
     });
+    expect(subscriptions).toHaveBeenCalledOnce();
   });
 
   it("never converts forbidden timeline access into an empty timeline", async () => {
@@ -74,19 +97,22 @@ describe("truthful API operational states", () => {
   });
 
   it("never presents a failed integration or member read as an empty list", async () => {
+    const readiness = vi.fn();
     server.use(
       http.get(`${api}/v1/projects/${projectId}/integrations/status`, () =>
         failure(502, "integration_status_degraded", "Provider status could not be loaded safely.")
       ),
-      http.get(`${api}/v1/projects/${projectId}/communication-connectors/readiness`, () =>
-        HttpResponse.json({ data: [], meta: null, error: null })
-      ),
+      http.get(`${api}/v1/projects/${projectId}/connectors/readiness`, () => {
+        readiness();
+        return HttpResponse.json({ data: [], meta: null, error: null });
+      }),
       http.get(`${api}/v1/projects/${projectId}/members`, () =>
         failure(403, "manager_access_required", "Manager access is required.")
       )
     );
 
     await expect(getIntegrationsList(projectId)).rejects.toMatchObject({ code: "integration_status_degraded" });
+    expect(readiness).toHaveBeenCalledOnce();
     await expect(getMembersList(projectId)).rejects.toMatchObject({ code: "manager_access_required" });
   });
 

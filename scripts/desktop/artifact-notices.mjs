@@ -6,6 +6,7 @@ import {pathToFileURL} from 'node:url';
 import {inventoryNotices} from './bundled-notices.mjs';
 import {NOTICE_MANIFEST, NOTICE_TEXT, renderBuildNotices, sha256} from './build-notices.mjs';
 import {validateFontAttribution} from './font-attribution.mjs';
+import {ELECTRON_NOTICES, FIRST_PARTY_LICENSE_NAME, FIRST_PARTY_LICENSE_SHA256} from './package-notices.mjs';
 
 function safePath(path) {
   if (!path || isAbsolute(path) || path.split(/[\\/]/).some(p => p === '..' || p === '.')) throw new Error('Unsafe notice path');
@@ -27,24 +28,45 @@ export async function aggregateArtifactNotices(input, {includeText = false} = {}
   async function evidence(path, {notice = false, expected} = {}) {
     const body = await read(path), item = {path, sha256: sha256(body), bytes: body.length};
     if (expected && expected !== item.sha256) integrityErrors.push(`Hash mismatch: ${path}`);
+    if (notice && !body.toString('utf8').trim()) gaps.push(`Empty notice: ${path}`);
     if (notice) notices.set(path, {...item, ...(includeText ? {text: body.toString('utf8')} : {})});
     return item;
   }
   const asarPath = `${resources}/app.asar`;
   const identity = {name: basename(root), appAsar: await evidence(asarPath),
     nativeManifest: await evidence(`${runtime}/native-manifest.json`)};
-  const electron = [];
-  for (const path of ['LICENSE', 'LICENSES.chromium.html']) {
-    try {electron.push(await evidence(path, {notice: true}));}
-    catch (e) {if (e.code !== 'ENOENT') throw e; gaps.push(`Missing Electron notice: ${path}`);}
+  // A link to the package root would disappear when only the .app is moved.
+  if (await realpath(join(root, resources)) !== join(root, resources))
+    throw new Error('Standalone notices require an app-owned Resources directory');
+  const electron = [], standaloneElectron = [], firstParty = [];
+  async function collect(path, target, label, expected) {
+    try {
+      const item = await evidence(path, {notice: true, expected});
+      target.push(item);
+      return item;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      gaps.push(`Missing ${label} notice: ${path}`);
+    }
   }
+  async function pair(outer, inner, outerGroup, innerGroup, label, pin) {
+    const outside = await collect(outer, outerGroup, label, pin);
+    const inside = await collect(`${resources}/${inner}`, innerGroup, label, pin ?? outside?.sha256);
+    if (!outside || !inside) return;
+    const source = await lstat(join(root, outside.path)), copy = await lstat(join(root, inside.path));
+    if (source.dev === copy.dev && source.ino === copy.ino)
+      integrityErrors.push(`Expected independent notice copy: ${inside.path}`);
+  }
+  for (const [outer, inner] of Object.entries(ELECTRON_NOTICES))
+    await pair(outer, inner, electron, standaloneElectron, 'Electron');
+  await pair(FIRST_PARTY_LICENSE_NAME, FIRST_PARTY_LICENSE_NAME, firstParty, firstParty, 'first-party', FIRST_PARTY_LICENSE_SHA256);
   const nativeManifest = JSON.parse((await read(`${runtime}/native-manifest.json`)).toString('utf8'));
   const native = {platform: nativeManifest.platform, node: nativeManifest.node,
     postgres: nativeManifest.postgres, pgvector: nativeManifest.pgvector, notices: []};
   for (const path of ['native/node/LICENSE', 'native/pgsql/POSTGRESQL-LICENSE',
     'native/pgsql/PGVECTOR-LICENSE', 'native/pgsql/OPENSSL-LICENSE']) {
     const entry = nativeManifest.files.find(item => item.path === path);
-    if (!entry) gaps.push(`Native notice missing from native manifest: ${path}`);
+    if (!entry?.sha256) gaps.push(`Native notice missing from native manifest: ${path}`);
     try {native.notices.push(await evidence(`${runtime}/${path}`, {notice: true, expected: entry?.sha256}));}
     catch (e) {if (e.code !== 'ENOENT') throw e; gaps.push(`Missing native notice: ${path}`);}
   }
@@ -68,6 +90,9 @@ export async function aggregateArtifactNotices(input, {includeText = false} = {}
   }
   const located = new Set(supplements.filter(s => s.hashMatches).map(s => `${s.package}@${s.version}`));
   const unresolvedBackend = backend.unresolvedNoticeLocations.filter(p => !located.has(`${p.name}@${p.version}`));
+  for (const pkg of unresolvedBackend) gaps.push(`Missing backend notice: ${pkg.name}@${pkg.version}`);
+  const declaredUnresolved = recovered.unresolved.filter(name => presentPackages.has(name));
+  for (const name of declaredUnresolved) gaps.push(`Unresolved bundled notice: ${name}`);
   let componentSupplements = [];
   try {componentSupplements = JSON.parse((await read(`${supplementRoot}/component-supplements.json`)).toString('utf8'));}
   catch (e) {if (e.code !== 'ENOENT') throw e;}
@@ -122,7 +147,22 @@ export async function aggregateArtifactNotices(input, {includeText = false} = {}
       gaps.push(`Missing ${target} build notice manifest; flattened dependencies are unaccounted`); continue;
     }
     const report = JSON.parse(body.toString('utf8'));
-    if (report.formatVersion !== 1 || !Array.isArray(report.outputs) || !Array.isArray(report.packages)) throw new Error('Invalid build notice manifest');
+    if (report.formatVersion !== 1 || !Array.isArray(report.outputs) || !report.outputs.length ||
+        !Array.isArray(report.packages) || !Array.isArray(report.missingNoticeLocations)) throw new Error('Invalid build notice manifest');
+    // Recompute omissions from the shipped bytes. A stale summary or matching
+    // regenerated text must not hide a missing or modified package notice.
+    const missing = new Set(report.missingNoticeLocations);
+    for (const pkg of report.packages) {
+      const name = `${pkg.name}@${pkg.version}`;
+      if (!pkg.notices.length) missing.add(name);
+      for (const item of [...pkg.notices, ...(pkg.componentNotices ?? []), ...pkg.references]) {
+        if (typeof item.text !== 'string' || item.bytes !== Buffer.byteLength(item.text) || item.sha256 !== sha256(item.text)) {
+          integrityErrors.push(`Invalid ${target} build notice digest: ${name}/${item.file}`);
+        }
+      }
+      if ([...pkg.notices, ...(pkg.componentNotices ?? [])].some(item => !item.text?.trim())) missing.add(name);
+    }
+    for (const name of missing) gaps.push(`Missing ${target} build notice: ${name}`);
     const outputEvidence = [];
     for (const output of report.outputs) {
       const path = `${prefix}/${safePath(output.path)}`, bytes = await reader(path);
@@ -138,12 +178,12 @@ export async function aggregateArtifactNotices(input, {includeText = false} = {}
       packages: report.packages.map(({notices, references, componentNotices = [], ...p}) => ({...p,
         notices: notices.map(({text, ...n}) => n), references: references.map(({text, ...n}) => n),
         componentNotices: componentNotices.map(({text, ...n}) => n)})),
-      missingNoticeLocations: report.missingNoticeLocations, componentReviewRequired: report.componentReviewRequired});
+      missingNoticeLocations: [...missing], componentReviewRequired: report.componentReviewRequired});
   }
-  return {formatVersion: 1, complete: false, identity, electron, native,
+  return {formatVersion: 1, complete: false, identity, electron, standaloneElectron, firstParty, native,
     backend: {...backend, unresolvedAfterSupplementalNotices: unresolvedBackend},
     supplementalNotices: supplements, componentSupplements, pdfComponentNotices, fontAttribution,
-    declaredUnresolved: recovered.unresolved.filter(name => presentPackages.has(name)),
+    declaredUnresolved,
     historicalUnresolvedNotBundled: recovered.unresolved.filter(name => !presentPackages.has(name)), builds,
     notices: [...notices.values()].sort((a,b) => a.path.localeCompare(b.path, 'en')), integrityErrors, gaps,
     limitations: ['An exact-artifact aggregation, not public-distribution approval',
@@ -162,5 +202,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   if (!input || (mode && mode !== '--text')) throw new Error('Usage: node scripts/desktop/artifact-notices.mjs PACKAGER_OUTPUT [--text]');
   const report = await aggregateArtifactNotices(input, {includeText: mode === '--text'});
   console.log(mode === '--text' ? renderArtifactNotices(report) : JSON.stringify(report, null, 2));
-  if (report.integrityErrors.length) process.exitCode = 1;
+  if (report.integrityErrors.length || report.gaps.length) process.exitCode = 1;
 }

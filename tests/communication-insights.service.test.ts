@@ -1,3 +1,5 @@
+import { lineageDigest } from "../src/lib/retrieval/lineage-digest.js";
+import { installInsightFixture, installProposalInputs } from "./communication-lineage.fixture.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { clearAggregateCachesForTests } from "../src/lib/dashboard/aggregate-cache.js";
 import { MessageInsightsService } from "../src/modules/communications/message-insights.service.js";
@@ -34,7 +36,7 @@ describe("Communication layer C2 message insights", () => {
     );
   });
 
-  it("caches communication review queue payloads after checking project access", async () => {
+  it("withdraws a cached review suggestion on the next request after its source disappears", async () => {
     const prisma = {
       messageInsight: {
         findMany: vi.fn().mockResolvedValue([
@@ -67,6 +69,7 @@ describe("Communication layer C2 message insights", () => {
       }
     } as any;
     const ensureProjectAccess = vi.fn().mockResolvedValue({ projectRole: "manager" });
+    const fixture = installInsightFixture(prisma, "1");
     const service = new MessageInsightsService(
       prisma,
       {} as any,
@@ -79,13 +82,15 @@ describe("Communication layer C2 message insights", () => {
     );
 
     const first = await service.getReviewQueue("project-1", "manager-1");
+    fixture.messages.splice(0);
     const second = await service.getReviewQueue("project-1", "manager-1");
 
-    expect(first).toEqual(second);
+    expect(first.pendingInsights).toHaveLength(1);
+    expect(second.pendingInsights).toHaveLength(0);
     expect(ensureProjectAccess).toHaveBeenCalledTimes(2);
-    expect(prisma.messageInsight.findMany).toHaveBeenCalledTimes(1);
-    expect(prisma.specChangeProposal.findMany).toHaveBeenCalledTimes(1);
-    expect(prisma.decisionRecord.findMany).toHaveBeenCalledTimes(1);
+    expect(prisma.messageInsight.findMany).toHaveBeenCalledTimes(4);
+    expect(prisma.specChangeProposal.findMany).toHaveBeenCalledTimes(2);
+    expect(prisma.decisionRecord.findMany).toHaveBeenCalledTimes(2);
   });
 
   it("does not auto-hydrate invalid classifier refs onto truth-affecting message insights", async () => {
@@ -117,6 +122,7 @@ describe("Communication layer C2 message insights", () => {
       }
     } as any;
 
+    const fixture = installInsightFixture(prisma, "no-hydrate");
     const service = new MessageInsightsService(
       prisma,
       {
@@ -146,6 +152,7 @@ describe("Communication layer C2 message insights", () => {
       { enqueue } as any,
       {
         buildMessageContext: vi.fn().mockResolvedValue({
+          lineage: fixture.lineage,
           target: { id: "message-no-hydrate", connectorId: "connector-1", provider: "manual_import", bodyHash: "hash-no-hydrate", bodyText: "Please add weekly reporting." },
           thread: { id: "thread-no-hydrate", subject: "Reporting discussion" },
           threadMessages: [{ id: "message-no-hydrate", senderLabel: "Client", sentAt: new Date("2026-04-20T00:00:00.000Z"), bodyText: "Please add weekly reporting." }],
@@ -205,6 +212,7 @@ describe("Communication layer C2 message insights", () => {
       }
     } as any;
 
+    const fixture = installInsightFixture(prisma, "existing");
     const service = new MessageInsightsService(
       prisma,
       {
@@ -217,6 +225,7 @@ describe("Communication layer C2 message insights", () => {
       { enqueue } as any,
       {
         buildMessageContext: vi.fn().mockResolvedValue({
+          lineage: fixture.lineage,
           target: { id: "message-existing", connectorId: "connector-1", provider: "manual_import", bodyHash: "hash-existing", bodyText: "Original message" },
           thread: { id: "thread-existing", subject: "Existing thread" },
           threadMessages: [{ id: "message-existing", senderLabel: "Client", sentAt: new Date("2026-04-20T00:00:00.000Z"), bodyText: "Original message" }],
@@ -269,10 +278,11 @@ describe("Communication layer C2 message insights", () => {
         })
       },
       jobRun: {
-        upsert: vi.fn().mockResolvedValue(undefined)
+        upsert: vi.fn(async ({ create }) => ({ ...create, attemptCount: 0 }))
       }
     } as any;
 
+    installInsightFixture(prisma, "ignore");
     const service = new MessageInsightsService(
       prisma,
       {} as any,
@@ -322,6 +332,7 @@ describe("Communication layer C2 message insights", () => {
       }
     } as any;
 
+    const fixture = installInsightFixture(prisma, "1");
     const service = new MessageInsightsService(
       prisma,
       {
@@ -351,6 +362,7 @@ describe("Communication layer C2 message insights", () => {
       { enqueue } as any,
       {
         buildMessageContext: vi.fn().mockResolvedValue({
+          lineage: fixture.lineage,
           target: { id: "message-1", connectorId: "connector-1", provider: "manual_import", bodyHash: "hash-1", bodyText: "Need weekly reporting" },
           thread: { id: "thread-1", subject: "Reporting discussion" },
           threadMessages: [{ id: "message-1", senderLabel: "Client", sentAt: new Date("2026-04-20T00:00:00.000Z"), bodyText: "Need weekly reporting" }],
@@ -426,6 +438,7 @@ describe("Communication layer C2 message insights", () => {
       }
     } as any;
 
+    const fixture = installInsightFixture(prisma, "fast-followup");
     const service = new MessageInsightsService(
       prisma,
       {
@@ -455,6 +468,7 @@ describe("Communication layer C2 message insights", () => {
       { enqueue } as any,
       {
         buildMessageContext: vi.fn().mockResolvedValue({
+          lineage: fixture.lineage,
           target: {
             id: "message-fast-followup",
             connectorId: "connector-1",
@@ -537,6 +551,7 @@ describe("Communication layer C2 message insights", () => {
       }
     } as any;
 
+    const fixture = installInsightFixture(prisma, "2", { connectorId: "connector-2" });
     const service = new MessageInsightsService(
       prisma,
       {
@@ -547,6 +562,7 @@ describe("Communication layer C2 message insights", () => {
       { enqueue } as any,
       {
         buildMessageContext: vi.fn().mockResolvedValue({
+          lineage: fixture.lineage,
           target: { id: "message-2", connectorId: "connector-2", provider: "manual_import", bodyHash: "hash-2", bodyText: "We are blocked until client approves the reporting format." },
           thread: { id: "thread-2", subject: "Approval blocker" },
           threadMessages: [{ id: "message-2", senderLabel: "PM", sentAt: new Date("2026-04-20T00:00:00.000Z"), bodyText: "We are blocked until client approves the reporting format." }],
@@ -610,6 +626,7 @@ describe("Communication layer C2 message insights", () => {
       }
     } as any;
 
+    const fixture = installInsightFixture(prisma, "fallback");
     const service = new MessageInsightsService(
       prisma,
       {
@@ -620,6 +637,7 @@ describe("Communication layer C2 message insights", () => {
       { enqueue } as any,
       {
         buildMessageContext: vi.fn().mockResolvedValue({
+          lineage: fixture.lineage,
           target: { id: "message-fallback", connectorId: "connector-1", provider: "manual_import", bodyHash: "hash-fallback", bodyText: "Please add weekly reporting" },
           thread: { id: "thread-fallback", subject: "Reporting" },
           threadMessages: [{ id: "message-fallback", senderLabel: "Client", sentAt: new Date("2026-04-20T00:00:00.000Z"), bodyText: "Please add weekly reporting" }],
@@ -689,6 +707,7 @@ describe("Communication layer C2 message insights", () => {
       }
     } as any;
 
+    const fixture = installInsightFixture(prisma, "generic");
     const service = new MessageInsightsService(
       prisma,
       {
@@ -699,6 +718,7 @@ describe("Communication layer C2 message insights", () => {
       { enqueue } as any,
       {
         buildMessageContext: vi.fn().mockResolvedValue({
+          lineage: fixture.lineage,
           target: { id: "message-generic", connectorId: "connector-1", provider: "manual_import", bodyHash: "hash-generic", bodyText: "Please update the client settings." },
           thread: { id: "thread-generic", subject: "Client settings" },
           threadMessages: [{ id: "message-generic", senderLabel: "Client", sentAt: new Date("2026-04-20T00:00:00.000Z"), bodyText: "Please update the client settings." }],
@@ -755,6 +775,7 @@ describe("Communication layer C2 thread insights", () => {
       }
     } as any;
 
+    const fixture = installInsightFixture(prisma, "existing", { thread: true });
     const service = new ThreadInsightsService(
       prisma,
       {
@@ -767,6 +788,7 @@ describe("Communication layer C2 thread insights", () => {
       { enqueue: vi.fn().mockResolvedValue(undefined) } as any,
       {
         buildThreadContext: vi.fn().mockResolvedValue({
+          lineage: fixture.lineage,
           thread: { id: "thread-existing", connectorId: "connector-1", provider: "manual_import", subject: "Existing thread" },
           threadMessages: [
             { id: "message-a", senderLabel: "Client", sentAt: new Date("2026-04-20T00:00:00.000Z"), bodyText: "First" },
@@ -806,6 +828,7 @@ describe("Communication layer C2 thread insights", () => {
       }
     } as any;
 
+    const fixture = installInsightFixture(prisma, "fallback", { thread: true });
     const service = new ThreadInsightsService(
       prisma,
       {
@@ -816,6 +839,7 @@ describe("Communication layer C2 thread insights", () => {
       { enqueue } as any,
       {
         buildThreadContext: vi.fn().mockResolvedValue({
+          lineage: fixture.lineage,
           thread: { id: "thread-fallback", connectorId: "connector-1", provider: "manual_import", subject: "Decision" },
           threadMessages: [
             { id: "message-a", senderLabel: "Client", sentAt: new Date("2026-04-20T00:00:00.000Z"), bodyText: "We decided to use weekly reporting." },
@@ -874,6 +898,7 @@ describe("Communication layer C2 thread insights", () => {
       }
     } as any;
 
+    const fixture = installInsightFixture(prisma, "generic", { thread: true, messageIds: ["message-a"] });
     const service = new ThreadInsightsService(
       prisma,
       {
@@ -884,6 +909,7 @@ describe("Communication layer C2 thread insights", () => {
       { enqueue } as any,
       {
         buildThreadContext: vi.fn().mockResolvedValue({
+          lineage: fixture.lineage,
           thread: { id: "thread-generic", connectorId: "connector-1", provider: "manual_import", subject: "Decision" },
           threadMessages: [
             { id: "message-a", senderLabel: "Client", sentAt: new Date("2026-04-20T00:00:00.000Z"), bodyText: "We decided to update the client settings." }
@@ -983,12 +1009,18 @@ describe("Communication layer C2 proposal dedupe", () => {
     expect(result.blockedReasons).toContain("missing_required_affected_refs");
   });
 
-  it("links an insight to an existing proposal instead of creating a duplicate", async () => {
+  it("replays only the same verified conversion without superseding the insight", async () => {
+    const pin = { kind: "message_insight", id: "insight-1", hash: "" };
     const prisma = {
       specChangeProposal: {
         findMany: vi.fn().mockResolvedValue([
           {
             id: "proposal-existing",
+            sourceMessageCount: 0,
+            lineageJson: { __lineage: { v: 1, refs: [
+              { kind: "document_section", id: "sec-1" }, { kind: "brain_node", id: "node-1" },
+              pin
+            ] } },
             decisionRecordId: null,
             links: [
               { linkType: "document_section", linkRefId: "sec-1" },
@@ -1014,6 +1046,9 @@ describe("Communication layer C2 proposal dedupe", () => {
       }
     } as any;
 
+    installProposalInputs(prisma);
+    const { insight } = installInsightFixture(prisma, "1");
+    pin.hash = lineageDigest(insight);
     const service = new CommunicationProposalsService(
       prisma,
       { ensureProjectManager: vi.fn().mockResolvedValue(undefined) } as any,
@@ -1052,15 +1087,10 @@ describe("Communication layer C2 proposal dedupe", () => {
       decisionId: null,
       deduped: true
     });
-    expect(prisma.messageInsight.updateMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { id: "insight-1", projectId: "project-1" },
-        data: expect.objectContaining({
-          status: "superseded",
-          generatedProposalId: "proposal-existing"
-        })
-      })
-    );
+    expect(prisma.specChangeProposal.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { projectId: "project-1", generatedFromMessageInsights: { some: { id: "insight-1", projectId: "project-1" } } }
+    }));
+    expect(prisma.messageInsight.updateMany).not.toHaveBeenCalled();
   });
 
   it("preserves all thread source messages when creating a thread-derived proposal", async () => {
@@ -1108,6 +1138,8 @@ describe("Communication layer C2 proposal dedupe", () => {
       $transaction: async (callback: any) => callback(prisma)
     } as any;
 
+    installProposalInputs(prisma);
+    installInsightFixture(prisma, "1", { thread: true });
     const service = new CommunicationProposalsService(
       prisma,
       { ensureProjectManager: vi.fn().mockResolvedValue(undefined) } as any,
@@ -1143,6 +1175,10 @@ describe("Communication layer C2 proposal dedupe", () => {
       sourceKind: "thread"
     });
 
+    expect(prisma.specChangeProposal.create.mock.calls[0][0].data.lineageJson.__lineage.refs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "thread_insight", id: "thread-insight-1" }),
+      expect.objectContaining({ kind: "message", id: "message-b" })
+    ]));
     const messageLinks = createdLinks.filter((link) => link.linkType === "message").map((link) => link.linkRefId);
     expect(messageLinks).toEqual(["message-a", "message-b"]);
   });
@@ -1150,6 +1186,7 @@ describe("Communication layer C2 proposal dedupe", () => {
   it("blocks proposal creation when source messages are outside the project", async () => {
     const prisma = {
       specChangeProposal: {
+        findMany: vi.fn().mockResolvedValue([]),
         findFirst: vi.fn().mockResolvedValue(null)
       },
       communicationMessage: {

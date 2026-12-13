@@ -1,5 +1,7 @@
 import {z} from 'zod';
 export const nativeArchiveLimit=16*1024*1024;
+// Both peers must opt in to rechecking the staged archive before publication.
+export const verifiedExportProtocol='project-export-verify-v1';
 export const transferAction=z.enum(['export','preview','import']);
 export type TransferAction=z.infer<typeof transferAction>;
 export const transferPath=(projectId:string,action:TransferAction)=>`/v1/desktop/projects/${z.string().guid().parse(projectId)}/transfer/${transferAction.parse(action)}`;

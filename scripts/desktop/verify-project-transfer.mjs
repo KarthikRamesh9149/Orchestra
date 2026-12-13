@@ -17,11 +17,13 @@ try{
  const actor={userId:user.id,orgId:membership.organizationId};
  const newProject=async()=>db.project.create({data:{orgId:actor.orgId,name:'Synthetic transfer qualification',slug:'transfer-'+randomUUID(),status:'active',createdBy:user.id,members:{create:{userId:user.id,projectRole:'manager'}}}});
  const destination=await newProject();
- const source=randomUUID(),author=randomUUID(),document=randomUUID(),version=randomUUID(),decision=randomUUID(),date=new Date().toISOString();
+ const source=randomUUID(),author=randomUUID(),document=randomUUID(),version=randomUUID(),section=randomUUID(),chunk=randomUUID(),decision=randomUUID(),date=new Date().toISOString();
  const bytes=Buffer.from('Synthetic migration acceptance: preserve exact source bytes.'),hash=createHash('sha256').update(bytes).digest('hex');
  const data={format:'orchestra-project-transfer',version:1,source:{projectId:source,orgId:randomUUID(),installationId:randomUUID(),name:'Synthetic foreign installation',exportedAt:date},actors:[{id:author,displayName:'Synthetic original approver'}],records:{
   Document:[{id:document,projectId:source,kind:'prd',title:'Synthetic transfer PRD',currentVersionId:version,uploadedBy:author,visibility:'internal',archivedAt:null,createdAt:date,updatedAt:date}],
   DocumentVersion:[{id:version,documentId:document,projectId:source,fileKey:'sha256/'+hash,checksumSha256:hash,mimeType:'text/plain',fileSize:String(bytes.length),status:'ready',parseRevision:1,parseConfidence:null,sourceLabel:'manual',parseWarningJson:null,uploadedBy:author,createdAt:date,processedAt:date}],
+  DocumentSection:[{id:section,documentVersionId:version,projectId:source,parseRevision:1,sectionKey:'requirements',headingPath:['Requirements'],pageNumber:null,pageStart:null,pageEnd:null,anchorId:'requirements',anchorText:null,normalizedText:bytes.toString('utf8'),charStart:null,charEnd:null,orderIndex:0,metadataJson:null,createdAt:date}],
+  DocumentChunk:[{id:chunk,documentVersionId:version,sectionId:section,projectId:source,parseRevision:1,chunkIndex:0,content:bytes.toString('utf8'),contextualContent:null,lexicalContent:bytes.toString('utf8'),tokenCount:8,pageNumber:null,metadataJson:null,createdAt:date}],
   DecisionRecord:[{id:decision,projectId:source,title:'Synthetic accepted requirement',statement:'Preserve the source bytes',status:'accepted',sourceSummary:'Synthetic evidence',acceptedBy:author,acceptedAt:date,createdAt:date,updatedAt:date}]
  },files:[{sha256:hash,base64:bytes.toString('base64')}]};
  const passphrase='synthetic-transfer-'+randomUUID(),archive=sealProjectTransfer(data,passphrase);
@@ -33,13 +35,24 @@ try{
  await assert.rejects(service.importProject({...input,identityMap:{[author]:randomUUID()}}));
  await assert.rejects(service.importProject({...input,acknowledgeHistoricalTruth:false}));
  assert.equal(await db.document.count({where:{projectId:destination.id}}),0);checks.push('unauthorized identity and unapproved truth rejected without DB effects');
+ for(const problem of ['chunks','sections']){
+  const broken=structuredClone(data);
+  if(problem==='chunks')broken.records.DocumentChunk=[];
+  else {broken.records.DocumentSection=[];broken.records.DocumentChunk[0].sectionId=null;}
+  const invalid=sealProjectTransfer(broken,passphrase),review=await service.previewImport(invalid,passphrase,destination.id,actor);
+  await assert.rejects(service.importProject({...input,archive:invalid,digest:review.digest}),/Incomplete transferred search index/);
+  assert.equal(await db.document.count({where:{projectId:destination.id}}),0);
+  assert.equal(await db.auditEvent.count({where:{projectId:destination.id,eventType:'desktop.project_transfer.imported'}}),0);
+ }
+ checks.push('missing current chunks and missing sections both roll back');
  assert.equal((await service.importProject(input)).replayed,false);
  const stored=await db.documentVersion.findUniqueOrThrow({where:{id:version}});
- assert.deepEqual(await storage.getObject(stored.fileKey),bytes);
+ assert.deepEqual(await storage.getObject(stored.fileKey),bytes);assert.equal(stored.status,'partial');
  const accepted=await db.decisionRecord.findUniqueOrThrow({where:{id:decision}});
  assert.equal(accepted.acceptedBy,user.id);assert.equal(accepted.status,'accepted');
  const audit=await db.auditEvent.findFirstOrThrow({where:{projectId:destination.id,eventType:'desktop.project_transfer.imported'}});
  assert.equal(audit.payloadJson.source.projectId,source);assert.equal(audit.payloadJson.identityMap[author],user.id);
+ assert.equal(audit.payloadJson.indexReceipt.mode,'lexical');assert.match(audit.payloadJson.indexReceipt.versions[version],/^[0-9a-f]{64}$/);
  checks.push('real restricted-role transaction preserved bytes and accepted decision with original provenance');
  assert.equal((await service.importProject(input)).replayed,true);
  assert.equal(await db.document.count({where:{projectId:destination.id}}),1);checks.push('retry has one authoritative imported effect');
@@ -52,6 +65,9 @@ try{
  const second=await newProject(),bad=structuredClone(data),newDoc=randomUUID(),newVersion=randomUUID();
  Object.assign(bad.records.Document[0],{id:newDoc,currentVersionId:newVersion});
  Object.assign(bad.records.DocumentVersion[0],{id:newVersion,documentId:newDoc});
+ const newSection=randomUUID();
+ Object.assign(bad.records.DocumentSection[0],{id:newSection,documentVersionId:newVersion});
+ Object.assign(bad.records.DocumentChunk[0],{id:randomUUID(),sectionId:newSection,documentVersionId:newVersion});
  const badArchive=sealProjectTransfer(bad,passphrase),badPreview=await service.previewImport(badArchive,passphrase,second.id,actor);
  await assert.rejects(service.importProject({...input,archive:badArchive,digest:badPreview.digest,targetProjectId:second.id}));
  assert.equal(await db.document.count({where:{projectId:second.id}}),0);assert.equal(await db.auditEvent.count({where:{projectId:second.id,eventType:'desktop.project_transfer.imported'}}),0);

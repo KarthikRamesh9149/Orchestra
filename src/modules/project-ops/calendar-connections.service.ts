@@ -1,3 +1,4 @@
+import { diagnosticMessage } from "../../lib/jobs/provider-diagnostics.js";
 import crypto from "node:crypto";
 import {
   Prisma,
@@ -19,6 +20,7 @@ import { JobNames } from "../../lib/jobs/types.js";
 import { AuditService } from "../audit/service.js";
 import { ProjectService } from "../projects/service.js";
 import { assertProjectOpsReadable } from "./authz.js";
+import { calendarBinding, type CalendarAuthority } from "../../lib/retrieval/calendar-binding.js";
 
 // OAuth state TTL (15 minutes)
 const OAUTH_STATE_TTL_MS = 15 * 60 * 1000;
@@ -143,7 +145,7 @@ export class CalendarConnectionsService {
       syncMode: this.syncModeFromWebhookState(webhookState),
       webhookState,
       lastSyncedAt: connection?.lastSyncedAt?.toISOString() ?? null,
-      error: sanitizeProviderError(connection?.lastError ?? null)
+      error: diagnosticMessage("calendar", connection?.lastError)
     };
   }
 
@@ -409,13 +411,12 @@ export class CalendarConnectionsService {
     let tokens: { accessToken: string; refreshToken?: string; email?: string; expiresIn?: number };
     try {
       tokens = await this.exchangeCode(provider, code);
-    } catch (error) {
-      const sanitizedError = sanitizeProviderError(error instanceof Error ? error.message : String(error));
+    } catch {
       await this.prisma.projectCalendarConnection.update({
         where: { id: connectionId },
         data: {
           status: "error",
-          lastError: `Token exchange failed: ${sanitizedError ?? "provider_error"}`
+          lastError: "calendar_oauth_exchange_failed"
         }
       });
       throw new AppError(502, "Failed to exchange OAuth code", "calendar_oauth_exchange_failed");
@@ -430,6 +431,7 @@ export class CalendarConnectionsService {
       provider === "google_calendar" ? this.selectedCalendarIds(configJson) : DEFAULT_GOOGLE_CALENDAR_IDS;
     const connectedConfigJson = {
       ...configJson,
+      authorizationEpoch: crypto.randomUUID(),
       pendingNonceHash: null,
       nonceExpiresAt: null,
       tokenExpiresAt: tokens.expiresIn
@@ -445,7 +447,7 @@ export class CalendarConnectionsService {
     };
 
     await this.prisma.projectCalendarConnection.update({
-      where: { id: connectionId },
+      where: { id: connectionId, status:"syncing",configJson:{path:["pendingNonceHash"],equals:storedNonceHash} },
       data: {
         status: "connected",
         accountLabel: tokens.email ?? `${provider} account`,
@@ -462,7 +464,7 @@ export class CalendarConnectionsService {
         selectedCalendarIds
       );
       await this.prisma.projectCalendarConnection.update({
-        where: { id: connectionId },
+        where: { id: connectionId, status:"connected",configJson:{path:["authorizationEpoch"],equals:connectedConfigJson.authorizationEpoch} },
         data: {
           configJson: {
             ...connectedConfigJson,
@@ -622,12 +624,15 @@ export class CalendarConnectionsService {
     const connection = await this.prisma.projectCalendarConnection.findUnique({
       where: { id: payload.connectionId }
     });
-    if (!connection || connection.status === "revoked") {
+    if (!connection || connection.projectId !== payload.projectId || !connection.credentialsRef ||
+        connection.status === "revoked" || connection.status === "pending_auth") {
       throw new AppError(404, "Calendar connection not found or revoked", "calendar_connection_not_found");
     }
 
     let syncRun = payload.syncRunId
-      ? await this.prisma.projectCalendarSyncRun.findUniqueOrThrow({ where: { id: payload.syncRunId } })
+      ? await this.prisma.projectCalendarSyncRun.findUniqueOrThrow({ where: {
+          id: payload.syncRunId,connectionId:connection.id,projectId:connection.projectId,orgId:connection.orgId
+        } })
       : await this.prisma.projectCalendarSyncRun.create({
           data: {
             connectionId: payload.connectionId,
@@ -642,10 +647,13 @@ export class CalendarConnectionsService {
     // Mark running
     await this.prisma.projectCalendarSyncRun.update({
       where: { id: syncRun.id },
-      data: { status: "running", startedAt: new Date() }
+      data: { status: "running", startedAt: new Date(), finishedAt: null, errorMessage: null }
     });
+    const epoch = this.connectionConfig(connection.configJson).authorizationEpoch;
+    const binding = {id:connection.id,orgId:connection.orgId,projectId:connection.projectId,credentialsRef:connection.credentialsRef,
+      ...(typeof epoch==="string" ? {configJson:{path:["authorizationEpoch"],equals:epoch}} : {})};
     await this.prisma.projectCalendarConnection.update({
-      where: { id: payload.connectionId },
+      where: {...binding,status:connection.status,updatedAt:connection.updatedAt},
       data: { status: "syncing" }
     });
 
@@ -666,7 +674,7 @@ export class CalendarConnectionsService {
       });
 
       await this.prisma.projectCalendarConnection.update({
-        where: { id: payload.connectionId },
+        where: { ...binding, status:"syncing" },
         data: {
           status: "connected",
           lastSyncedAt: new Date(),
@@ -692,13 +700,13 @@ export class CalendarConnectionsService {
         payload: { provider: connection.provider, syncType: payload.syncType, eventsImported, eventsUpdated }
       });
     } catch (error) {
-      const errorMsg = sanitizeProviderError(error instanceof Error ? error.message : String(error)) ?? "provider_error";
+      const errorMsg = isGoogleAuthError(error) ? "calendar_needs_reauth" : "calendar_sync_failed";
       await this.prisma.projectCalendarSyncRun.update({
         where: { id: syncRun.id },
         data: { status: "failed", finishedAt: new Date(), errorMessage: errorMsg }
       });
-      await this.prisma.projectCalendarConnection.update({
-        where: { id: payload.connectionId },
+      await this.prisma.projectCalendarConnection.updateMany({
+        where: { ...binding,status:"syncing" },
         data: { status: "error", lastError: errorMsg }
       });
       await this.auditService.record({
@@ -710,7 +718,7 @@ export class CalendarConnectionsService {
         entityId: syncRun.id,
         payload: { provider: connection.provider, syncType: payload.syncType, error: errorMsg }
       });
-      throw error;
+      throw new AppError(errorMsg === "calendar_needs_reauth" ? 401 : 502, diagnosticMessage("calendar", errorMsg)!, errorMsg);
     }
   }
 
@@ -721,6 +729,8 @@ export class CalendarConnectionsService {
       id: string;
       projectId: string;
       orgId: string;
+      accountLabel: string;
+      createdBy: string;
       provider: ProjectCalendarProvider;
       credentialsRef: string | null;
       configJson: unknown;
@@ -799,7 +809,7 @@ export class CalendarConnectionsService {
     let updated = 0;
 
     for (const event of rawEvents) {
-      const result = await this.upsertImportedEvent(event, connection.projectId, connection.orgId, connection.id);
+      const result = await this.upsertImportedEvent(event, connection);
       if (result === "created") imported++;
       else if (result === "updated") updated++;
     }
@@ -809,25 +819,35 @@ export class CalendarConnectionsService {
 
   private async upsertImportedEvent(
     event: ProviderCalendarEvent,
-    projectId: string,
-    orgId: string,
-    connectionId: string
+    connection: CalendarAuthority & {projectId:string;orgId:string}
   ): Promise<"created" | "updated" | "skipped"> {
-    if (!event.externalRef || !event.startsAt) return "skipped";
-
-    // Find creator — fall back to null (use the connection creator)
-    const connection = await this.prisma.projectCalendarConnection.findUniqueOrThrow({
-      where: { id: connectionId },
-      select: { createdBy: true }
-    });
-
+    if (!event.externalRef) return "skipped";
+    const {projectId,orgId} = connection;
+    const providerCalendarId = event.calendarId ?? connection.id;
+    // Use the authority captured before the request. A reply from an older
+    // account cannot acquire the identity of a newer connection on arrival.
+    const binding = calendarBinding(connection,providerCalendarId,event.externalRef);
+    if (!binding) return "skipped";
+    const lineageJson = {__lineage:{v:1,refs:[]},calendarBinding:binding};
     const existing = await this.prisma.projectEvent.findFirst({
-      where: { projectId, externalCalendarRef: event.externalRef }
+      where: { projectId,orgId,source:"imported",providerCalendarId,externalCalendarRef:event.externalRef,
+        lineageJson:{path:["calendarBinding","hash"],equals:binding.hash} }
     });
 
+    if (event.status === "cancelled") {
+      // A cancellation can omit start and end. Invalidate the existing
+      // projection before the start-time guard without copying private text.
+      if (!existing) return "skipped";
+      await this.prisma.projectEvent.update({
+        where:{id:existing.id,projectId,orgId,updatedAt:existing.updatedAt},
+        data:{title:"Cancelled calendar event",description:null,lineageJson:{withdrawn:true}}
+      });
+      return "updated";
+    }
+    if (!event.startsAt) return "skipped";
     if (existing) {
       await this.prisma.projectEvent.update({
-        where: { id: existing.id },
+        where: { id: existing.id,projectId,orgId,updatedAt:existing.updatedAt },
         data: {
           title: event.title,
           description: event.description ?? null,
@@ -853,7 +873,8 @@ export class CalendarConnectionsService {
         timezone: event.timezone ?? null,
         isAllDay: event.isAllDay ?? false,
         externalCalendarRef: event.externalRef,
-        providerCalendarId: event.calendarId ?? connectionId,
+        providerCalendarId,
+        lineageJson,
         createdBy: connection.createdBy
       }
     });
@@ -920,7 +941,7 @@ export class CalendarConnectionsService {
     const isAllDay = Boolean(item.start?.date && !item.start?.dateTime);
     const isPrivate = item.visibility === "private" || item.visibility === "confidential";
     const title = item.status === "cancelled"
-      ? `[Cancelled] ${item.summary ?? "Google Calendar event"}`
+      ? "Cancelled Google Calendar event"
       : isPrivate
         ? "Private Google Calendar event"
         : item.summary ?? "(No title)";
@@ -953,7 +974,7 @@ export class CalendarConnectionsService {
       startDateTime: from.toISOString(),
       endDateTime: to.toISOString(),
       $top: "250",
-      $select: "id,subject,bodyPreview,start,end,isAllDay,location"
+      $select: "id,subject,bodyPreview,start,end,isAllDay,location,isCancelled,sensitivity"
     });
 
     const url = `https://graph.microsoft.com/v1.0/me/calendarView?${params.toString()}`;
@@ -980,10 +1001,12 @@ export class CalendarConnectionsService {
   }
 
   private normalizeOutlookEvent(item: OutlookCalendarEvent): ProviderCalendarEvent {
+    const hidden = item.sensitivity === "private" || item.sensitivity === "confidential" || item.isCancelled;
     return {
       externalRef: item.id,
-      title: item.subject ?? "(No title)",
-      description: item.bodyPreview ?? null,
+      title: hidden ? "Private calendar event" : item.subject ?? "(No title)",
+      description: hidden ? null : sanitizeEventDescription(item.bodyPreview ?? null),
+      status: item.isCancelled ? "cancelled" : null,
       startsAt: item.start?.dateTime ? `${item.start.dateTime}Z` : null,
       endsAt: item.end?.dateTime ? `${item.end.dateTime}Z` : null,
       timezone: item.start?.timeZone ?? null,
@@ -1107,7 +1130,8 @@ export class CalendarConnectionsService {
       credential: nextCredential
     });
     await this.prisma.projectCalendarConnection.update({
-      where: { id: connection.id },
+      where: { id: connection.id, credentialsRef:connection.credentialsRef,status:{in:["connected","syncing","error"]},
+        configJson:{equals:(connection.configJson ?? Prisma.DbNull) as Prisma.InputJsonValue} },
       data: {
         configJson: {
           ...this.connectionConfig(connection.configJson),
@@ -1137,8 +1161,8 @@ export class CalendarConnectionsService {
       body: body.toString()
     });
     if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`Google token refresh failed: ${sanitizeProviderError(text) ?? "provider_error"}`);
+      await res.body?.cancel().catch(() => undefined);
+      throw new Error("Google token refresh failed");
     }
     const data = (await res.json()) as {
       access_token: string;
@@ -1271,14 +1295,12 @@ export class CalendarConnectionsService {
         },
         watchChannels
       };
-    } catch (error) {
+    } catch {
       return {
         webhookState: {
           mode: "polling_fallback",
           status: "fallback",
-          reason:
-            sanitizeProviderError(error instanceof Error ? error.message : String(error)) ??
-            "Google Calendar watch registration failed; manual sync remains available.",
+          reason: diagnosticMessage("calendarWatch", "fallback"),
           updatedAt: new Date().toISOString()
         },
         watchChannels: null
@@ -1318,8 +1340,8 @@ export class CalendarConnectionsService {
     });
 
     if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`Google token exchange failed: ${sanitizeProviderError(text) ?? "provider_error"}`);
+      await res.body?.cancel().catch(() => undefined);
+      throw new Error("Google token exchange failed");
     }
 
     const data = (await res.json()) as {
@@ -1374,8 +1396,8 @@ export class CalendarConnectionsService {
     });
 
     if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`Microsoft token exchange failed: ${sanitizeProviderError(text) ?? "provider_error"}`);
+      await res.body?.cancel().catch(() => undefined);
+      throw new Error("Microsoft token exchange failed");
     }
 
     const data = (await res.json()) as {
@@ -1569,7 +1591,7 @@ export class CalendarConnectionsService {
       return {
         mode,
         status,
-        reason: readString(raw["reason"]) ?? null,
+        reason: diagnosticMessage("calendarWatch", raw["reason"]),
         updatedAt: readString(raw["updatedAt"]) ?? new Date().toISOString(),
         channelCount: typeof raw["channelCount"] === "number" ? raw["channelCount"] : undefined
       };
@@ -1628,7 +1650,7 @@ export class CalendarConnectionsService {
       accountLabel: row.accountLabel,
       status: row.status,
       lastSyncedAt: row.lastSyncedAt?.toISOString() ?? null,
-      lastError: sanitizeProviderError(row.lastError),
+      lastError: diagnosticMessage("calendar", row.lastError),
       selectedCalendarIds: row.provider === "google_calendar" ? this.selectedCalendarIds(row.configJson) : undefined,
       syncMode: webhookState ? this.syncModeFromWebhookState(webhookState) : undefined,
       webhookState,
@@ -1654,8 +1676,8 @@ export class CalendarConnectionsService {
       provider: row.provider,
       syncType: row.syncType,
       status: row.status,
-      summaryJson: (row.summaryJson as Record<string, unknown> | null) ?? null,
-      errorMessage: sanitizeProviderError(row.errorMessage),
+      summaryJson: calendarCounts(row.summaryJson),
+      errorMessage: diagnosticMessage("calendar", row.errorMessage === "calendar_needs_reauth" ? row.errorMessage : row.errorMessage ? "calendar_sync_failed" : null),
       startedAt: row.startedAt?.toISOString() ?? null,
       finishedAt: row.finishedAt?.toISOString() ?? null,
       createdAt: row.createdAt.toISOString()
@@ -1663,14 +1685,14 @@ export class CalendarConnectionsService {
   }
 }
 
-function sanitizeProviderError(message: string | null) {
-  if (!message) {
-    return null;
-  }
-  return message
-    .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, "$1[redacted]")
-    .replace(/(access_token=)[^&\s]+/gi, "$1[redacted]")
-    .replace(/(refresh_token=)[^&\s]+/gi, "$1[redacted]");
+function calendarCounts(value: unknown) {
+  const record = readRecord(value);
+  if (!record) return null;
+  // Legacy runs used imported/updated before the current counter names.
+  return Object.fromEntries(["eventsImported", "eventsUpdated", "imported", "updated"].flatMap(key => {
+    const count = record[key];
+    return typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? [[key, count]] : [];
+  }));
 }
 
 function sanitizeEventDescription(description: string | null) {
@@ -1750,6 +1772,8 @@ type GoogleConnectionRow = {
 
 type OutlookCalendarEvent = {
   id: string;
+  sensitivity?: string;
+  isCancelled?: boolean;
   subject?: string;
   bodyPreview?: string;
   start?: { dateTime?: string; timeZone?: string };

@@ -1,10 +1,16 @@
-import { constants } from "node:fs";
-import { mkdir, lstat, open, rename, unlink } from "node:fs/promises";
+import { constants, type BigIntStats } from "node:fs";
+import { mkdir, lstat, open, rename, link, unlink } from "node:fs/promises";
 import { resolve, join, dirname } from "node:path";
 import { Readable } from 'node:stream';
 import type { FileHandle } from 'node:fs/promises';
-import { randomUUID } from "node:crypto";
-import type { StorageDriver, UploadInput } from "./types.js";
+import { randomUUID, createHash } from "node:crypto";
+import type { StorageDriver, UploadInput, StoredFile } from "./types.js";
+
+// Bind an immutable transfer object to the inode we actually created.
+// Rename changes ctime. Birth time and modification time survive isolation.
+function transferVersion(stat:BigIntStats){
+  return [stat.dev,stat.ino,stat.birthtimeNs,stat.mtimeNs,stat.size].join('/');
+}
 
 /** Application-owned directory only. API services remain the authorization
  * boundary; no public file URLs or renderer filesystem access are provided. */
@@ -27,16 +33,27 @@ export class PrivateLocalStorageDriver implements StorageDriver {
     }
     return join(cursor,parts.at(-1)!);
   }
-  async putObject(input:UploadInput){
+  async putObject(input:UploadInput):Promise<StoredFile>{
     if(input.body.length>this.maxBytes)throw new Error('Storage object exceeds limit');
     const destination=await this.file(input.key,true);
     const temporary=`${destination}.${randomUUID()}.pending`;
     const handle=await open(temporary,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);
-    try {await handle.writeFile(input.body);await handle.sync();await handle.close();await rename(temporary,destination);
+    let version:string|undefined;
+    try {
+      await handle.writeFile(input.body);await handle.sync();
+      if(input.key.startsWith('transfers/')){
+        // A second writer can never replace an import's private attempt.
+        await link(temporary,destination);
+        await unlink(temporary);
+        version=transferVersion(await handle.stat({bigint:true}));
+        await handle.close();
+      }else{
+        await handle.close();await rename(temporary,destination);
+      }
       const directory=await open(dirname(destination),constants.O_RDONLY);try{await directory.sync();}finally{await directory.close();}
     }
     catch(error){await handle.close().catch(()=>{});await unlink(temporary).catch(()=>{});throw error;}
-    return {key:input.key,size:input.body.length};
+    return {key:input.key,size:input.body.length,...(version?{version}:{})};
   }
   private async readHandle(key:string){
     const handle=await open(await this.file(key),constants.O_RDONLY|constants.O_NOFOLLOW);
@@ -65,5 +82,40 @@ export class PrivateLocalStorageDriver implements StorageDriver {
     return {stream,size};
   }
   async getSignedUrl(_key:string):Promise<string>{throw new Error('Local objects require an authenticated API read');}
-  async deleteObject(key:string){try{await unlink(await this.file(key));}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}}
+  async isObjectCurrent(file:StoredFile){
+    if(!file.version||!file.key.startsWith('transfers/'))return false;
+    const stat=await lstat(await this.file(file.key),{bigint:true});
+    return stat.isFile()&&stat.nlink===1n&&stat.size===BigInt(file.size)&&transferVersion(stat)===file.version;
+  }
+  async deleteObjectIfCurrent(file:StoredFile,sha256:string){
+    if(!/^[a-f0-9]{64}$/.test(sha256)||!file.key.endsWith('/'+sha256)||!await this.isObjectCurrent(file))return false;
+    const original=await this.file(file.key);
+    const pendingKey=`${file.key}.${randomUUID()}.pending`;
+    const pending=await this.file(pendingKey);
+    // Move the name away from concurrent publishers before deleting. If a
+    // replacement won the race, restore it without overwriting another file.
+    await rename(original,pending);
+    try{
+      const isolated={...file,key:pendingKey};
+      if(!await this.isObjectCurrent(isolated))throw new Error('Staged object changed');
+      const {handle,size}=await this.readHandle(pendingKey);
+      const hash=createHash('sha256');
+      for await(const chunk of this.boundedChunks(handle,size))hash.update(chunk);
+      if(hash.digest('hex')!==sha256||!await this.isObjectCurrent(isolated))throw new Error('Staged object changed');
+      await unlink(pending);
+    }catch{
+      // A collision preserves both objects for recovery. The pending name
+      // follows the existing encrypted-backup quarantine convention.
+      await link(pending,original);
+      await unlink(pending);
+      return false;
+    }
+    const directory=await open(dirname(original),constants.O_RDONLY);
+    try{await directory.sync();}finally{await directory.close();}
+    return true;
+  }
+  async deleteObject(key:string){
+    if(key.startsWith('transfers/'))throw new Error('Transfer cleanup requires the original version');
+    try{await unlink(await this.file(key));}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+  }
 }

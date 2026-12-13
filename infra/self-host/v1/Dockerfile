@@ -1,4 +1,4 @@
-FROM node:24.22.3-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54 AS build
+FROM node:24.24.0-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS build
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY package.json package-lock.json ./
@@ -14,6 +14,7 @@ COPY apps/beta-web/package.json apps/beta-web/package-lock.json ./apps/beta-web/
 COPY apps/beta-web/.npmrc ./apps/beta-web/
 RUN npm --prefix apps/beta-web ci --include=dev
 COPY apps/beta-web/src ./apps/beta-web/src
+COPY apps/desktop/assets/orchestra-logo.png ./apps/desktop/assets/orchestra-logo.png
 COPY scripts/desktop/build-notices.mjs ./scripts/desktop/build-notices.mjs
 COPY apps/beta-web/index.html apps/beta-web/vite.config.ts apps/beta-web/tsconfig.json apps/beta-web/tsconfig.app.json apps/beta-web/tailwind.config.ts apps/beta-web/postcss.config.js ./apps/beta-web/
 RUN npm --prefix apps/beta-web run build
@@ -23,7 +24,7 @@ COPY infra/self-host/v1/entry.mjs ./self-host-entry.mjs
 ENTRYPOINT ["node","/app/self-host-entry.mjs"]
 CMD ["migrate"]
 
-FROM node:24.22.3-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54
+FROM node:24.24.0-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app/package.json /app/package-lock.json ./
@@ -35,6 +36,10 @@ COPY --from=build /app/apps/beta-web/dist ./apps/beta-web/dist
 COPY apps/beta-web/server.mjs apps/beta-web/proxy.mjs ./apps/beta-web/
 COPY infra/self-host/v1/entry.mjs ./self-host-entry.mjs
 COPY infra/self-host/v1/bootstrap.mjs ./self-host-bootstrap.mjs
+# A private checkout can supply 0600 source files and 0700 migration
+# directories. The runtime user only needs read access to these public files.
+RUN chmod 0644 package.json package-lock.json self-host-entry.mjs self-host-bootstrap.mjs apps/beta-web/server.mjs apps/beta-web/proxy.mjs \
+    && chmod -R a+rX prisma
 USER node
 ENV NODE_ENV=production
 ENTRYPOINT ["node","/app/self-host-entry.mjs"]

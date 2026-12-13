@@ -1,13 +1,45 @@
+import { createHash, webcrypto } from "node:crypto";
 import { http, HttpResponse } from "msw";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { server } from "../test/server";
-import { archiveDocument, clearAuth, getDocs, getCommunicationThreads, reconcileDocumentUpload, uploadDoc } from "./api";
+import { archiveDocument, clearAuth, getDocFileBlob, getDocs, getDocumentPage, getCommunicationThreads, reconcileDocumentUpload, uploadDoc } from "./api";
 
 const api = "http://localhost:3000";
 const projectId = "11111111-1111-4111-8111-111111111111";
 
 describe("[FIX-20] Memory backend contracts", () => {
   beforeEach(() => clearAuth());
+
+  it("reads current document pages outside the prefetch cache and respects authoritative pagination", async () => {
+    let reads = 0;
+    server.use(http.get(`${api}/v1/projects/${projectId}/documents`, ({ request }) => {
+      const page = new URL(request.url).searchParams.get("page");
+      reads++;
+      if (reads === 1) return HttpResponse.json({ data: [{id:"old", title:"Outdated"}] });
+      if (reads === 2) return HttpResponse.json({ data: [{id:"a", title:"Fresh"}], meta:{page:1, hasMore:true} });
+      if (page === "2") return HttpResponse.json({
+        data: Array.from({length:25}, (_, i) => ({id:"f"+i, title:"Last"})), meta:{page:2, hasMore:false},
+      });
+      return HttpResponse.json({data:null, error:{code:"project_access_denied", message:"Denied"}}, {status:403});
+    }));
+    expect((await getDocs(projectId))[0].name).toBe("Outdated");
+    expect(await getDocumentPage(projectId)).toMatchObject({rows:[{name:"Fresh"}], hasMore:true});
+    const final = await getDocumentPage(projectId, 2);
+    expect(final.rows).toHaveLength(25);
+    expect(final.hasMore).toBe(false);
+    await expect(getDocumentPage(projectId)).rejects.toMatchObject({status:403});
+    expect(reads).toBe(4);
+  });
+
+  it("uses only a positive integer page count from the displayed document version", async () => {
+    const counts = [undefined, null, 0, -2, 1.5, "3", 1, 37];
+    server.use(http.get(`${api}/v1/projects/${projectId}/documents`, () => HttpResponse.json({
+      data: counts.map((pageCount, id) => ({ id: String(id), title: "Design brief", currentVersion: { pageCount, status: "ready" } })),
+    })));
+    expect((await getDocs(projectId)).map(row => row.pages)).toEqual([
+      undefined, undefined, undefined, undefined, undefined, undefined, 1, 37,
+    ]);
+  });
 
   it("preserves authoritative Drive provenance instead of claiming an upload", async () => {
     server.use(http.get(`${api}/v1/projects/${projectId}/documents`, () => HttpResponse.json({data:[{
@@ -369,5 +401,71 @@ describe("[R03] document upload transport", () => {
     ));
 
     await expect(reconcileDocumentUpload(projectId, operationId)).resolves.toMatchObject({ documentId: "document-1", operationId });
+  });
+});
+
+describe("displayed original file binding", () => {
+  const documentId = "22222222-2222-4222-8222-222222222222";
+  const versionId = "33333333-3333-4333-8333-333333333333";
+  const replaced = "44444444-4444-4444-8444-444444444444";
+  const path = `${api}/v1/projects/${projectId}/documents/${documentId}/file`;
+  const bytes = "Synthetic original. Δ";
+  const checksum = createHash("sha256").update(bytes).digest("hex");
+
+  it("pins only a consistent current revision in list and upload status rows", async () => {
+    server.use(http.get(`${api}/v1/projects/${projectId}/documents`, () => HttpResponse.json({ data: [
+      {id:"a", currentVersion:{id:versionId}},
+      {id:"b", versions:[{id:versionId}]},
+      {id:"c", currentVersion:{id:versionId},currentVersionId:replaced},
+      {id:"d", currentVersion:{id:versionId},currentVersionId:null}
+    ] })));
+    expect((await getDocs(projectId)).map(row => row.currentVersionId)).toEqual([versionId,undefined,undefined,undefined]);
+  });
+
+  it.each(["correct", "new revision", "missing version", "missing digest", "corrupt bytes", "empty", "partial",
+    "disconnected", "replaced during read", "revoked during read", "changed digest"])(
+    "checks the displayed version, complete bytes and authority at handoff (%s)", async reason => {
+      const requests: string[] = [];
+      vi.stubGlobal("crypto", webcrypto);
+      try {
+        server.use(http.get(path, ({request}) => {
+          const url = new URL(request.url);
+          requests.push(url.search);
+          if (url.searchParams.get("verify")) {
+            if (reason === "revoked during read") return HttpResponse.json({
+              data:null, error:{code:"document_not_found",message:"Private access details"}
+            }, {status:404});
+            return HttpResponse.json({data:{
+              versionId: reason === "replaced during read" ? replaced : versionId,
+              checksumSha256: reason === "changed digest" ? "a".repeat(64) : checksum
+            }});
+          }
+          if (reason === "disconnected") return HttpResponse.error();
+          const body = reason === "empty" ? "" : reason === "corrupt bytes" ? "Other bytes" : bytes;
+          const headers = new Headers({"content-type":"text/plain"});
+          if (reason === "correct") headers.set("content-disposition", `inline; filename="report.txt"; filename*=UTF-8''R%C3%A9sum%C3%A9.txt`);
+          if (reason !== "missing version") headers.set("x-orchestra-document-version", reason === "new revision" ? replaced : versionId);
+          if (reason !== "missing digest") headers.set("x-orchestra-document-sha256",
+            reason === "empty" ? createHash("sha256").update("").digest("hex") : checksum);
+          return new HttpResponse(body, {headers,status:reason === "partial" ? 206 : 200});
+        }));
+        const result = getDocFileBlob(projectId, documentId, versionId);
+        if (reason === "correct") {
+          expect(await (await result).text()).toBe(bytes);
+        } else if (reason === "revoked during read") await expect(result).rejects.toMatchObject({status:404});
+        else await expect(result).rejects.toMatchObject({code:"source_access_changed"});
+        const query = "?versionId=" + versionId;
+        const final = ["correct","revoked during read","replaced during read","changed digest"].includes(reason);
+        expect(requests).toEqual(final ? [query,query+"&verify=1"] : [query]);
+      } finally {vi.unstubAllGlobals();}
+    });
+
+  it("never requests a latest file when the displayed revision is invalid", async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    try {
+      await expect(getDocFileBlob(projectId, documentId, "")).rejects.toMatchObject({code:"source_access_changed"});
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {vi.unstubAllGlobals();}
   });
 });

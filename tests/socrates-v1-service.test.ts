@@ -1,3 +1,5 @@
+import { AppError } from "../src/app/errors.js";
+import { testCalendar, boundCalendarEvent } from "./socrates-calendar.fixture.js";
 import { describe, expect, it, vi } from "vitest";
 import { buildSocratesV1EvidenceExcerpt, SocratesService } from "../src/modules/socrates/service.js";
 import type { AppEnv } from "../src/config/env.js";
@@ -18,6 +20,7 @@ const ORG_ID = "33333333-3333-4333-8333-333333333333";
 const SESSION_ID = "44444444-4444-4444-8444-444444444444";
 const USER_MESSAGE_ID = "55555555-5555-4555-8555-555555555555";
 const ASSISTANT_MESSAGE_ID = "66666666-6666-4666-8666-666666666666";
+const routeAnswer = "The backend exposes /v1/projects/:projectId/timeline and /v1/projects/:projectId/mission-control [E1].";
 
 function containsUndefined(value: unknown): boolean {
   if (value === undefined) return true;
@@ -297,6 +300,7 @@ function makeService(
       })
     },
     communicationMessage: {
+      findMany: vi.fn(async (): Promise<any[]> => []),
       findFirst: vi.fn(async ({ where }: any) => {
         if (where.id === "ffffffff-ffff-4fff-8fff-ffffffffffff") {
           return {
@@ -308,6 +312,7 @@ function makeService(
         return null;
       })
     },
+    projectCalendarConnection: { findMany: vi.fn(async () => [testCalendar]) },
     projectEvent: {
       findMany: vi.fn(async () => [
         {
@@ -331,11 +336,15 @@ function makeService(
           status: "needs_review",
           proposalType: "clarification",
           sourceMessageCount: 1,
+          lineageJson: { __lineage: { v: 1, refs: [{
+            kind: "message", id: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+            hash: "fixture-revision-ffffffff-ffff-4fff-8fff-ffffffffffff"
+          }] } },
           createdAt: new Date("2026-05-30T07:00:00.000Z"),
           updatedAt: new Date("2026-05-30T07:00:00.000Z"),
           acceptedAt: null,
           accepter: null,
-          links: []
+          links: [{ linkType: "message", linkRefId: "ffffffff-ffff-4fff-8fff-ffffffffffff" }]
         }
       ])
     },
@@ -357,10 +366,12 @@ function makeService(
       ])
     },
     projectMember: {
+      findFirst: vi.fn(async () => ({ projectRole: "manager", project: { orgId: ORG_ID } })),
       findMany: vi.fn(async () => [
         {
           id: "abababab-abab-4aba-8aba-abababababab",
           userId: USER_ID,
+          isActive: true,
           projectRole: "manager",
           roleInProject: "Auth owner",
           canApproveTruthChanges: true,
@@ -416,6 +427,76 @@ function makeService(
       ])
     }
   };
+  // Keep the relational reads used for authorization separate from the
+  // ranked-search mocks, just as they are separate SQL statements in Prisma.
+  const sources = new Map<string, Map<string, any>>();
+  function remember(type: string, row: any) {
+    if (!row?.id) return;
+    if (!sources.has(type)) sources.set(type, new Map());
+    sources.get(type)!.set(row.id, row);
+  }
+  const hydrated: any = Object.create(prisma);
+  hydrated.$queryRaw = (query: unknown, ...args: unknown[]) => {
+    if (Array.isArray(query) && query.join("").includes("effective project grants")) {
+      return [...(sources.get("projectMember")?.values() ?? [])].map(member => ({ ...member, orgId: ORG_ID }));
+    }
+    return prisma.$queryRaw?.(query, ...args) ?? [];
+  };
+  Object.defineProperty(hydrated, "document", { get: () => !prisma.document ? undefined : {
+    ...prisma.document, findMany: async (args: any) => {
+      const rows = await prisma.document.findMany(args);
+      for (const doc of rows) if (doc.currentVersionId && !sources.get("documentVersion")?.has(doc.currentVersionId)) {
+        remember("documentVersion", { id: doc.currentVersionId, document: doc });
+      }
+      return rows.filter((doc: any) => !args.where.id || args.where.id.in.includes(doc.id));
+    }
+  } });
+  for (const type of ["documentVersion", "documentChunk", "documentSection", "communicationMessageChunk",
+    "communicationMessage", "projectEvent", "specChangeProposal", "liveDocSectionRevision", "socratesMessage",
+    "projectMember", "projectResponsibility", "projectSubscription", "gitHubEngineeringEvidence", "projectEditorConnector"]) {
+    hydrated[type] = new Proxy(prisma[type] ?? {}, {
+      get(delegate, method) {
+        if (method !== "findMany") return delegate[method];
+        return async (args: any) => {
+          const { where, select } = args;
+          if (where?.id?.in && select && (select.checksumSha256 || select.bodyHash || select.updatedAt ||
+            select.sourceMessageCount || select.draftId || select.answerPayloadJson || select.projectRole || select.tokenPrefix ||
+            select.parseRevision && !select.documentVersion)) {
+            return where.id.in.flatMap((id: string) => sources.get(type)?.get(id) ?? []);
+          }
+          const raw = await delegate.findMany(args);
+          const rows = type !== "communicationMessageChunk" ? raw : raw.map((row: any) => {
+            const connectorId = row.connectorId ?? "connector";
+            const threadId = row.threadId ?? "thread";
+            const provider = row.provider ?? row.message.provider;
+            const bodyHash = row.message.bodyHash ?? "fixture-revision-" + row.messageId;
+            return {
+              projectId: PROJECT_ID, ...row, provider, connectorId, threadId,
+              metadataJson: row.metadataJson === undefined ? {sourceBodyHash: bodyHash} : row.metadataJson,
+              message: { id: row.messageId, bodyHash, projectId: PROJECT_ID, connectorId, threadId, provider, isDeletedByProvider: false, ...row.message },
+              connector: { projectId: PROJECT_ID, provider, status: "connected", ...row.connector },
+              thread: { projectId: PROJECT_ID, provider, connectorId, ...row.thread }
+            };
+          });
+          for (const row of rows ?? []) {
+            remember(type, row);
+            if (row.documentVersion) remember("documentVersion", { ...row.documentVersion, id: row.documentVersionId });
+            if (type === "communicationMessageChunk") remember("communicationMessage", {
+              ...row.message, id: row.messageId, thread: row.thread, connector: row.connector
+            });
+            if (type === "specChangeProposal") remember(type, { sourceMessageCount: 0, links: [], ...row });
+            if (row.proposal) remember("specChangeProposal", { sourceMessageCount: 0, links: [], ...row.proposal });
+            if (type === "gitHubEngineeringEvidence") remember(type, {
+              installationId: "installation", repositoryId: "repository", ...row,
+              repository: { installationId: row.installationId ?? "installation" },
+              repositoryLink: { installationId: row.installationId ?? "installation", repositoryId: row.repositoryId ?? "repository" }
+            });
+          }
+          return rows;
+        };
+      }
+    });
+  }
   const projectService: any = {
     ensureProjectAccess: vi.fn(async () => ({ projectRole: "manager", isActive: true })),
     ensureProjectMemberCanUseSocrates: vi.fn(async () => ({ projectRole: "manager", isActive: true }))
@@ -435,7 +516,7 @@ function makeService(
     })
   };
   const service = new SocratesService(
-    prisma,
+    hydrated,
     makeEnv(envOverrides),
     generationProvider as any,
     { embedText: vi.fn(async () => new Array(1536).fill(0.1)) } as any,
@@ -445,7 +526,7 @@ function makeService(
     undefined,
     aiLimiter
   );
-  return { service, prisma, tx, projectService, auditService, generationProvider };
+  return { service, prisma, tx, projectService, auditService, generationProvider, remember, sources };
 }
 
 function configureMultiDocumentEvidence(prisma: any, includeSecondDocument = true) {
@@ -466,7 +547,7 @@ function configureMultiDocumentEvidence(prisma: any, includeSecondDocument = tru
       createdAt: new Date("2026-05-28T10:00:00.000Z")
     };
   });
-  prisma.document = { findMany: vi.fn(async () => documents) };
+  prisma.document = { findMany: vi.fn(async () => documents.map(doc => ({ ...doc, currentVersionId: `version-${doc.id}` }))) };
   prisma.$queryRaw = vi.fn(async () => rows.map(({ id }) => ({ id })));
   prisma.documentChunk.findMany = vi.fn(async ({ where }: any) => where.id?.in
     ? rows.filter((row) => where.id.in.includes(row.id))
@@ -545,6 +626,285 @@ describe("Socrates cached document freshness", () => {
   });
 });
 
+
+describe("Socrates source comparisons", () => {
+  const both = "Birch uses SQLite [E1].\n\nOak uses Postgres [E2].";
+  const question = "Compare Slack and GitHub release reports.";
+  const input = { projectId: PROJECT_ID, actorUserId: USER_ID, question, includeArtifacts: false, includeHistory: false,
+    selectedSources: ["slack", "github"], maxEvidence: 2 };
+  const message = (provider: string, content: string, suffix = provider) => ({
+    id: "chunk-" + suffix, provider, messageId: "message-" + suffix, threadId: "thread-" + suffix,
+    connectorId: "connector-" + provider, content, lexicalContent: content.toLowerCase(),
+    message: { provider, senderLabel: "Reviewer", sentAt: new Date("2026-06-02T00:00:00Z") },
+    thread: { subject: "Release reports" }, connector: { provider, accountLabel: "Synthetic workspace" }
+  });
+  const commit = {
+    id: "git-evidence", projectId: PROJECT_ID, evidenceType: "github_commit", evidenceStatus: "active",
+    title: "Release report", summary: "Birch uses SQLite.", repositoryOwner: "org", repositoryName: "repo",
+    branch: "main", sha: "abc123", occurredAt: new Date("2026-06-02T00:00:00Z"),
+    createdAt: new Date("2026-06-02T00:00:00Z"), mappedUser: null
+  };
+  function fixture(answer_md = both) {
+    const data = makeService({ OPENAI_API_KEY: "sk-test-openai-key" },
+      { answer_md, confidence: "high", limitations: [], suggested_prompts: [] });
+    data.prisma.gitHubEngineeringEvidence.findMany.mockResolvedValue([commit,
+      { ...commit, id: "second-commit", title: "Release report follow-up", sha: "def456" }]);
+    data.prisma.communicationMessageChunk.findMany.mockResolvedValue([message("slack", "Oak uses Postgres.")]);
+    return data;
+  }
+
+  it.each(["one slot", "unavailable", "excluded", "withdrawn", "blank", "definition"] as const)(
+    "does not synthesize or cite a one-sided provider comparison with %s", async reason => {
+      const { service, prisma, generationProvider } = fixture();
+      if (reason === "unavailable" || reason === "definition") prisma.gitHubEngineeringEvidence.findMany.mockResolvedValue([]);
+      if (reason === "definition") prisma.communicationMessageChunk.findMany.mockResolvedValue([message("zoho_crm", "Oak uses Postgres.")]);
+      if (reason === "withdrawn") prisma.communicationMessageChunk.findMany.mockResolvedValue([
+        { ...message("slack", "Oak uses Postgres."), connector: { provider: "slack", status: "disconnected" } }
+      ]);
+      if (reason === "blank") prisma.communicationMessageChunk.findMany.mockResolvedValue([message("slack", "   ")]);
+      const deltas: string[] = [];
+      const response = await service.askV1ProjectMemory({
+        ...input, ...(reason === "one slot" ? { maxEvidence: 1 } : {}),
+        ...(reason === "excluded" ? { selectedSources: ["github"] } : {}),
+        ...(reason === "definition" ? { selectedSources: ["all"], question: "What is the difference between Zoho CRM and GitHub reports?" } : {}),
+        onDelta: value => { deltas.push(value); }
+      });
+      expect(generationProvider.generateObject).not.toHaveBeenCalled();
+      expect(generationProvider.streamText).not.toHaveBeenCalled();
+      expect(response.costEstimate.modelCalls).toBe(0);
+      expect(response.citations).toEqual([]);
+      expect(response.open_targets).toEqual([]);
+      expect(response.confidence).toBe("low");
+      expect(response.answer_md).toMatch(/comparison/i);
+      expect(response.answer_md).toMatch(reason === "excluded" ? /exclude Slack/i : reason === "one slot" ? /one item/i : /GitHub|Slack/);
+      expect(deltas).toEqual([response.answer_md]);
+    });
+
+  it.each(["object", "streaming"])("releases both verified provider claims together and rechecks them on replay via %s", async path => {
+    const { service, prisma, generationProvider, tx, sources } = fixture();
+    const deltas: string[] = [];
+    const response = await service.askV1ProjectMemory({ ...input,
+      ...(path === "streaming" ? { onDelta: (value: string) => { deltas.push(value); } } : {})
+    });
+    const call = (path === "streaming" ? generationProvider.streamText : generationProvider.generateObject).mock.calls[0]![0];
+    expect(call.prompt).toContain("Oak uses Postgres.");
+    expect(call.prompt).toContain("Birch uses SQLite.");
+    expect(response.answer_md).toBe(both);
+    expect(response.modelMetadata.degraded).toBe(false);
+    expect(response.citations.map(c => c.refId)).toEqual(["git-evidence", "message-slack"]);
+    if (path === "streaming") expect(deltas).toEqual([both]);
+    const stored = (tx.socratesMessage.update as any).mock.calls[0][0].data;
+    expect(stored.content).toBe(both);
+    prisma.socratesSession.findFirst.mockResolvedValue({ id: SESSION_ID, projectId: PROJECT_ID, userId: USER_ID });
+    prisma.socratesMessage.findMany.mockResolvedValue([{ id: ASSISTANT_MESSAGE_ID, role: "assistant", ...stored }]);
+    const history = () => service.getHistory(PROJECT_ID, SESSION_ID, USER_ID, true);
+    expect((await history())[0]?.content).toBe(both);
+    sources.get("communicationMessage")!.get("message-slack").isDeletedByProvider = true;
+    expect(JSON.stringify(await history())).not.toMatch(/SQLite|Postgres/);
+  });
+
+  it.each(["object", "streaming"])("drops unsupported or incomplete output and all projected markers via %s", async path => {
+    for (const tail of ["", "[E2]", "See Slack [E2].", "Background notes [E2].", "Oak uses SQLite [E2].",
+      "Slack and GitHub confirm approval [E2].", "This is an unrelated statement [E2]."]) {
+      const { service, prisma, tx, generationProvider } = fixture("Birch uses SQLite [E1].\n\n" + tail);
+      const deltas: string[] = [];
+      const response = await service.askV1ProjectMemory({ ...input,
+        ...(path === "streaming" ? { onDelta: (value: string) => { deltas.push(value); } } : {})
+      });
+      expect(path === "streaming" ? generationProvider.streamText : generationProvider.generateObject).toHaveBeenCalledTimes(1);
+      expect(response.modelMetadata.degraded).toBe(true);
+      expect(response.costEstimate.modelCalls).toBe(1);
+      expect(response.confidence).toBe("low");
+      expect(response.citations).toEqual([]);
+      expect(response.open_targets).toEqual([]);
+      expect(response.answer_md).toMatch(/comparison/i);
+      expect(response.answer_md).not.toMatch(/SQLite|\[E\d+\]/i);
+      if (path === "streaming") expect(deltas).toEqual([response.answer_md]);
+      const stored = (tx.socratesMessage.update as any).mock.calls[0][0].data;
+      expect(stored.content).toBe(response.answer_md);
+      prisma.socratesSession.findFirst.mockResolvedValue({ id: SESSION_ID, projectId: PROJECT_ID, userId: USER_ID });
+      prisma.socratesMessage.findMany.mockResolvedValue([{ id: ASSISTANT_MESSAGE_ID, role: "assistant", ...stored }]);
+      const replay = await service.getHistory(PROJECT_ID, SESSION_ID, USER_ID, true);
+      expect(replay[0]?.content).toBe(response.answer_md);
+      expect(JSON.stringify(replay)).not.toContain("Birch uses SQLite");
+    }
+  });
+
+  it("does not emit or persist a comparison prefix while the other source is being withdrawn", async () => {
+    const { service, tx, generationProvider, sources } = fixture();
+    const deltas: string[] = [];
+    generationProvider.streamText.mockImplementationOnce(async ({ onDelta }) => {
+      await onDelta("Birch uses SQLite [E1].\n\n");
+      sources.get("communicationMessage")!.get("message-slack").isDeletedByProvider = true;
+      await onDelta("Oak uses Postgres [E2].");
+      return both;
+    });
+    await expect(service.askV1ProjectMemory({ ...input, onDelta: value => { deltas.push(value); } }))
+      .rejects.toMatchObject({ code: "source_access_changed" });
+    expect(deltas).toEqual([]);
+    expect(tx.socratesMessage.update).not.toHaveBeenCalled();
+  });
+
+  it("reserves one communication candidate per named Zoho subtype before either cap", async () => {
+    const { service, prisma, generationProvider } = fixture("Birch uses SQLite [E1]. Oak uses Postgres [E2].");
+    const request = { ...input, question: "Compare Zoho Mail and Zoho CRM release reports.", selectedSources: ["communications"] };
+    const mail = Array.from({ length: 9 }, (_, index) =>
+      message("zoho_mail", "Birch uses SQLite.", "mail-" + index));
+    prisma.communicationMessageChunk.findMany.mockResolvedValue(mail);
+    const absent = await service.askV1ProjectMemory(request);
+    expect(absent.answer_md).toMatch(/Zoho CRM/);
+    expect(generationProvider.generateObject).not.toHaveBeenCalled();
+    prisma.communicationMessageChunk.findMany.mockResolvedValue([...mail, message("zoho_crm", "Oak uses Postgres.")]);
+    const complete = await service.askV1ProjectMemory(request);
+    expect(complete.modelMetadata.degraded).toBe(false);
+    expect(complete.citations.map(c => c.refId)).toEqual(["message-mail-0", "message-zoho_crm"]);
+    prisma.communicationMessageChunk.findMany.mockResolvedValue([...mail, message("zoho_crm", "Oak uses Postgres.")]);
+    const excluded = await service.askV1ProjectMemory({ ...request, question: request.question.replace("and Zoho CRM", "and Zoho Cliq") });
+    expect(excluded.answer_md).toMatch(/Zoho Cliq/);
+    expect(generationProvider.generateObject).toHaveBeenCalledTimes(1);
+  });
+
+  it("distinguishes an explicit provider outside a quoted file name from one inside it", () => {
+    const { service } = fixture();
+    const file = { id: "specification", title: "Slack.pdf" };
+    const plan = (request: string) => (service as any).comparisonSources(request, [file]).map((item: any) => item.label);
+    expect(plan('Compare file "Slack.pdf" with GitHub releases.')).toEqual(["Slack.pdf", "GitHub"]);
+    expect(plan('Compare file "Slack.pdf" with Slack messages.')).toEqual(["Slack.pdf", "Slack"]);
+  });
+
+  it("requires each coordinated Zoho name while allowing generic Zoho evidence", async () => {
+    const { service, prisma, generationProvider } = fixture("Oak uses Postgres [E1]. Birch uses SQLite [E2].");
+    prisma.communicationMessageChunk.findMany.mockResolvedValue([
+      message("slack", "Oak uses Postgres."), message("zoho_mail", "Birch uses SQLite.")
+    ]);
+    const request = { ...input, selectedSources: ["communications"] };
+    const partial = await service.askV1ProjectMemory({
+      ...request, maxEvidence: 3, question: "Compare Zoho Mail, CRM and Cliq release reports."
+    });
+    expect(partial.answer_md).toMatch(/Zoho CRM/);
+    expect(partial.answer_md).toMatch(/Zoho Cliq/);
+    expect(generationProvider.generateObject).not.toHaveBeenCalled();
+    const generic = await service.askV1ProjectMemory({ ...request, question: "Compare Slack and Zoho release reports." });
+    expect(generic.modelMetadata.degraded).toBe(false);
+    expect(generic.citations.map(c => c.refId)).toEqual(["message-slack", "message-zoho_mail"]);
+  });
+
+  it.each(["same", "later", "different", "reversed", "missing", "label alone"] as const)(
+    "preserves the shared requirement and its review milestone with %s support", async scenario => {
+      const left = scenario === "reversed" ? "Slack" : "GitHub";
+      const right = scenario === "reversed" ? "GitHub" : "Slack";
+      const answer = left + " [E1] and " + right + " [E2] agree that QA owner and rollback steps must stay visible before launch review.";
+      const { service, prisma } = fixture(answer);
+      const core = "Keep QA owner and rollback steps visible";
+      prisma.gitHubEngineeringEvidence.findMany.mockResolvedValue([{ ...commit, title: "Slack release report",
+        summary: core + (scenario === "missing" ? "." : " before launch review.") }]);
+      const event = scenario === "later" ? " after launch review" : scenario === "different" ? " before design review" : "";
+      prisma.communicationMessageChunk.findMany.mockResolvedValue([{
+        ...message("slack", scenario === "label alone" ? "Discussion." : core + event + "."),
+        thread: { subject: "GitHub launch review" }
+      }]);
+      const response = await service.askV1ProjectMemory(input);
+      expect(response.modelMetadata.degraded).toBe(scenario !== "same");
+      expect(response.citations).toHaveLength(scenario === "same" ? 2 : 0);
+      if (scenario === "same") expect(response.answer_md).toBe(answer);
+    });
+
+  it("requires the source label to agree with a plain, local comparison statement", async () => {
+    for (const reversed of [false, true]) {
+      const answer = (reversed ? "Slack" : "GitHub") + " reports the build passed [E1]. " +
+        (reversed ? "GitHub" : "Slack") + " reports the build failed [E2].";
+      const { service, prisma } = fixture(answer);
+      prisma.gitHubEngineeringEvidence.findMany.mockResolvedValue([{ ...commit, title: "Slack release report", summary: "The build passed." }]);
+      prisma.communicationMessageChunk.findMany.mockResolvedValue([{
+        ...message("slack", "The build failed."), thread: { subject: "GitHub release report" }
+      }]);
+      const result = await service.askV1ProjectMemory(input);
+      expect(result.modelMetadata.degraded).toBe(reversed);
+      if (!reversed) expect(result.answer_md).toBe(answer);
+    }
+  });
+
+  it("requires genuine per-source support when explicit provider headings carry the subjects", async () => {
+    for (const reversed of [false, true]) {
+      const answer = "## " + (reversed ? "Slack" : "GitHub") + "\n\nBirch uses SQLite [E1].\n\n## " +
+        (reversed ? "GitHub" : "Slack") + "\n\nOak uses Postgres [E2].";
+      const { service } = fixture(answer);
+      const result = await service.askV1ProjectMemory(input);
+      expect(result.modelMetadata.degraded).toBe(reversed);
+      if (!reversed) expect(result.answer_md).toBe(answer);
+    }
+  });
+
+  it("does not turn two source labels and a made-up common predicate into agreement", async () => {
+    const { service } = fixture("GitHub [E1] and Slack [E2] agree that the review must stay open.");
+    const result = await service.askV1ProjectMemory(input);
+    expect(result.modelMetadata.degraded).toBe(true);
+    expect(result.answer_md).not.toContain("must stay open");
+    expect(result.citations).toEqual([]);
+  });
+
+  it.each(["", " except contractors", " only after review"])("keeps shared prose scoped to both complete passages (%s)", async suffix => {
+    const phrase = "The portal admits all members";
+    const answer = "GitHub [E1] and Slack [E2] agree that " + phrase + ".";
+    const { service, prisma } = fixture(answer);
+    prisma.gitHubEngineeringEvidence.findMany.mockResolvedValue([{ ...commit, summary: phrase + "." }]);
+    prisma.communicationMessageChunk.findMany.mockResolvedValue([message("slack", phrase + suffix + ".")]);
+    const response = await service.askV1ProjectMemory(input);
+    expect(response.modelMetadata.degraded).toBe(Boolean(suffix));
+    expect(response.citations).toHaveLength(suffix ? 0 : 2);
+    if (suffix) expect(response.answer_md).not.toContain(phrase);
+    else expect(response.answer_md).toBe(answer);
+  });
+
+  it("discards an interrupted comparison before any partial answer can be persisted", async () => {
+    const { service, generationProvider, tx } = fixture();
+    const controller = new AbortController();
+    const deltas: string[] = [];
+    generationProvider.streamText.mockImplementationOnce(async ({ onDelta }) => {
+      await onDelta("Birch uses SQLite [E1].\n\n");
+      controller.abort(new DOMException("Cancelled", "AbortError"));
+      throw controller.signal.reason;
+    });
+    await expect(service.askV1ProjectMemory({
+      ...input, signal: controller.signal, onDelta: value => { deltas.push(value); }
+    })).rejects.toMatchObject({ name: "AbortError" });
+    expect(deltas).toEqual([]);
+    expect(tx.socratesMessage.update).not.toHaveBeenCalled();
+  });
+
+  it.each(["Removing CSV export is required.", "A ban on export is required.", "An exception for export is required."])(
+    "does not drop the actual required action when restating %s", async passage => {
+      const { service, prisma } = fixture("Alpha requires export [E1]. Beta permits email sign-in [E2].");
+      const { rows } = configureMultiDocumentEvidence(prisma);
+      for (const row of rows.slice(0, 10)) row.content = passage;
+      const result = await service.askV1ProjectMemory({ ...input, selectedSources: ["documents"],
+        question: "Compare Alpha Launch PRD and Beta Validation PRD requirements and exclusions." });
+      expect(result.modelMetadata.degraded).toBe(true);
+      expect(result.citations).toEqual([]);
+    });
+
+  it("requires each declared document even if a second numbered source is only a heading", async () => {
+    const { service, prisma } = fixture("Alpha requires export [E1]. Beta Validation PRD [E2].");
+    configureMultiDocumentEvidence(prisma);
+    const response = await service.askV1ProjectMemory({ ...input, selectedSources: ["documents"],
+      question: "Compare Alpha Launch PRD and Beta Validation PRD requirements and exclusions." });
+    expect(response.modelMetadata.degraded).toBe(true);
+    expect(response.answer_md).toMatch(/comparison/i);
+    expect(response.citations).toEqual([]);
+  });
+
+  it("keeps a named document distinct from every explicitly requested Zoho family", async () => {
+    const { service, prisma, generationProvider } = fixture();
+    configureMultiDocumentEvidence(prisma);
+    prisma.communicationMessageChunk.findMany.mockResolvedValue([message("zoho_mail", "Birch uses SQLite.")]);
+    const response = await service.askV1ProjectMemory({ ...input, selectedSources: ["all"], maxEvidence: 3,
+      question: "Compare Alpha Launch PRD against Zoho Mail and Zoho CRM release reports." });
+    expect(response.costEstimate.modelCalls).toBe(0);
+    expect(response.answer_md).toMatch(/Zoho CRM/);
+    expect(generationProvider.generateObject).not.toHaveBeenCalled();
+  });
+});
+
 describe("SocratesService.askV1ProjectMemory", () => {
   it.each([
     { selectedSources: ["documents"] },
@@ -568,6 +928,63 @@ describe("SocratesService.askV1ProjectMemory", () => {
     expect(result.modelMetadata.degraded).toBe(false);
   });
 
+  it.each(["GitHub", "Slack"] as const)("checks the %s side against the final prompt and every named document", async provider => {
+    const { service, prisma, generationProvider } = makeService({ OPENAI_API_KEY: "sk-test-openai-key" },
+      { answer_md: "See the source notes [E1].", confidence: "low", limitations: [], suggested_prompts: [] });
+    configureMultiDocumentEvidence(prisma);
+    const compare = (maxEvidence: number, selectedSources = ["all"]) => service.askV1ProjectMemory({
+      projectId: PROJECT_ID, actorUserId: USER_ID,
+      question: "Compare Alpha Launch PRD and Beta Validation PRD against " + provider + " evidence.",
+      selectedSources, maxEvidence, includeArtifacts: false, includeHistory: false
+    });
+    prisma.gitHubEngineeringEvidence.findMany.mockResolvedValue([{
+      id: "git-evidence", projectId: PROJECT_ID, evidenceType: "github_commit", evidenceStatus: "active",
+      title: "Add launch validation", summary: "Check exclusions before export.",
+      repositoryOwner: "org", repositoryName: "repo", branch: "main", sha: "abc123",
+      occurredAt: new Date("2026-06-02T00:00:00Z"), createdAt: new Date("2026-06-02T00:00:00Z"), mappedUser: null
+    }]);
+    prisma.communicationMessageChunk.findMany.mockResolvedValue([{
+      id: "slack-chunk", messageId: "slack-message", threadId: "slack-thread", provider: "slack",
+      content: "Validation decision remains open.", lexicalContent: "validation decision remains open",
+      message: { senderLabel: "Reviewer", sentAt: new Date("2026-06-02T00:00:00Z") },
+      thread: { subject: "#launch" }, connector: { provider: "slack", accountLabel: "Synthetic workspace" }
+    }]);
+    const insufficient = await compare(2);
+    expect(insufficient.answer_md).toContain(provider);
+    expect(insufficient.answer_md).toMatch(/evidence budget/i);
+    expect(insufficient.sourceStates[provider === "GitHub" ? "github" : "slack"]).toMatchObject({ state: "empty", count: 0 });
+    expect(insufficient.citations).toEqual([]);
+    expect(insufficient.open_targets).toEqual([]);
+    expect(insufficient.costEstimate.modelCalls).toBe(0);
+    expect(generationProvider.generateObject).not.toHaveBeenCalled();
+    const excluded = await compare(3, ["documents"]);
+    expect(excluded.answer_md).toContain(provider);
+    expect(excluded.answer_md).toMatch(/selected sources|source selection/i);
+    expect(generationProvider.generateObject).not.toHaveBeenCalled();
+    await compare(3);
+    const prompt = String(generationProvider.generateObject.mock.calls[0]?.[0]?.prompt);
+    expect(prompt).toContain("explicitDocumentScope: Alpha Launch PRD");
+    expect(prompt).toContain("explicitDocumentScope: Beta Validation PRD");
+    expect(prompt).toContain(provider === "GitHub" ? "Add launch validation" : "Validation decision remains open");
+    prisma.gitHubEngineeringEvidence.findMany.mockResolvedValue([]);
+    prisma.communicationMessageChunk.findMany.mockResolvedValue([]);
+    const missing = await compare(4);
+    expect(missing.answer_md).toContain(provider);
+    expect(missing.answer_md).not.toMatch(/budget/i);
+    expect(missing.costEstimate.modelCalls).toBe(0);
+    expect(generationProvider.generateObject).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats a selected connector as an optional filter for a document-only question", async () => {
+    const { service, prisma, generationProvider } = makeService({ OPENAI_API_KEY: "sk-test-openai-key" },
+      { answer_md: "See the launch notes [E1].", confidence: "low", limitations: [], suggested_prompts: [] });
+    configureMultiDocumentEvidence(prisma);
+    await service.askV1ProjectMemory({ projectId: PROJECT_ID, actorUserId: USER_ID,
+      question: "What does Alpha Launch PRD say about export?", maxEvidence: 1,
+      selectedSources: ["documents", "github"], includeArtifacts: false, includeHistory: false });
+    expect(generationProvider.generateObject).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     { includeSecondDocument: false, maxEvidence: 2 },
     { includeSecondDocument: true, maxEvidence: 1 }
@@ -584,6 +1001,59 @@ describe("SocratesService.askV1ProjectMemory", () => {
     expect(result.confidence).toBe("low");
     expect(result.costEstimate.modelCalls).toBe(0);
     expect(generationProvider.generateObject).not.toHaveBeenCalled();
+  });
+
+  it("keeps a typed extension from implicitly selecting a different file or shorter title", async () => {
+    const { service, prisma } = makeService();
+    const { documents } = configureMultiDocumentEvidence(prisma);
+    documents[0]!.title = "Alpha Launch.pdf";
+    documents[1]!.title = "Alpha Launch.docx";
+    const scope = async (question: string) => (await (service as any).findSocratesV1ExplicitDocumentScope(
+      PROJECT_ID, question, USER_ID
+    )).map((row: { title: string }) => row.title);
+    expect(await scope('Read the document "Alpha Launch.docx"')).toEqual(["Alpha Launch.docx"]);
+    expect(await scope('Compare files "Alpha Launch" and "Alpha Launch.docx"')).toEqual(["Alpha Launch.pdf", "Alpha Launch.docx"]);
+    documents[0]!.title = "Alpha Launch";
+    expect(await scope('Read the file “Alpha Launch.docx”')).toEqual(["Alpha Launch.docx"]);
+    documents[0]!.title = "Café.pdf";
+    expect(await scope('Check the file “Cafe\u0301”')).toEqual(["Café.pdf"]);
+  });
+
+  it.each([
+    'Compare files "Alpha-Launch.pdf" and "Alpha.Launch.pdf" for export requirements.',
+    'Compare "Alpha-Launch.pdf" and "Missing estimate.pdf" for export requirements.',
+    'Compare files "Alpha-Launch" and "Alpha-Launch.pdf" for export requirements.',
+    'Compare “Alpha-Launch.pdf” and “Missing budget.xlsx” for export requirements.'
+  ])("requires a separate available file for each distinct reference in %s", async question => {
+    const { service, prisma, generationProvider } = makeService({ OPENAI_API_KEY: "sk-test-openai-key" });
+    const { documents } = configureMultiDocumentEvidence(prisma);
+    documents[0]!.title = "Alpha-Launch.pdf";
+    const result = await service.askV1ProjectMemory({
+      projectId: PROJECT_ID, actorUserId: USER_ID, question,
+      selectedSources: ["documents"], includeArtifacts: false, includeHistory: false
+    });
+    expect(result.answer_md).toMatch(/every explicitly requested document/);
+    expect(result.citations).toEqual([]);
+    expect(result.open_targets).toEqual([]);
+    expect(generationProvider.generateObject).not.toHaveBeenCalled();
+    expect(result.costEstimate.modelCalls).toBe(0);
+  });
+
+  it("withholds a quoted file comparison before synthesis if one request has no current authorized match", async () => {
+    const { service, prisma, generationProvider } = makeService({ OPENAI_API_KEY: "sk-test-openai-key" });
+    configureMultiDocumentEvidence(prisma);
+    const result = await service.askV1ProjectMemory({
+      projectId: PROJECT_ID, actorUserId: USER_ID,
+      question: 'Compare the documents "Alpha Launch PRD" and "Missing estimate" for export requirements.',
+      selectedSources: ["documents"], includeArtifacts: false, includeHistory: false
+    });
+    expect(result.answer_md).toMatch(/every explicitly requested document/);
+    expect(result.answer_md).not.toContain("Missing estimate");
+    expect(result.citations).toEqual([]);
+    expect(result.open_targets).toEqual([]);
+    expect(result.confidence).toBe("low");
+    expect(generationProvider.generateObject).not.toHaveBeenCalled();
+    expect(result.costEstimate.modelCalls).toBe(0);
   });
 
   it("preserves distinct document coverage for unscoped document summaries", async () => {
@@ -676,7 +1146,7 @@ describe("SocratesService.askV1ProjectMemory", () => {
       { id: deliveryRequirementsChunkId, content: "Requirements are evidence-backed and do not imply implementation is complete.", lexicalContent: "requirements evidence backed implementation complete", chunkIndex: 2, documentVersionId: "delivery-version", section: { id: "delivery-requirements", anchorId: "requirements", headingPath: ["Requirements"] }, documentVersion: { id: "delivery-version", document: { id: deliveryId, title: "Orchestra test Delivery PRD", currentVersionId: "delivery-version" } }, createdAt: new Date("2026-05-01T00:00:00Z") },
       { id: qaChunkId, content: "Product Lead: Asha Raman. Backend Lead: Dev Patel.", lexicalContent: "product lead asha raman backend lead dev patel", chunkIndex: 0, documentVersionId: "qa-version", section: { id: "qa-section", anchorId: "owners", headingPath: ["Owners"] }, documentVersion: { id: "qa-version", document: { id: qaId, title: "OrchestraOS-Delivery-QA-PRD", currentVersionId: "qa-version" } }, createdAt: new Date("2026-06-01T00:00:00Z") }
     ];
-    prisma.document = { findMany: vi.fn(async () => [{ id: deliveryId, title: "Orchestra test Delivery PRD" }, { id: qaId, title: "OrchestraOS-Delivery-QA-PRD" }]) };
+    prisma.document = { findMany: vi.fn(async () => [{ id: deliveryId, currentVersionId: "delivery-version", title: "Orchestra test Delivery PRD" }, { id: qaId, currentVersionId: "qa-version", title: "OrchestraOS-Delivery-QA-PRD" }]) };
     let indexedIds = [deliveryChunkId, deliveryNonGoalsChunkId, deliveryRequirementsChunkId];
     prisma.$queryRaw = vi.fn(async (sql: { values?: unknown[] }) => (
       sql.values?.includes(deliveryId) ? indexedIds.map((id) => ({ id })) : []
@@ -908,6 +1378,93 @@ describe("SocratesService.askV1ProjectMemory", () => {
       }));
     }
   );
+
+  it("saves and replays the approved statement even when the proposal label contradicts it", async () => {
+    const { service, prisma, tx } = makeService();
+    const approved = "Require five reviewers.";
+    const summary = "Require two reviewers.";
+    const proposal = {
+      id: "78787878-7878-4787-8787-787878787878", projectId: PROJECT_ID, title: "Review policy", summary,
+      acceptedAt: new Date(), acceptedBy: USER_ID, status: "accepted", proposalType: "decision_change",
+      newUnderstandingJson: { statement: approved }, links: [], sourceMessageCount: 0
+    };
+    prisma.specChangeProposal.findMany.mockResolvedValue([proposal]);
+    prisma.liveDocSectionRevision.findMany.mockResolvedValue([]);
+    const answer = await service.askV1ProjectMemory({
+      projectId: PROJECT_ID, actorUserId: USER_ID, question: "What review policy did we approve?",
+      selectedSources: ["live_doc"], includeArtifacts: false
+    });
+    expect(JSON.stringify(answer.citations)).toContain(approved);
+    expect(JSON.stringify(answer)).not.toContain(summary);
+    const stored = (tx.socratesMessage.update as any).mock.calls[0][0].data;
+    expect(stored.answerPayloadJson.__lineage.refs).toContainEqual(expect.objectContaining({
+      kind: "change_proposal", id: proposal.id, answerWording: expect.stringMatching(/^[a-f0-9]{64}$/)
+    }));
+    prisma.socratesSession.findFirst.mockResolvedValue({ id: SESSION_ID, userId: USER_ID });
+    prisma.socratesMessage.findMany.mockResolvedValue([{ id: ASSISTANT_MESSAGE_ID, role: "assistant", ...stored }]);
+    const history = await service.getHistory(PROJECT_ID, SESSION_ID, USER_ID);
+    expect(history[0].content).toBe(answer.answer_md);
+    expect(JSON.stringify(history)).toContain(approved);
+    expect(JSON.stringify(history)).not.toContain("answerWording");
+  });
+
+  it.each(["object", "streaming"])("keeps the same supported claim, excerpt and citation in the %s answer and history", async path => {
+    const body = "Transit passes are approved for all districts except Riverside.";
+    const note = "Kite does not compress receipts.";
+    for (const [record, assertion, valid] of [
+      [true, "Orchestra approved transit passes for all districts except Riverside", true],
+      [true, "Orchestra approved transit passes for all districts", false],
+      [true, "Orchestra approved transit passes for all districts except Hilltop", false],
+      [true, "Orchestra approved transit passes for all districts including Riverside", false],
+      [false, "Kite does not compress receipts", true],
+      [false, "Kite compresses receipts", false],
+      [false, "Kite verifies receipts", false],
+      [false, "Kite does not compress receipts [E1]. Kite compresses receipts", false]
+    ] as const) {
+      const answer = assertion + " [E1].";
+      const { service, prisma, tx } = makeService({ OPENAI_API_KEY: "sk-test-openai-key" },
+        { answer_md: answer, confidence: "high", limitations: [], suggested_prompts: [] });
+      const id = "78787878-7878-4787-8787-787878787878";
+      const [row] = await prisma.documentChunk.findMany();
+      if (record) {
+        prisma.specChangeProposal.findMany.mockResolvedValue([{
+          id, projectId: PROJECT_ID, title: "Transit passes", summary: "Label only.",
+          acceptedAt: new Date(), acceptedBy: USER_ID, status: "accepted", proposalType: "decision_change",
+          newUnderstandingJson: { statement: body }, links: [], sourceMessageCount: 0
+        }]);
+        prisma.liveDocSectionRevision.findMany.mockResolvedValue([]);
+      } else {
+        prisma.documentChunk.findMany.mockResolvedValue([{ ...row, content: note, lexicalContent: "Kite receipts" }]);
+      }
+      const deltas: string[] = [];
+      const result = await service.askV1ProjectMemory({
+        projectId: PROJECT_ID, actorUserId: USER_ID, includeArtifacts: false,
+        question: record ? "Which districts did we approve for transit passes?" : "Does Kite compress receipts?",
+        selectedSources: [record ? "live_doc" : "documents"],
+        ...(path === "streaming" ? { onDelta: (text: string) => { deltas.push(text); } } : {})
+      });
+      expect(result.costEstimate.modelCalls, answer).toBe(1);
+      expect(result.modelMetadata.degraded, answer).toBe(!valid);
+      expect(result.citations[0]).toMatchObject({ excerpt: expect.stringContaining(record ? body : note), refId: record ? id : row.id });
+      if (valid) {
+        expect(result.answer_md).toBe(answer);
+        expect(result.citations[0].evidenceNumber).toBe(1);
+      } else {
+        expect(result.answer_md).not.toContain(answer);
+        expect(result.answer_md).toMatch(/could not verify the generated answer/i);
+        expect(deltas.join("")).not.toContain(answer);
+      }
+      if (path === "streaming") expect(deltas.join("")).toBe(result.answer_md);
+      const stored = (tx.socratesMessage.update as any).mock.calls[0][0].data;
+      expect(stored.content).toBe(result.answer_md);
+      expect(stored.answerPayloadJson.citations).toEqual(result.citations);
+      prisma.socratesSession.findFirst.mockResolvedValue({ id: SESSION_ID, projectId: PROJECT_ID, userId: USER_ID });
+      prisma.socratesMessage.findMany.mockResolvedValue([{ id: ASSISTANT_MESSAGE_ID, role: "assistant", ...stored }]);
+      const history = await service.getHistory(PROJECT_ID, SESSION_ID, USER_ID, true);
+      expect(history[0]?.content).toBe(result.answer_md);
+      expect(history[0]?.answerPayloadJson).toMatchObject({ citations: result.citations });
+    }
+  });
 
   it("keeps short project questions on the evidence path", async () => {
     const { service, prisma } = makeService();
@@ -1483,6 +2040,7 @@ describe("SocratesService.askV1ProjectMemory", () => {
       findMany: vi.fn(async () => [
         {
           id: "drive-file-row-id",
+          connection: { projectId: PROJECT_ID, status: "connected", provider: "google_drive", credentialRef: "synthetic-fixture" }, trashed: false,
           projectId: PROJECT_ID,
           connectionId: "drive-connection-id",
           documentVersionId: "drive-version-id",
@@ -1713,11 +2271,11 @@ describe("SocratesService.askV1ProjectMemory", () => {
   });
 
   it.each(["documents", "all"] as const)("adds bounded semantic evidence for thin lexical recall in %s", async (scope) => {
-    const { service } = makeService({
+    const { service, remember } = makeService({
       OPENAI_EMBEDDING_MODEL: "text-embedding-3-small"
     });
     const semanticChunkId = "41414141-4141-4414-8414-414141414141";
-    vi.spyOn(service as any, "findBetaHybridDocumentEvidence").mockResolvedValueOnce([{
+    const semanticChunk = {
       id: semanticChunkId,
       content: "Enterprise identity uses SAML single sign-on before the public launch.",
       lexicalContent: "enterprise identity saml single sign on public launch",
@@ -1743,7 +2301,10 @@ describe("SocratesService.askV1ProjectMemory", () => {
         }
       },
       createdAt: new Date("2025-01-01T00:00:00.000Z")
-    }]);
+    };
+    remember("documentChunk", semanticChunk);
+    remember("documentVersion", semanticChunk.documentVersion);
+    vi.spyOn(service as any, "findBetaHybridDocumentEvidence").mockResolvedValueOnce([semanticChunk]);
 
     const result = await service.askV1ProjectMemory({
       projectId: PROJECT_ID,
@@ -1831,6 +2392,7 @@ describe("SocratesService.askV1ProjectMemory", () => {
         id: "29292929-2929-4292-8292-292929292929",
         projectId: PROJECT_ID,
         documentVersionId: notionVersionId,
+        connector: { projectId: PROJECT_ID, status: "connected" },
         selected: true,
         selectedResourceLabel: "Launch workspace",
         indexStatus: "ready",
@@ -1984,7 +2546,7 @@ describe("SocratesService.askV1ProjectMemory", () => {
         description: "Review PRD, GitHub, communication risks, and go/no-go criteria.",
         eventType: "review",
         source: "imported",
-        providerCalendarId: "primary",
+        ...boundCalendarEvent,
         startsAt: new Date("2026-06-01T10:00:00.000Z"),
         createdAt: new Date("2026-05-31T10:00:00.000Z"),
         creator: { id: USER_ID, displayName: "Karthik", email: "k@example.com", workspaceRoleDefault: "manager" }
@@ -2308,7 +2870,7 @@ describe("SocratesService.askV1ProjectMemory", () => {
   it.each(["object", "streaming"])("preserves source identity, approval provenance and subset limits in the %s prompt path", async (path) => {
     const { service, generationProvider } = makeService(
       { OPENAI_API_KEY: "sk-test-openai-key" },
-      { answer_md: "The backend contract documents the API routes. [E1]", confidence: "medium", limitations: [], suggested_prompts: [] }
+      { answer_md: routeAnswer, confidence: "medium", limitations: [], suggested_prompts: [] }
     );
     await service.askV1ProjectMemory({
       projectId: PROJECT_ID, actorUserId: USER_ID,
@@ -2337,7 +2899,7 @@ describe("SocratesService.askV1ProjectMemory", () => {
   it.each(["object", "streaming"])("keeps temporal safeguards without demanding irrelevant timestamp prose in the %s prompt path", async (path) => {
     const { service, generationProvider } = makeService(
       { OPENAI_API_KEY: "sk-test-openai-key" },
-      { answer_md: "The backend contract documents the API routes. [E1]", confidence: "medium", limitations: [], suggested_prompts: [] }
+      { answer_md: routeAnswer, confidence: "medium", limitations: [], suggested_prompts: [] }
     );
     await service.askV1ProjectMemory({
       projectId: PROJECT_ID, actorUserId: USER_ID,
@@ -2353,6 +2915,42 @@ describe("SocratesService.askV1ProjectMemory", () => {
     }
     expect(call.prompt).toContain("observedAt: 2026-05-28T10:00:00.000Z");
     expect(call.prompt).toMatch(/requestAt: \d{4}-\d{2}-\d{2}T/);
+  });
+
+  it("uses the offline preview for matching passages and decisions before unrequested directory and index entries", () => {
+    const { service } = makeService();
+    const doc = { evidenceId: "doc", title: "Orchid pilot - Page 1", sourceType: "document", text: "Pilot enrollment begins in March.",
+      truthStatus: "evidence", citation: { label: "Orchid pilot" } };
+    const team = { evidenceId: "member", title: "Noor", sourceType: "team_member", sourceSubType: "manager",
+      truthStatus: "operational", text: "Noor is a manager and can approve truth changes." };
+    const overview = { evidenceId: "overview", title: "Published current truth for Product Overview",
+      sourceType: "live_doc_marker", sourceSubType: "published_refresh", truthStatus: "evidence",
+      text: "Published current truth for Product Overview\nNew: Product Overview: Orchid pilot" };
+    const schedule = { ...overview, evidenceId: "dates", title: "Schedule", text: "Enrollment was moved to April." };
+    const pending = { evidenceId: "proposal", sourceType: "change_proposal", title: "Proposed exception",
+      truthStatus: "pending", text: "The April change still needs review." };
+    const evidence = [doc, team, overview, schedule, pending];
+    const render = (question: string, rows = evidence) => (service as any).buildSocratesV1Answer({
+      question, intent: "general_question", evidence: rows, sourceStates: { github: { state: "ready" } },
+      artifact: null, refusedMutation: false
+    });
+    const answer = render("When does pilot enrollment begin?");
+    expect(answer).toContain(doc.text);
+    expect(answer).toContain(schedule.text);
+    expect(answer).toContain(pending.text);
+    expect(answer).toContain("pending");
+    expect(answer).not.toContain(team.text);
+    expect(answer).not.toContain(overview.text);
+    const page = { ...overview, text: "Published current truth for Modules\nNew: - Page 1" };
+    const scope = "When does pilot enrollment begin?";
+    expect(render(scope, [doc, page])).not.toContain(page.text);
+    expect(render(scope, [doc, { ...page, text: page.text + " is disputed" }])).toContain("is disputed");
+    expect(render(scope, [doc, { ...page, text: page.text.replace("Page 1", "Page 8") }])).toContain("Page 8");
+    expect(render("Who is the pilot manager?")).toContain(team.text);
+    expect(render("Compare pilot enrollment and team access.")).toContain(team.text);
+    expect(render("When does pilot enrollment begin?", [team, overview])).toContain(overview.text);
+    expect(render("When does pilot enrollment begin?", [doc, { ...overview, text: "The pilot is on hold." }])).toContain("on hold");
+    expect(evidence).toHaveLength(5);
   });
 
   it("labels offline excerpts as unconfirmed answers without discarding retrieved evidence", async () => {
@@ -2378,8 +2976,7 @@ describe("SocratesService.askV1ProjectMemory", () => {
         SOCRATES_MODEL_HIGH_QUALITY_OUTPUT_COST_PER_1M: 1
       },
       {
-        answer_md:
-          "BackpackerAI is a travel assistant. The PRD describes product intent [E1], and GitHub evidence shows the current API and frontend implementation.",
+        answer_md: routeAnswer,
         confidence: "high",
         limitations: ["No live pilot analytics were supplied."],
         suggested_prompts: ["What gaps exist between the PRD and implementation?"]
@@ -2405,7 +3002,7 @@ describe("SocratesService.askV1ProjectMemory", () => {
     expect(prompt).toContain("distinguish historical evidence from verified current state");
     expect(prompt).toMatch(/requestAt: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z/);
     expect(prompt).toContain("Do not estimate an elapsed duration");
-    expect(result.answer_md).toContain("BackpackerAI is a travel assistant");
+    expect(result.answer_md).toBe(routeAnswer);
     expect(result.citations.length).toBeGreaterThan(0);
     expect(result.costEstimate.modelCalls).toBe(1);
     expect(result.modelMetadata).toMatchObject({
@@ -2421,11 +3018,15 @@ describe("SocratesService.askV1ProjectMemory", () => {
       { OPENAI_API_KEY: "sk-test-openai-key", SOCRATES_MAX_EVIDENCE_ITEMS: 10, SOCRATES_MAX_CITATIONS: 6, SOCRATES_MAX_OPEN_TARGETS: 6 },
       { answer_md: answer, confidence: "medium", limitations: [], suggested_prompts: [] }
     );
+    const log = vi.fn();
+    Object.assign(service, { logger: { info: log } });
     const base = (await prisma.documentChunk.findMany())[0];
     const id = (prefix: number, index: number) => `${prefix}0000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`;
     prisma.documentChunk.findMany.mockResolvedValue(Array.from({ length: 8 }, (_, index) => ({
       ...base, id: id(1, index), documentVersionId: id(2, index),
-      content: `The backend contract source ${index + 1} documents an authenticated API route.`,
+      content: `The backend contract source ${index + 1} documents an authenticated API route. ` +
+        "Retries are bounded by the client backoff policy and the signed request lifetime. ".repeat(4) +
+        "A revoked token always terminates this request.",
       lexicalContent: `backend contract source ${index + 1} authenticated api route`,
       section: { ...base.section, id: id(4, index) },
       documentVersion: { ...base.documentVersion, id: id(2, index),
@@ -2439,6 +3040,9 @@ describe("SocratesService.askV1ProjectMemory", () => {
     });
     const call = (path === "streaming" ? generationProvider.streamText : generationProvider.generateObject).mock.calls[0]![0];
     expect(call.prompt).toContain("### Evidence E8");
+    const timing = log.mock.calls.find(([, event]) => event === "socrates v1 answer performance")?.[0];
+    expect(timing.totalAnswerMs).toBeGreaterThanOrEqual(timing.retrievalMs);
+    expect(timing.totalAnswerMs).toBeLessThan(60_000);
     expect(result.answer_md).toBe(answer);
     if (path === "streaming") expect(deltas.join("")).toBe(answer);
     expect(result.citations.map((row) => row.evidenceNumber)).toEqual([8, 2, 1, 3, 4, 5, 6, 7]);
@@ -2446,6 +3050,8 @@ describe("SocratesService.askV1ProjectMemory", () => {
     expect(result.open_targets).toHaveLength(8);
     for (const citation of result.citations) {
       expect(citation.refId).toBe(id(1, citation.evidenceNumber! - 1));
+      expect(citation.excerpt.length).toBeGreaterThan(220);
+      expect(call.prompt).toContain(`excerpt: ${citation.excerpt}`);
       const target = result.open_targets.find((item) => item.id === citation.openTargetId);
       expect(target && "documentId" in target.targetRef ? target.targetRef.documentId : undefined).toBe(id(3, citation.evidenceNumber! - 1));
     }
@@ -2458,7 +3064,10 @@ describe("SocratesService.askV1ProjectMemory", () => {
     prisma.socratesSession.findFirst.mockResolvedValue({ id: SESSION_ID, projectId: PROJECT_ID, userId: USER_ID });
     prisma.socratesMessage.findMany.mockResolvedValue([{ id: ASSISTANT_MESSAGE_ID, role: "assistant", ...stored }]);
     const history = await service.getHistory(PROJECT_ID, SESSION_ID, USER_ID, true);
-    expect(history[0]?.answerPayloadJson).toEqual(stored.answerPayloadJson);
+    const { __lineage, ...publicAnswer } = stored.answerPayloadJson;
+    expect(__lineage.refs.filter((row: any) => row.kind === "document_chunk")).toHaveLength(8);
+    expect(history[0]?.answerPayloadJson).toEqual(publicAnswer);
+    expect(history[0]?.answerPayloadJson).not.toHaveProperty("__lineage");
   });
 
   it("falls back to grounded evidence when the model cites beyond the prompt", async () => {
@@ -2525,21 +3134,77 @@ describe("SocratesService.askV1ProjectMemory", () => {
     expect(result.limitations).toContainEqual(expect.stringMatching(/failed evidence-marker validation/i));
   });
 
-  it("keeps grounded quantities in an operational answer with a today deadline", async () => {
+  it.each(["object", "streaming"])("keeps grounded quantities in an operational answer with a today deadline (%s)", async path => {
     const answer = "Tell sales that the earlier request for 480 seats was not approved. The recorded approval is for the 180-seat pilot only. [E1]";
-    const { service } = makeService(
+    const { service, prisma } = makeService(
       { OPENAI_API_KEY: "sk-test-openai-key", SOCRATES_MODEL: "gpt-5.4-mini" },
       { answer_md: answer, confidence: "high", limitations: [], suggested_prompts: [] }
     );
+    const [row] = await prisma.documentChunk.findMany();
+    prisma.documentChunk.findMany.mockResolvedValue([{ ...row,
+      content: "Helix requested 480 seats and was not approved. Sales recorded approval for a 180-seat pilot only.",
+      lexicalContent: "Helix sales 480 seats not approved 180 seat pilot approval"
+    }]);
+    const deltas: string[] = [];
     const result = await service.askV1ProjectMemory({
       projectId: PROJECT_ID,
       actorUserId: USER_ID,
       question: "A teammate says Helix has approval for 480 production seats. What should I tell sales today?",
       selectedSources: ["documents"],
+      ...(path === "streaming" ? { onDelta: (value: string) => { deltas.push(value); } } : {}),
       includeArtifacts: false
     });
     expect(result.answer_md).toBe(answer);
     expect(result.modelMetadata.degraded).toBe(false);
+    if (path === "streaming") expect(deltas).toEqual([answer]);
+  });
+
+  it.each(["object", "streaming"])("does not use the premise or an unrelated API contract as approval evidence (%s)", async path => {
+    const answer = "Tell sales that the earlier request for 480 seats was not approved. The recorded approval is for the 180-seat pilot only. [E1]";
+    const { service, tx } = makeService(
+      { OPENAI_API_KEY: "sk-test-openai-key", SOCRATES_MODEL: "gpt-5.4-mini" },
+      { answer_md: answer, confidence: "high", limitations: [], suggested_prompts: [] }
+    );
+    const deltas: string[] = [];
+    const result = await service.askV1ProjectMemory({
+      projectId: PROJECT_ID, actorUserId: USER_ID,
+      question: "A teammate says Helix has approval for 480 production seats. What should I tell sales today?",
+      selectedSources: ["documents"], includeArtifacts: false,
+      ...(path === "streaming" ? { onDelta: (value: string) => { deltas.push(value); } } : {})
+    });
+    expect(result.modelMetadata.degraded).toBe(true);
+    expect(result.answer_md).toMatch(/could not verify the generated answer/);
+    expect(result.answer_md).not.toMatch(/480|180/);
+    expect(result.limitations).toContainEqual(expect.stringMatching(/did not verify/i));
+    expect(tx.socratesMessage.update).toHaveBeenLastCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ content: result.answer_md, responseStatus: "completed" })
+    }));
+    if (path === "streaming") expect(deltas.join("")).toBe(result.answer_md);
+  });
+
+  it.each(["Wrong source [E12].", "The change was approved [E1].", "It shipped today [E1].",
+    "BackpackerAI is a travel assistant. The PRD describes product intent [E1], and GitHub evidence shows the current API and frontend implementation.",
+    "The first provider tokens arrive before this grounded answer completes [E1].",
+    "Proceed with a controlled pilot, with the cited launch gaps tracked explicitly [E1].",
+    "Ship a controlled pilot after the cited launch gaps are tracked [E1].",
+    "The backend contract documents the API routes. [E1]",
+    "The project is a grounded BackpackerAI travel assistant summary synthesized from the PRD and repo evidence [E1].",
+    "The audit was 4 hours earlier [E1].", "No citation and a promise to proceed."])(
+    "withholds unsafe provider deltas before display and before saving %s", async answer => {
+      const { service, tx } = makeService({ OPENAI_API_KEY: "sk-test-openai-key" },
+        { answer_md: answer, confidence: "high", limitations: [], suggested_prompts: [] });
+      const deltas: string[] = [];
+      const result = await service.askV1ProjectMemory({
+        projectId: PROJECT_ID, actorUserId: USER_ID, selectedSources: ["documents"],
+        question: "What is the latest status in the backend contract?", includeArtifacts: false,
+        onDelta: value => { deltas.push(value); }
+      });
+      expect(result.modelMetadata.degraded).toBe(true);
+      expect(deltas.join("")).toBe(result.answer_md);
+      expect(result.answer_md).not.toContain(answer);
+      expect(tx.socratesMessage.update).toHaveBeenLastCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ content: result.answer_md, responseStatus: "completed" })
+      }));
   });
 
   it("rejects invented elapsed-time arithmetic in current-state answers", async () => {
@@ -2571,13 +3236,15 @@ describe("SocratesService.askV1ProjectMemory", () => {
   });
 
   it("[FIX-13] forwards provider token deltas before persisting the completed v1 answer", async () => {
-    const answer = "The first provider tokens arrive before this grounded answer completes [E1].";
+    const answer = "## Evidence\n\n" + routeAnswer + "\n\nThe source says token expiry ends the session [E1].";
     const { service, generationProvider, prisma } = makeService(
       { OPENAI_API_KEY: "sk-test-openai-key", SOCRATES_MODEL: "gpt-5.4-mini" },
       { answer_md: answer, confidence: "high", limitations: [], suggested_prompts: [] }
     );
     const deltas: string[] = [];
     const created = vi.fn();
+    const [row] = await prisma.documentChunk.findMany();
+    prisma.documentChunk.findMany.mockResolvedValue([{ ...row, content: row.content + " Token expiry ends the session." }]);
 
     const result = await service.askV1ProjectMemory({
       projectId: PROJECT_ID,
@@ -2610,7 +3277,7 @@ describe("SocratesService.askV1ProjectMemory", () => {
   });
 
   it("[FIX-36] keeps multi-source readiness chat on the bounded low-latency router", async () => {
-    const answer = "Proceed with a controlled pilot, with the cited launch gaps tracked explicitly [E1].";
+    const answer = routeAnswer + " Readiness is not established by these excerpts.";
     const { service, generationProvider } = makeService(
       {
         OPENAI_API_KEY: "sk-test-openai-key",
@@ -2639,7 +3306,7 @@ describe("SocratesService.askV1ProjectMemory", () => {
   });
 
   it("[FIX-36] does not block token streaming on slow partial database saves", async () => {
-    const answer = "Ship a controlled pilot after the cited launch gaps are tracked [E1].";
+    const answer = "Slack discussion says the API map should cite real routes and avoid fabricated demo data [E1].";
     const { service, prisma } = makeService(
       { OPENAI_API_KEY: "sk-test-openai-key" },
       { answer_md: answer, confidence: "high", limitations: [], suggested_prompts: [] }
@@ -2674,6 +3341,28 @@ describe("SocratesService.askV1ProjectMemory", () => {
     await request;
   });
 
+  it.each([
+    [new Error("private-fixture-query", { cause: new Error("private-fixture-path") }), "generation_failed", undefined],
+    [new AppError(503, "private-fixture-message", "private-fixture-code"), "generation_failed", 503],
+    [new AppError(409, "private-fixture-detail", "source_access_changed"), "source_access_changed", 409],
+    [Object.assign(new Error("private-fixture-cancel"), { name: "AbortError" }), "generation_cancelled", undefined],
+  ] as const)("keeps stream diagnostics private and preserves a safe classification for %s", async (error, code, status) => {
+    const { service } = makeService();
+    vi.spyOn(service, "askV1ProjectMemory").mockRejectedValueOnce(error);
+    const write = vi.fn();
+    const end = vi.fn();
+    await service.streamV1ProjectMemory({
+      projectId: PROJECT_ID, actorUserId: USER_ID, question: "Project status?", includeArtifacts: false
+    }, { raw: { writeHead: vi.fn(), write, end } } as any);
+    const bytes = write.mock.calls.flat().join("");
+    expect(bytes).not.toContain("private-fixture");
+    expect(bytes).toContain("event: error");
+    const event = JSON.parse(bytes.split("data: ")[1]!);
+    expect(event.code).toBe(code);
+    expect(event.status).toBe(status);
+    expect(end).toHaveBeenCalledOnce();
+  });
+
   it("coalesces and briefly caches prewarmed multi-source evidence without a model call", async () => {
     const { service, prisma, generationProvider, projectService } = makeService();
 
@@ -2689,10 +3378,45 @@ describe("SocratesService.askV1ProjectMemory", () => {
     expect(prisma.documentChunk.findMany.mock.calls.filter(([args]: any) => args.include)).toHaveLength(1);
     expect(prisma.documentChunk.findMany.mock.calls.filter(([args]: any) => args.select)).toHaveLength(3);
     expect(prisma.communicationMessageChunk.findMany).not.toHaveBeenCalled();
-    expect(prisma.gitHubEngineeringEvidence.findMany).toHaveBeenCalledTimes(1);
+    expect(prisma.gitHubEngineeringEvidence.findMany).not.toHaveBeenCalled();
+    expect(prisma.specChangeProposal.findMany).not.toHaveBeenCalled();
+    expect(prisma.liveDocSectionRevision.findMany).not.toHaveBeenCalled();
     expect(generationProvider.streamText).not.toHaveBeenCalled();
     expect(generationProvider.generateObject).not.toHaveBeenCalled();
     expect(projectService.ensureProjectMemberCanUseSocrates).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { limitations: ["Orchestra approved Jade deployment for 900 seats."],
+      suggested_prompts: ["When did the approved 900-seat Jade rollout start?"] },
+    { caveats: ["Jade uses SQLite. [E1]", "No production analytics were supplied.\nJade has launched."],
+      followups: ["Which pilot-readiness gaps matter most? Jade was approved.", "Which Jade approval gaps matter most?"] }
+  ])("keeps unsupported model metadata out of the response, storage and reload", async auxiliary => {
+    const body = routeAnswer;
+    const { service, prisma, tx } = makeService({ OPENAI_API_KEY: "sk-test-openai-key" },
+      { answer_md: body, confidence: "medium", ...auxiliary });
+    const result = await service.askV1ProjectMemory({
+      projectId: PROJECT_ID, actorUserId: USER_ID, question: "What backend API routes are documented?",
+      selectedSources: ["documents"], includeArtifacts: false
+    });
+    expect(result.answer_md).toBe(body);
+    expect(result.citations[0].evidenceNumber).toBe(1);
+    expect(result.modelMetadata.degraded).toBe(false);
+    const stored = (tx.socratesMessage.update as any).mock.calls[0][0].data;
+    prisma.socratesSession.findFirst.mockResolvedValue({ id: SESSION_ID, projectId: PROJECT_ID, userId: USER_ID });
+    prisma.socratesMessage.findMany.mockResolvedValue([{ id: ASSISTANT_MESSAGE_ID, role: "assistant", ...stored }]);
+    const history = await service.getHistory(PROJECT_ID, SESSION_ID, USER_ID, true);
+    expect(history[0]?.content).toBe(body);
+    for (const value of [result, stored, history]) expect(JSON.stringify(value)).not.toMatch(/Jade|900 seats|SQLite/i);
+    const legacy = structuredClone(stored);
+    delete legacy.answerPayloadJson.modelMetadata.guidanceVersion;
+    legacy.answerPayloadJson.limitations = ["Jade deployment approved."];
+    legacy.answerPayloadJson.suggested_prompts = ["Why was Jade approved?"];
+    prisma.socratesMessage.findMany.mockResolvedValue([{ id: ASSISTANT_MESSAGE_ID, role: "assistant", ...legacy }]);
+    const previous = await service.getHistory(PROJECT_ID, SESSION_ID, USER_ID, true);
+    expect(previous[0]?.content).toBe(body);
+    expect(previous[0]?.answerPayloadJson).toMatchObject({ limitations: [], suggested_prompts: [] });
+    expect(JSON.stringify(previous)).not.toContain("Jade");
   });
 
   it("accepts common OpenAI JSON key variants without degrading to evidence snippets", async () => {
@@ -2702,7 +3426,7 @@ describe("SocratesService.askV1ProjectMemory", () => {
         SOCRATES_MODEL: "gpt-5.4-mini"
       },
       {
-        answer: "The project is a grounded BackpackerAI travel assistant summary synthesized from the PRD and repo evidence [E1].",
+        answer: routeAnswer,
         confidence: 0.92,
         caveats: "No production analytics were supplied.",
         followups: ["Which pilot-readiness gaps matter most?"],
@@ -2721,11 +3445,40 @@ describe("SocratesService.askV1ProjectMemory", () => {
     expect(generationProvider.generateObject).toHaveBeenCalledWith(expect.objectContaining({
       task: "socrates_v1_answer"
     }));
-    expect(result.answer_md).toContain("synthesized from the PRD and repo evidence");
+    expect(result.answer_md).toBe(routeAnswer);
     expect(result.answer_md).not.toMatch(/^Based on the current project evidence/i);
     expect(result.confidence).toBe("high");
     expect(result.limitations).toEqual(["No production analytics were supplied."]);
     expect(result.suggested_prompts).toEqual(["Which pilot-readiness gaps matter most?"]);
     expect(result.modelMetadata.degraded).toBe(false);
+  });
+});
+
+describe("Socrates communication revisions", () => {
+  it.each([null, {sourceBodyHash: "old"}])("uses only the authorized current body when a chunk has a stale pin %j", async metadataJson => {
+    const {service, prisma} = makeService();
+    const provider = "slack", connectorId = "connector", threadId = "thread";
+    const thread = {projectId: PROJECT_ID, provider, connectorId, subject: "Inbox"};
+    const connector = {projectId: PROJECT_ID, provider, status: "connected", accountLabel: "Workspace",
+      credentialsRef: null, configJson: {desktop: true, channelIds: ["C1"]}};
+    const message = {
+      id: "revision-message", bodyText: "Marigold replacement", bodyHash: "current", providerMessageId: "C1:1",
+      isDeletedByProvider: false, projectId: PROJECT_ID, senderLabel: "Test", sentAt: new Date(),
+      provider, threadId, connectorId, connector, thread
+    };
+    (prisma.communicationMessageChunk.findMany as any).mockResolvedValue([{
+      id: "stale-chunk", provider, messageId: message.id, connectorId, threadId, message, thread, connector,
+      content: "Marigold withdrawn wording", lexicalContent: "Marigold withdrawn wording", metadataJson
+    }]);
+    prisma.communicationMessage.findMany.mockResolvedValue([message]);
+    const read = () => (service as any).findSocratesV1CommunicationEvidence(PROJECT_ID, "Marigold", new Set([provider]));
+    const current = await read();
+    expect(current).toHaveLength(1);
+    const card = (service as any).socratesV1FromCommunicationChunk(current[0]);
+    expect(card).toMatchObject({hash: "current", text: message.bodyText});
+    expect(card.openTarget.targetRef).not.toHaveProperty("highlightChunkId");
+    expect(JSON.stringify(card)).not.toContain("withdrawn wording");
+    connector.configJson.channelIds = [];
+    expect(await read()).toEqual([]);
   });
 });

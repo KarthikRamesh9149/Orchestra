@@ -1,3 +1,4 @@
+import { evidencePrefix } from "./evidence-window.js";
 import type { RetrievalCandidate, RetrievalIntent, SourcePrecedence } from "./types.js";
 
 export interface EvidenceCard {
@@ -104,8 +105,7 @@ function candidateText(candidate: RetrievalCandidate): string {
 
 function clampExcerpt(text: string, maxChars: number) {
   const trimmed = text.replace(/\s+/g, " ").trim();
-  if (trimmed.length <= maxChars) return trimmed;
-  return `${trimmed.slice(0, Math.max(0, maxChars - 3)).trim()}...`;
+  return evidencePrefix(trimmed, maxChars);
 }
 
 function citationRefForCandidate(candidate: RetrievalCandidate): EvidenceCard["citationRef"] {

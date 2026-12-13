@@ -1399,15 +1399,15 @@ async function runHttp(config: MvpSmokeConfig) {
         exportFormat: "codex_prompt",
         targetAgent: { kind: "codex", name: "Codex" },
         provider: "codex",
-        agentLabel: "Codex smoke manager rehearsal",
+        agentLabel: "Codex smoke developer rehearsal",
         taskTitle: `MVP smoke manager weekly reporting implementation ${runSuffix}`,
         taskType: "implementation",
-        taskDescription: "Manager records a manual external agent run after using the generated Codex prompt.",
+        taskDescription: "Developer records a manual external agent run after using the generated Codex prompt.",
         promptSource: "export",
         status: "completed",
         outputSummary:
           "Codex claimed it preserved Product Brain truth, added weekly reporting, kept MCP read-only, avoided disabled Gmail/Outlook/WhatsApp evidence, and did not auto-merge. It noted no automatic PR diff analysis was performed.",
-        implementationNotes: "Manual manager-entered run evidence; this is not Product Brain truth.",
+        implementationNotes: "Manual developer-entered run evidence; this is not Product Brain truth.",
         branchName: `feature/mvp-smoke-${runSuffix}`,
         commitSha: "abcdef1234567890",
         prUrl: "https://github.com/KarthikRamesh9149/orchestrav2/pull/1",
@@ -1424,7 +1424,7 @@ async function runHttp(config: MvpSmokeConfig) {
         warnings: ["Agent output is untrusted implementation evidence."],
         visibility: "internal"
       },
-      { token: managerToken }
+      { token: devToken }
     );
     const data = dataOf(created);
     runner.id("agentRunId", requireStringPath(data, ["id"], "Agent Run id"));
@@ -1439,13 +1439,15 @@ async function runHttp(config: MvpSmokeConfig) {
     runner.assert(step, JSON.stringify(dataOf(listed)).includes(runId), "Agent Run appears in scoped list", listed.body);
     const viewed = await runner.request(step, "GET", `/v1/projects/${projectId}/agent-runs/${runId}`, undefined, { token: managerToken });
     runner.assert(step, requireStringPath(dataOf(viewed), ["id"], "viewed Agent Run id") === runId, "Agent Run view is same project-scoped run", viewed.body);
-    await runner.request(step, "PATCH", `/v1/projects/${projectId}/agent-runs/${runId}`, { modulesTouched: ["dashboard", "agent-context", "mvp-smoke"] }, { token: managerToken });
-    await runner.request(step, "POST", `/v1/projects/${projectId}/agent-runs/${runId}/status`, { status: "human_reviewed", note: "Manager reviewed smoke run as evidence only." }, { token: managerToken });
+    await runner.request(step, "PATCH", `/v1/projects/${projectId}/agent-runs/${runId}`, { modulesTouched: ["dashboard", "agent-context", "mvp-smoke"] }, { token: devToken });
+    await runner.request(step, "POST", `/v1/projects/${projectId}/agent-runs/${runId}/status`, { status: "completed", note: "Ready for separate human review." }, { token: devToken });
+    const snapshot = await runner.request(step, "GET", `/v1/projects/${projectId}/agent-runs/${runId}`, undefined, { token: managerToken });
     const reviewed = await runner.request(
       step,
       "POST",
       `/v1/projects/${projectId}/agent-runs/${runId}/review`,
       {
+        reviewedDigest: requireStringPath(dataOf(snapshot), ["reviewDigest"], "Agent Run review digest"),
         reviewResult: "needs_follow_up",
         humanReviewNotes: "Manager wants Product Brain alignment checked before any truth change.",
         possibleProductBrainImplications: true,
@@ -1686,7 +1688,8 @@ async function runHttp(config: MvpSmokeConfig) {
     const projectId = runner.getId("projectId");
     const preview = await runner.request(step, "POST", `/v1/projects/${projectId}/agent-files/default/preview`, {}, { token: managerToken });
     const previewData = dataOf(preview);
-    runner.id("agentFileSetId", requireStringPath(previewData, ["fileSetId"], "agent file set id"));
+    const existingId = getPath(previewData, ["fileSetId"]);
+    runner.assert(step, existingId === null || typeof existingId === "string", "unsaved preview has no persisted ID", preview.body);
     const previewFiles = optionalArrayPath(previewData, ["files"]);
     runner.assert(step, previewFiles.length === 7, "default MVP agent file preview returns all seven files", preview.body);
     const agentsFile = previewFiles.find((file: any) => file.filePath === "AGENTS.md");
@@ -1695,6 +1698,9 @@ async function runHttp(config: MvpSmokeConfig) {
 
     const generated = await runner.request(step, "POST", `/v1/projects/${projectId}/agent-files/default/generate`, {}, { token: managerToken });
     const generatedData = dataOf(generated);
+    const generatedId = requireStringPath(generatedData, ["fileSetId"], "generated agent file set id");
+    runner.id("agentFileSetId", generatedId);
+    runner.assert(step, existingId === null || existingId === generatedId, "generation preserves the previewed set", generated.body);
     runner.assert(step, optionalArrayPath(generatedData, ["files"]).length === 7, "default MVP agent file generate persists all seven files", generated.body);
     runner.assert(step, getPath(generatedData, ["noRepoWrite"]) === true, "agent files do not write to GitHub or local repo", generated.body);
     runner.assert(

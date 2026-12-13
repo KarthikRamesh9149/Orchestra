@@ -1,3 +1,4 @@
+import { verifyAiDispatch } from '../lib/ai/dispatch.js';
 import {z} from 'zod';
 import {zodTextFormat} from 'openai/helpers/zod';
 import {AppError} from '../app/errors.js';
@@ -26,6 +27,11 @@ export class DesktopAiProvider implements GenerationProvider,EmbeddingProvider {
  readonly unavailable:boolean;
  private readonly active=new Set<AbortController>();
  private revoked=false;
+ private sourceChangePending=false;
+ setSourceChangePending(value:boolean){
+  this.sourceChangePending=value;
+  if(value)for(const controller of this.active)controller.abort();
+ }
  constructor(config:DesktopAi,private readonly limiter:Pick<AiLimiter,'checkRequestLimit'>,client?:ReturnType<typeof createOpenAiClient>){
   // Parse a copy so a caller cannot mutate approved destinations or credentials
   // after construction. Real requests always use the bounded no-redirect HTTP
@@ -38,6 +44,7 @@ export class DesktopAiProvider implements GenerationProvider,EmbeddingProvider {
  revoke(){this.revoked=true;for(const controller of this.active)controller.abort();}
  private async call<T>(input:string,signal:AbortSignal|undefined,operation:(signal:AbortSignal,progress:()=>void)=>Promise<T>,timeoutMs=60000):Promise<T>{
   if(!Number.isFinite(timeoutMs)||timeoutMs<=0)throw new AppError(400,'AI timeout must be a positive finite number.','invalid_ai_timeout');
+  if(this.sourceChangePending)throw new AppError(409,"Source access is being checked.","source_access_changed");
   if(this.revoked)throw new AppError(409,'AI access has been removed.','ai_revoked');
   if(signal?.aborted)throw new DOMException('Cancelled','AbortError');
   if(Buffer.byteLength(input,'utf8')>64000)throw new AppError(413,'The AI context exceeds the configured request bound.','ai_context_too_large');
@@ -53,6 +60,10 @@ export class DesktopAiProvider implements GenerationProvider,EmbeddingProvider {
    return await Promise.race([cancelled,(async()=>{
     const limit=await this.limiter.checkRequestLimit({key:'desktop:external-ai',maxRequests:this.config.preferences.maxRequestsPerDay,windowMs:86400000});
     if(!limit.allowed)throw new AppError(429,'Your desktop AI request allowance is exhausted.','ai_request_budget_exceeded');
+    if(controller.signal.aborted||this.revoked)throw new DOMException('Cancelled','AbortError');
+    // A source may disappear during the installation-wide PostgreSQL wait.
+    // Check this request's own grant after admission, including embeddings.
+    await verifyAiDispatch();
     if(controller.signal.aborted||this.revoked)throw new DOMException('Cancelled','AbortError');
     const value=await operation(controller.signal,progress);
     if(controller.signal.aborted||this.revoked)throw new DOMException('Cancelled','AbortError');

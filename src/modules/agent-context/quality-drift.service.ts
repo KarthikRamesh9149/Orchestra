@@ -1,3 +1,8 @@
+import { agentMessageProviders, isCurrentTruthEvidence } from "./source-selection.js";
+import { observedReviewInput, sealLineage } from "../../lib/retrieval/lineage.js";
+import { lineageDigest } from "../../lib/retrieval/lineage-digest.js";
+import { eligibleAgentRows, requireAgentRow, publicAgentMetadata } from "./replay.js";
+import type { AgentContextPackService } from "./service.js";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import { AppError } from "../../app/errors.js";
 import type { AppEnv } from "../../config/env.js";
@@ -72,15 +77,20 @@ export class AgentQualityDriftService {
     private readonly prisma: PrismaClient,
     private readonly env: AppEnv,
     private readonly projectService: ProjectService,
-    private readonly auditService: AuditService
+    private readonly auditService: AuditService,
+    private readonly packs: Pick<AgentContextPackService, "getReviewablePack">
   ) {}
 
   async createContextPackQualityReport(projectId: string, packId: string, actorUserId: string, input: CreateQualityReviewInput) {
     await this.ensureAccess(projectId, actorUserId);
     const project = await this.loadProject(projectId);
-    const pack = await this.loadContextPack(projectId, packId);
-    const sources = await (this.prisma as any).agentContextPackSource.findMany({ where: { projectId, packId }, orderBy: { sortOrder: "asc" } });
+    const pack = await this.packs.getReviewablePack(projectId, packId, actorUserId);
+    const sources = pack.sources;
     const built = this.buildContextPackReview(project, pack, sources, input);
+    built.fallbackMetadata.__lineage = await sealLineage(this.prisma, projectId, actorUserId, [
+      observedReviewInput({ kind: "agent_pack", id: pack.id }, pack.reviewBinding)
+    ], this.providers());
+    built.fallbackMetadata.reviewBinding = pack.reviewBinding;
     const review = await this.persistReview(actorUserId, built);
     await this.audit(project.orgId, projectId, actorUserId, "agent_context_pack_quality_report_created", review.id, {
       contextPackId: packId,
@@ -88,6 +98,7 @@ export class AgentQualityDriftService {
       recommendation: review.recommendation,
       warningCount: review.warnings.length
     });
+    await requireAgentRow(this.prisma, projectId, actorUserId, "agent_review", review.id, this.providers());
     return review;
   }
 
@@ -97,6 +108,7 @@ export class AgentQualityDriftService {
       contextPackId: packId,
       scoreLabel: review.scoreLabel
     });
+    await requireAgentRow(this.prisma, projectId, actorUserId, "agent_review", review.id, this.providers());
     return review;
   }
 
@@ -104,10 +116,17 @@ export class AgentQualityDriftService {
     await this.ensureAccess(projectId, actorUserId);
     const project = await this.loadProject(projectId);
     const run = await this.loadAgentRun(projectId, runId);
-    const pack = run.contextPackId ? await this.loadContextPack(projectId, run.contextPackId) : null;
-    const sources = pack ? await (this.prisma as any).agentContextPackSource.findMany({ where: { projectId, packId: pack.id }, orderBy: { sortOrder: "asc" } }) : [];
-    const productBrain = await this.loadProductBrainEvidence(projectId);
-    const built = this.buildAgentRunReview(project, run, pack, sources, productBrain, input);
+    const pack = run.contextPackId ? await this.packs.getReviewablePack(projectId, run.contextPackId, actorUserId) : null;
+    const sources = pack?.sources ?? [];
+    const runBinding = lineageDigest(run);
+    const lineage = await sealLineage(this.prisma, projectId, actorUserId, [
+      observedReviewInput({ kind: "agent_run", id: run.id }, runBinding),
+      ...(pack ? [observedReviewInput({ kind: "agent_pack", id: pack.id }, pack.reviewBinding)] : [])
+    ], this.providers());
+    const built = this.buildAgentRunReview(project, run, pack, sources, input);
+    built.fallbackMetadata.__lineage = lineage;
+    built.fallbackMetadata.runBinding = runBinding;
+    if (pack) built.fallbackMetadata.reviewBinding = pack.reviewBinding;
     const review = await this.persistReview(actorUserId, built);
     await this.audit(project.orgId, projectId, actorUserId, "agent_run_review_created", review.id, {
       agentRunId: runId,
@@ -116,6 +135,7 @@ export class AgentQualityDriftService {
       recommendation: review.recommendation,
       warningCount: review.warnings.length
     });
+    await requireAgentRow(this.prisma, projectId, actorUserId, "agent_review", review.id, this.providers());
     return review;
   }
 
@@ -125,30 +145,31 @@ export class AgentQualityDriftService {
       agentRunId: runId,
       scoreLabel: review.scoreLabel
     });
+    await requireAgentRow(this.prisma, projectId, actorUserId, "agent_review", review.id, this.providers());
     return review;
   }
 
   async listContextPackQualityReports(projectId: string, packId: string, actorUserId: string, query: ListQualityReviewsQuery) {
     await this.ensureAccess(projectId, actorUserId);
-    await this.loadContextPack(projectId, packId);
-    return this.listReviews(projectId, { ...query, reviewType: "context_pack_quality" }, { contextPackId: packId });
+    await this.packs.getReviewablePack(projectId, packId, actorUserId);
+    return this.listReviews(projectId, actorUserId, { ...query, reviewType: "context_pack_quality" }, { contextPackId: packId });
   }
 
   async getLatestContextPackQualityReport(projectId: string, packId: string, actorUserId: string) {
     await this.ensureAccess(projectId, actorUserId);
-    await this.loadContextPack(projectId, packId);
     const review = await (this.prisma as any).agentQualityReview.findFirst({
       where: { projectId, contextPackId: packId, reviewType: "context_pack_quality", deletedAt: null, archivedAt: null },
       orderBy: { createdAt: "desc" }
     });
     if (!review) throw new AppError(404, "Context pack quality report not found", "agent_quality_review_not_found");
+    await this.checkReviewSources(projectId, review, actorUserId);
     return this.toDto(review);
   }
 
   async listAgentRunReviews(projectId: string, runId: string, actorUserId: string, query: ListQualityReviewsQuery) {
     await this.ensureAccess(projectId, actorUserId);
     await this.loadAgentRun(projectId, runId);
-    return this.listReviews(projectId, { ...query, reviewType: "agent_run_review" }, { agentRunId: runId });
+    return this.listReviews(projectId, actorUserId, { ...query, reviewType: "agent_run_review" }, { agentRunId: runId });
   }
 
   async getLatestAgentRunReview(projectId: string, runId: string, actorUserId: string) {
@@ -159,12 +180,14 @@ export class AgentQualityDriftService {
       orderBy: { createdAt: "desc" }
     });
     if (!review) throw new AppError(404, "Agent run review not found", "agent_quality_review_not_found");
+    await this.checkReviewSources(projectId, review, actorUserId);
     return this.toDto(review);
   }
 
   async getReview(projectId: string, reviewId: string, actorUserId: string) {
     await this.ensureAccess(projectId, actorUserId);
     const review = await this.loadReview(projectId, reviewId);
+    await this.checkReviewSources(projectId, review, actorUserId);
     return this.toDto(review);
   }
 
@@ -182,29 +205,42 @@ export class AgentQualityDriftService {
   async archiveReview(projectId: string, reviewId: string, actorUserId: string) {
     await this.ensureAccess(projectId, actorUserId);
     const project = await this.loadProject(projectId);
-    await this.loadReview(projectId, reviewId);
+    await this.checkReviewSources(projectId, await this.loadReview(projectId, reviewId), actorUserId);
     const updated = await (this.prisma as any).agentQualityReview.update({
       where: { id: reviewId },
       data: { status: "archived", archivedByUserId: actorUserId, archivedAt: new Date() }
     });
     await this.audit(project.orgId, projectId, actorUserId, "agent_quality_review_archived", reviewId, { reviewId });
-    return this.toDto(updated);
+    // Retiring a report must never echo stored evidence after an audit wait.
+    return { id: updated.id, status: updated.status, archivedAt: updated.archivedAt?.toISOString() };
   }
 
   async getProjectReviewPressure(projectId: string, actorUserId: string) {
     await this.ensureAccess(projectId, actorUserId);
     const where = { projectId, deletedAt: null, archivedAt: null };
-    const [recent, possibleDriftCount, needsFollowUpCount, highSeverityCount, lowQualityContextPackCount, findingRows] = await Promise.all([
-      (this.prisma as any).agentQualityReview.findMany({ where, orderBy: { createdAt: "desc" }, take: 5 }),
-      (this.prisma as any).agentQualityReview.count({ where: { ...where, recommendation: { in: ["possible_drift", "unsafe_or_noncompliant"] } } }),
-      (this.prisma as any).agentQualityReview.count({ where: { ...where, needsFollowUp: true } }),
-      (this.prisma as any).agentQualityReview.count({ where: { ...where, highSeverityFindingCount: { gt: 0 } } }),
-      (this.prisma as any).agentQualityReview.count({ where: { ...where, reviewType: "context_pack_quality", scoreLabel: { in: ["needs_improvement", "unsafe_or_blocked"] } } }),
-      (this.prisma as any).agentQualityReview.findMany({ where, select: { findingsJson: true }, orderBy: { createdAt: "desc" }, take: 100 })
+    const candidates = await this.prisma.agentQualityReview.findMany({
+      where, orderBy: [{ createdAt: "desc" }, { id: "asc" }],
+      select: { id: true, recommendation: true, needsFollowUp: true, highSeverityFindingCount: true,
+        reviewType: true, scoreLabel: true }
+    });
+    const permitted = await eligibleAgentRows(this.prisma, projectId, actorUserId, "agent_review", candidates, this.providers());
+    const possibleDriftCount = permitted.filter(row => ["possible_drift", "unsafe_or_noncompliant"].includes(row.recommendation)).length;
+    const needsFollowUpCount = permitted.filter(row => row.needsFollowUp).length;
+    const highSeverityCount = permitted.filter(row => row.highSeverityFindingCount > 0).length;
+    const lowQualityContextPackCount = permitted.filter(row => row.reviewType === "context_pack_quality" &&
+      ["needs_improvement", "unsafe_or_blocked"].includes(row.scoreLabel)).length;
+    const visibleIds = permitted.slice(0, 100).map(row => row.id);
+    const [recent, findingRows] = await Promise.all([
+      this.prisma.agentQualityReview.findMany({ where: { ...where, id: { in: visibleIds.slice(0, 5) } },
+        orderBy: [{ createdAt: "desc" }, { id: "asc" }], take: 5 }),
+      this.prisma.agentQualityReview.findMany({ where: { ...where, id: { in: visibleIds } },
+        select: { id: true, findingsJson: true }, take: 100 })
     ]);
-    const findingPressure = countFindingPressure(findingRows);
+    const visible = await eligibleAgentRows(this.prisma, projectId, actorUserId, "agent_review", recent, this.providers());
+    const findingPressure = countFindingPressure(await eligibleAgentRows<{id: string; findingsJson: unknown}>(
+      this.prisma, projectId, actorUserId, "agent_review", findingRows, this.providers()));
     return {
-      recent: recent.map((review: any) => this.toListDto(review)),
+      recent: visible.map((review: any) => this.toListDto(review)),
       possibleDriftCount,
       needsFollowUpCount,
       highSeverityCount,
@@ -217,7 +253,7 @@ export class AgentQualityDriftService {
     };
   }
 
-  private async listReviews(projectId: string, query: ListQualityReviewsQuery, extraWhere: Record<string, unknown>) {
+  private async listReviews(projectId: string, actor: string, query: ListQualityReviewsQuery, extraWhere: Record<string, unknown>) {
     const page = query.page;
     const pageSize = query.pageSize;
     const where: Record<string, unknown> = {
@@ -230,17 +266,17 @@ export class AgentQualityDriftService {
       ...(query.scoreLabel ? { scoreLabel: query.scoreLabel } : {}),
       ...(query.needsFollowUp !== undefined ? { needsFollowUp: query.needsFollowUp } : {})
     };
-    const [items, totalCount] = await Promise.all([
-      (this.prisma as any).agentQualityReview.findMany({
-        where,
-        orderBy: { createdAt: "desc" },
-        skip: (page - 1) * pageSize,
-        take: pageSize
-      }),
-      (this.prisma as any).agentQualityReview.count({ where })
-    ]);
+    const candidates = await this.prisma.agentQualityReview.findMany({
+      where, select: { id: true }, orderBy: [{ createdAt: "desc" }, { id: "asc" }]
+    });
+    const permitted = await eligibleAgentRows(this.prisma, projectId, actor, "agent_review", candidates, this.providers());
+    const totalCount = permitted.length;
+    const ids = permitted.slice((page - 1) * pageSize, page * pageSize).map(row => row.id);
+    const items = ids.length ? await this.prisma.agentQualityReview.findMany({
+      where: { ...where, id: { in: ids } }, orderBy: [{ createdAt: "desc" }, { id: "asc" }], take: pageSize
+    }) : [];
     return {
-      items: items.map((review: any) => this.toListDto(review)),
+      items: (await eligibleAgentRows(this.prisma, projectId, actor, "agent_review", items, this.providers())).map(review => this.toListDto(review)),
       meta: { page, pageSize, totalCount, totalPages: Math.ceil(totalCount / pageSize), hasMore: page * pageSize < totalCount }
     };
   }
@@ -259,8 +295,8 @@ export class AgentQualityDriftService {
     if (sections.mission.length === 0) {
       findings.push(finding("missing_requirement", "medium", "high", "Context pack does not contain a clear mission.", "context_pack", "The agent may infer a task instead of following a scoped objective.", "Regenerate the pack with a task objective."));
     }
-    if (sections.currentAcceptedTruth.length === 0) {
-      findings.push(finding("missing_requirement", "high", "high", "Context pack lacks current accepted truth.", "product_brain", "Agents need accepted truth separated from evidence and pending suggestions.", "Refresh the Product Brain context before exporting."));
+    if (!sources.some(isCurrentTruthEvidence)) {
+      findings.push(finding("missing_requirement", "high", "high", "Context pack lacks current accepted truth.", "product_brain", "Agents need accepted truth separated from evidence and pending suggestions.", "Check the recorded decisions and approved changes before exporting."));
     }
     if (sections.implementationConstraints.length === 0) {
       findings.push(finding("missing_requirement", "medium", "medium", "Implementation constraints are missing or thin.", "implementation_constraints", "Missing constraints increase unsupported scope expansion risk.", "Add coding constraints or implementation surfaces."));
@@ -318,7 +354,7 @@ export class AgentQualityDriftService {
       inputSummary: `${pack.title}: ${pack.taskPrompt}`.slice(0, 4000),
       scores,
       findings: dedupeFindings(findings),
-      matchedRequirements: sections.currentAcceptedTruth.slice(0, 20),
+      matchedRequirements: extractSourceRequirements(sources.filter(isCurrentTruthEvidence)).map(row => row.summary).slice(0, 20),
       missingRequirements: findings.filter((item) => item.type === "missing_requirement").map((item) => item.summary),
       hallucinatedAssumptions: [],
       driftFindings: [],
@@ -335,7 +371,7 @@ export class AgentQualityDriftService {
     };
   }
 
-  private buildAgentRunReview(project: { id: string; orgId: string }, run: any, pack: any | null, sources: any[], productBrain: any[], input: CreateQualityReviewInput): BuiltReview {
+  private buildAgentRunReview(project: { id: string; orgId: string }, run: any, pack: any | null, sources: any[], input: CreateQualityReviewInput): BuiltReview {
     const findings: ReviewFinding[] = [];
     const warnings = [...toStringArray(run.warningsJson)];
     const rawOutput = [run.outputSummary, run.fullOutput, run.implementationNotes, run.taskDescription].filter(Boolean).join("\n");
@@ -346,8 +382,11 @@ export class AgentQualityDriftService {
     const filesChanged = toStringArray(run.filesChangedJson);
     const risks = toStringArray(run.risksFoundJson);
     const followUps = toStringArray(run.followUpQuestionsJson);
-    const matchedRequirements = matchRequirements(output, productBrain.concat(extractSourceRequirements(sources)));
-    const missingRequirements = productBrain.map((item) => item.summary).filter(Boolean).filter((summary) => !containsLoose(output, summary)).slice(0, 20);
+    // Generated summaries and pending suggestions are context only. A review
+    // scores requirements from the exact recorded approvals supplied to this run.
+    const approved = extractSourceRequirements(sources.filter(isCurrentTruthEvidence));
+    const matchedRequirements = matchRequirements(output, approved);
+    const missingRequirements = approved.map((item) => item.summary).filter(Boolean).filter((summary) => !containsLoose(output, summary)).slice(0, 20);
 
     if (!run.contextPackId) {
       findings.push(finding("missing_context_pack", "high", "high", "Agent run has no linked context pack.", "agent_run", "Review cannot verify what context the agent used.", "Attach the context pack or pasted export before trusting the run."));
@@ -413,7 +452,7 @@ export class AgentQualityDriftService {
       reviewType: "agent_run_review",
       contextPackId: run.contextPackId ?? null,
       agentRunId: run.id,
-      exportRefJson: run.exportRefJson ?? null,
+      exportRefJson: publicAgentMetadata(run.exportRefJson) ?? null,
       status: findings.length ? "completed_with_warnings" : "completed",
       overallScore,
       scoreLabel,
@@ -464,47 +503,53 @@ export class AgentQualityDriftService {
       ...built.openQuestions,
       ...built.carryForwardNotes
     ].join(" | ").slice(0, 4000);
-    const created = await (this.prisma as any).agentQualityReview.create({
-      data: {
-        orgId: built.project.orgId,
-        projectId: built.project.id,
-        contextPackId: built.contextPackId,
-        agentRunId: built.agentRunId,
-        exportRefJson: built.exportRefJson as Prisma.InputJsonValue,
-        createdByUserId: actorUserId,
-        reviewType: built.reviewType,
-        reviewMode: "deterministic",
-        status: built.status,
-        overallScore: built.overallScore,
-        scoreLabel: built.scoreLabel,
-        recommendation: built.recommendation,
-        readinessToExport: built.readinessToExport,
-        needsFollowUp: built.needsFollowUp,
-        highSeverityFindingCount,
-        criticalFindingCount,
-        summary: built.summary,
-        inputSummary: built.inputSummary,
-        scoresJson: built.scores as Prisma.InputJsonValue,
-        findingsJson: built.findings as Prisma.InputJsonValue,
-        matchedRequirementsJson: built.matchedRequirements as Prisma.InputJsonValue,
-        missingRequirementsJson: built.missingRequirements as Prisma.InputJsonValue,
-        hallucinatedAssumptionsJson: built.hallucinatedAssumptions as Prisma.InputJsonValue,
-        driftFindingsJson: built.driftFindings as Prisma.InputJsonValue,
-        riskFindingsJson: built.riskFindings as Prisma.InputJsonValue,
-        testGapsJson: built.testGaps as Prisma.InputJsonValue,
-        docsGapsJson: built.docsGaps as Prisma.InputJsonValue,
-        openQuestionsJson: built.openQuestions as Prisma.InputJsonValue,
-        carryForwardNotesJson: built.carryForwardNotes as Prisma.InputJsonValue,
-        citationsJson: built.citations as Prisma.InputJsonValue,
-        openTargetsJson: built.openTargets as Prisma.InputJsonValue,
-        limitationsJson: built.limitations as Prisma.InputJsonValue,
-        warningsJson: built.warnings as Prisma.InputJsonValue,
-        fallbackMetadataJson: built.fallbackMetadata as Prisma.InputJsonValue,
-        indexedForSocrates: true,
-        indexedAt: new Date(),
-        retrievalSummary
-      }
-    });
+    const data = {
+      orgId: built.project.orgId,
+      projectId: built.project.id,
+      contextPackId: built.contextPackId,
+      agentRunId: built.agentRunId,
+      exportRefJson: built.exportRefJson as Prisma.InputJsonValue,
+      createdByUserId: actorUserId,
+      reviewType: built.reviewType,
+      reviewMode: "deterministic",
+      status: built.status,
+      overallScore: built.overallScore,
+      scoreLabel: built.scoreLabel,
+      recommendation: built.recommendation,
+      readinessToExport: built.readinessToExport,
+      needsFollowUp: built.needsFollowUp,
+      highSeverityFindingCount,
+      criticalFindingCount,
+      summary: built.summary,
+      inputSummary: built.inputSummary,
+      scoresJson: built.scores as Prisma.InputJsonValue,
+      findingsJson: built.findings as Prisma.InputJsonValue,
+      matchedRequirementsJson: built.matchedRequirements as Prisma.InputJsonValue,
+      missingRequirementsJson: built.missingRequirements as Prisma.InputJsonValue,
+      hallucinatedAssumptionsJson: built.hallucinatedAssumptions as Prisma.InputJsonValue,
+      driftFindingsJson: built.driftFindings as Prisma.InputJsonValue,
+      riskFindingsJson: built.riskFindings as Prisma.InputJsonValue,
+      testGapsJson: built.testGaps as Prisma.InputJsonValue,
+      docsGapsJson: built.docsGaps as Prisma.InputJsonValue,
+      openQuestionsJson: built.openQuestions as Prisma.InputJsonValue,
+      carryForwardNotesJson: built.carryForwardNotes as Prisma.InputJsonValue,
+      citationsJson: built.citations as Prisma.InputJsonValue,
+      openTargetsJson: built.openTargets as Prisma.InputJsonValue,
+      limitationsJson: built.limitations as Prisma.InputJsonValue,
+      warningsJson: built.warnings as Prisma.InputJsonValue,
+      fallbackMetadataJson: built.fallbackMetadata as Prisma.InputJsonValue,
+      indexedForSocrates: true,
+      indexedAt: new Date(),
+      retrievalSummary
+    } satisfies Prisma.AgentQualityReviewUncheckedCreateInput;
+    // The insert may have waited while a grant or generation changed. A
+    // rejected review must not survive as an indexed, indirectly readable row.
+    const created = await this.prisma.$transaction(async tx => {
+      const row = await tx.agentQualityReview.create({ data });
+      await requireAgentRow(tx, built.project.id, actorUserId, "agent_review", row.id, this.providers());
+      return row;
+    }, { isolationLevel: "ReadCommitted" });
+    await this.checkReviewSources(built.project.id, created, actorUserId);
     return this.toDto(created);
   }
 
@@ -522,14 +567,17 @@ export class AgentQualityDriftService {
     return project;
   }
 
-  private async loadContextPack(projectId: string, packId: string) {
-    const pack = await (this.prisma as any).agentContextPack.findFirst({ where: { id: packId, projectId, status: { not: "deleted" } } });
-    if (!pack) throw new AppError(404, "Agent Context Pack not found", "agent_context_pack_not_found");
-    return pack;
+  private providers() {
+    return agentMessageProviders(this.env.MVP_ENABLED_COMMUNICATION_PROVIDERS);
+  }
+
+  private async checkReviewSources(projectId: string, review: { id: string; contextPackId?: string | null; createdAt: Date; fallbackMetadataJson?: unknown }, actor: string) {
+    if (review.contextPackId) await this.packs.getReviewablePack(projectId, review.contextPackId, actor, review.createdAt, publicAgentMetadata(review.fallbackMetadataJson)?.reviewBinding);
+    await requireAgentRow(this.prisma, projectId, actor, "agent_review", review.id, this.providers());
   }
 
   private async loadAgentRun(projectId: string, runId: string) {
-    const run = await (this.prisma as any).agentRun.findFirst({ where: { id: runId, projectId, status: { not: "deleted" } } });
+    const run = await (this.prisma as any).agentRun.findFirst({ where: { id: runId, projectId, status: { notIn: ["archived", "deleted"] }, deletedAt: null, archivedAt: null, visibility: "internal" } });
     if (!run) throw new AppError(404, "Agent run not found", "agent_run_not_found");
     return run;
   }
@@ -538,19 +586,6 @@ export class AgentQualityDriftService {
     const review = await (this.prisma as any).agentQualityReview.findFirst({ where: { id: reviewId, projectId, deletedAt: null } });
     if (!review) throw new AppError(404, "Agent quality review not found", "agent_quality_review_not_found");
     return review;
-  }
-
-  private async loadProductBrainEvidence(projectId: string) {
-    const nodes = await (this.prisma as any).brainNode.findMany({
-      where: { projectId, status: "accepted" },
-      orderBy: { createdAt: "desc" },
-      take: 50
-    }).catch(() => []);
-    return nodes.map((node: any) => ({
-      id: node.id,
-      title: node.title ?? "Product Brain requirement",
-      summary: [node.title, node.summary, node.body, node.content].filter(Boolean).join(": ").slice(0, 1000)
-    })).filter((item: any) => item.summary);
   }
 
   private getEnabledMvpProviders() {
@@ -572,7 +607,7 @@ export class AgentQualityDriftService {
       projectId: review.projectId,
       contextPackId: review.contextPackId,
       agentRunId: review.agentRunId,
-      exportReference: review.exportRefJson,
+      exportReference: publicAgentMetadata(review.exportRefJson),
       reviewType: review.reviewType,
       reviewMode: review.reviewMode,
       status: review.status,
@@ -600,7 +635,7 @@ export class AgentQualityDriftService {
       warnings: review.warningsJson,
       truthModel: TRUTH_MODEL_WARNING,
       modelMetadata: review.modelMetadataJson,
-      fallbackMetadata: review.fallbackMetadataJson,
+      fallbackMetadata: publicAgentMetadata(review.fallbackMetadataJson) ?? {},
       indexedForSocrates: review.indexedForSocrates,
       indexedAt: review.indexedAt?.toISOString?.() ?? null,
       retrievalSummary: review.retrievalSummary,
@@ -627,7 +662,7 @@ export class AgentQualityDriftService {
       highSeverityFindingCount: review.highSeverityFindingCount,
       criticalFindingCount: review.criticalFindingCount,
       summary: review.summary,
-      warningSummary: toStringArray(review.warningsJson).slice(0, 3),
+      warningSummary: review.contextPackId ? [] : toStringArray(review.warningsJson).slice(0, 3),
       createdByUserId: review.createdByUserId,
       createdAt: review.createdAt?.toISOString?.() ?? review.createdAt,
       updatedAt: review.updatedAt?.toISOString?.() ?? review.updatedAt
@@ -670,7 +705,7 @@ function extractItems(section: unknown) {
 
 function scoreContextPack(pack: any, sections: ReturnType<typeof normalizeSections>, sources: any[], findings: ReviewFinding[]) {
   return {
-    coverage: clamp((Number(pack.sourceCount > 0) + Number(pack.evidenceCount > 0) + Number(sections.currentAcceptedTruth.length > 0) + Number(sections.acceptanceChecklist.length > 0)) / 4),
+    coverage: clamp((Number(pack.sourceCount > 0) + Number(pack.evidenceCount > 0) + Number(sources.some(isCurrentTruthEvidence)) + Number(sections.acceptanceChecklist.length > 0)) / 4),
     relevance: clamp((Number(sections.mission.length > 0) + Number(sections.implementationConstraints.length > 0) + Number(sections.relevantSourceEvidence.length > 0)) / 3),
     citation: clamp(sources.length ? sources.filter((source) => validateAgentContextCitation(source.citationJson).valid).length / sources.length : 0),
     openTarget: clamp(sources.length ? sources.filter((source) => validateAgentContextOpenTarget(source.openTargetJson).valid).length / sources.length : 0),

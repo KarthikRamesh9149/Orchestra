@@ -48,6 +48,21 @@ test('database migration and recovery checks use only the isolated development f
   assert.doesNotMatch(workflow,/dev-db\.mjs.*(?:reset|down)|docker.*(?:volume rm|system prune)/);
 });
 
+test('source checks enforce current mission coverage and run all Chromium projects without retries',()=>{
+  const source=workflow.split(/^  dependency-audit:/m)[0];
+  assert.match(source,/^          node scripts\/desktop\/mission-trace\.mjs --check$/m);
+  const [linux, browser] = source.split(/^  browser:$/m);
+  assert.match(linux,/run: npm --prefix apps\/beta-web run test:e2e -- e2e\/workspace-access\.spec\.ts e2e\/research-recovery\.spec\.ts e2e\/warm-navigation\.spec\.ts --retries=0 --workers=2$/m);
+  assert.match(browser,/toJSON\(github\.event\.repository\.private\) == 'false' && github\.event_name != 'schedule'/);
+  assert.match(browser,/runs-on: macos-26$/m);
+  assert.match(browser,/timeout-minutes: 20$/m);
+  assert.match(browser,/run: shasum -a 256 -c SHA256SUMS$/m);
+  assert.match(browser,/^        run: npm ci --include=dev --ignore-scripts$/m);
+  assert.match(browser,/node --input-type=module -e "await import\('\.\/scripts\/desktop\/pdf-fixtures\.mjs'\)"/);
+  assert.match(browser,/^        run: npm --prefix apps\/beta-web run test:e2e -- --retries=0 --workers=1$/m);
+  assert.doesNotMatch(source,/--update-snapshots|--ignore-snapshots|--pass-with-no-tests/);
+});
+
 test('all four dependency trees and source security checks run independently without masking failure',()=>{
   const audit='audit --package-lock-only --include=dev --audit-level=info';
   for(const command of [`npm ${audit}`,...['apps/desktop','apps/beta-web','apps/vscode-extension'].map(path=>`npm --prefix ${path} ${audit}`),'npm run security:scan:local','npm run beta:web:no-prod-mocks']){

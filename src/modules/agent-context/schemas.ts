@@ -88,7 +88,7 @@ export const agentQualityReviewTypeSchema = z.enum(["context_pack_quality", "age
 
 const agentRunText = (max: number) => z.string().trim().min(1).max(max);
 const optionalAgentRunText = (max: number) => z.string().trim().max(max).optional().nullable();
-const stringList = (label: string, maxItem = 500, maxItems = 100) => z.array(safeText(label, 1, maxItem)).max(maxItems).default([]);
+const stringList = (label: string, maxItem = 500, maxItems = 100) => z.array(safeText(label, 1, maxItem)).max(maxItems);
 const exportReferenceSchema = z
   .object({
     format: agentContextExportFormatSchema.optional(),
@@ -168,7 +168,7 @@ export const agentContextExportRequestSchema = z.object({
   includeLimitations: z.boolean().default(true)
 });
 
-export const createAgentRunSchema = z.object({
+const agentRunFields = z.object({
   contextPackId: z.string().guid().optional(),
   exportReference: exportReferenceSchema.optional(),
   exportFormat: agentContextExportFormatSchema.optional(),
@@ -184,9 +184,8 @@ export const createAgentRunSchema = z.object({
   taskTitle: safeText("task title", 2, 200),
   taskType: agentRunTaskTypeSchema,
   taskDescription: optionalAgentRunText(4000),
-  promptSource: agentRunPromptSourceSchema.default("manually_pasted"),
+  promptSource: agentRunPromptSourceSchema,
   promptSent: optionalAgentRunText(60000),
-  status: agentRunExecutionStatusSchema.default("planned"),
   outputSummary: optionalAgentRunText(8000),
   fullOutput: optionalAgentRunText(120000),
   implementationNotes: optionalAgentRunText(12000),
@@ -200,14 +199,32 @@ export const createAgentRunSchema = z.object({
   docsUpdated: stringList("doc updated", 400, 100),
   risksFound: stringList("risk found", 1000, 100),
   followUpQuestions: stringList("follow-up question", 1000, 100),
-  possibleProductBrainImplications: z.boolean().default(false),
-  productBrainImplications: z.array(agentRunText(1000)).max(100).default([]),
-  limitations: z.array(agentRunText(1000)).max(100).default([]),
-  warnings: z.array(agentRunText(1000)).max(100).default([]),
-  visibility: agentContextVisibilitySchema.default("internal")
+  possibleProductBrainImplications: z.boolean(),
+  productBrainImplications: z.array(agentRunText(1000)).max(100),
+  limitations: z.array(agentRunText(1000)).max(100),
+  warnings: z.array(agentRunText(1000)).max(100),
+  visibility: agentContextVisibilitySchema
 });
 
-export const updateAgentRunSchema = createAgentRunSchema.partial().omit({ status: true }).strict();
+// Zod applies nested defaults even under .partial(). A branch-only patch
+// must not unredact an existing run or clear tests and other evidence.
+export const updateAgentRunSchema = agentRunFields.partial().strict();
+const fields = agentRunFields.shape;
+export const createAgentRunSchema = agentRunFields.extend({
+  status: agentRunExecutionStatusSchema.default("planned"),
+  promptSource: fields.promptSource.default("manually_pasted"),
+  filesChanged: fields.filesChanged.default([]),
+  modulesTouched: fields.modulesTouched.default([]),
+  testsRun: fields.testsRun.default([]),
+  docsUpdated: fields.docsUpdated.default([]),
+  risksFound: fields.risksFound.default([]),
+  followUpQuestions: fields.followUpQuestions.default([]),
+  possibleProductBrainImplications: fields.possibleProductBrainImplications.default(false),
+  productBrainImplications: fields.productBrainImplications.default([]),
+  limitations: fields.limitations.default([]),
+  warnings: fields.warnings.default([]),
+  visibility: fields.visibility.default("internal")
+});
 
 export const updateAgentRunStatusSchema = z.object({
   status: agentRunExecutionStatusSchema,
@@ -215,6 +232,7 @@ export const updateAgentRunStatusSchema = z.object({
 });
 
 export const reviewAgentRunSchema = z.object({
+  reviewedDigest: z.string().regex(/^[a-f0-9]{64}$/),
   reviewResult: agentRunReviewResultSchema,
   humanReviewNotes: optionalAgentRunText(8000),
   possibleProductBrainImplications: z.boolean().optional(),

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { checkCitedClaims } from "../src/lib/retrieval/claim-grounding.js";
 import { SocratesService } from "../src/modules/socrates/service.js";
 
 // Exercise the actual downstream rank/citation/fallback functions without a
@@ -29,6 +30,43 @@ function eightRankedDocuments() {
 }
 
 describe("Socrates v1 scale ranking", () => {
+  it("uses the approved words without treating a long proposal title as approval", () => {
+    const instance = service();
+    instance.env.SOCRATES_MAX_EVIDENCE_EXCERPT_CHARS = 800;
+    const item = instance.socratesV1FromProposal({
+      id: "proposal-1", title: "Pilot for 115 seats", status: "accepted",
+      acceptedBy: "approver", acceptedAt: new Date(), links: [],
+      summary: "Pilot for 15 seats. " + "x".repeat(900)
+    });
+    const excerpt = instance.socratesV1PromptExcerpt(item, "What changed?");
+    expect(excerpt).not.toContain("115");
+    expect(excerpt).toContain("15 seats.");
+    const source = instance.socratesV1ClaimSource(item, "What changed?");
+    expect(source.approvedBody).toBe(excerpt);
+    expect(checkCitedClaims("Orchestra approved the pilot for 115 seats [E1].", [source])).toBe("claim");
+    expect(checkCitedClaims("Orchestra approved the pilot for 15 seats [E1].", [source])).toBeNull();
+    const truncated = { ...item, approvedBody: "Pilot for 15 seats " + "x".repeat(850) + " if a vote passes." };
+    expect(instance.socratesV1ClaimSource(truncated, "Pilot").approvedBody).toBeNull();
+  });
+
+  it("keeps superseded quantities out of approved marker evidence and pins all visible text", () => {
+    const instance = service();
+    instance.env.SOCRATES_MAX_EVIDENCE_EXCERPT_CHARS = 800;
+    const row = { id: "edit", sectionKey: "overview", actorUserId: "approver", proposalId: "decision",
+      eventType: "proposal_accepted", previousContent: "The pilot allowed 115 seats.", nextContent: "The pilot allows 15 seats.",
+      proposal: { id: "decision", title: "Revisit 115 seats", status: "accepted", links: [], acceptedBy: "approver", acceptedAt: new Date() } };
+    const marker = instance.socratesV1FromLiveDocRevision(row);
+    const source = instance.socratesV1ClaimSource(marker, "How many seats in the pilot?");
+    expect(source.excerpt).toBe(row.nextContent);
+    expect(source.excerpt).not.toContain("115");
+    expect(checkCitedClaims("The pilot allows 115 seats [E1].", [source])).toBe("claim");
+    expect(checkCitedClaims("The pilot allows 15 seats [E1].", [source])).toBeNull();
+    expect(marker.hash).toMatch(/^[0-9a-f]{64}$/);
+    for (const key of ["nextContent", "previousContent", "changeSummary", "actorUserId"]) {
+      expect(instance.socratesV1FromLiveDocRevision({ ...row, [key]: "changed" }).hash).not.toBe(marker.hash);
+    }
+  });
+
   it("keeps an older third-ranked relevant document inside citation and fallback caps when generic newer documents tie", () => {
     const instance = service();
     const ranked = instance.rankSocratesV1Evidence(eightRankedDocuments(), question, "general_question");
@@ -47,6 +85,16 @@ describe("Socrates v1 scale ranking", () => {
   ])("retains creation-date tie ordering for explicit temporal requests: %s", (query, intent) => {
     const rows = [evidence("old", "Same relevant passage", 3), evidence("new", "Same relevant passage", 999)];
     expect(service().rankSocratesV1Evidence(rows, query, intent).map((item: any) => item.evidenceId)).toEqual(["new", "old"]);
+  });
+
+  it("keeps future distance bounded and uses the requested side of today for timeline ties", () => {
+    const at = (id:string,day:number) => ({...evidence(id, "Design review", 3, "timeline_event"),
+      createdAt:new Date(Date.now()+day*86_400_000),truthStatus:"operational"});
+    const rows=[at("distant",1200),at("soon",3),at("recent",-2)];
+    const top=(query:string)=>service().rankSocratesV1Evidence(rows,query,"timeline_view")[0].evidenceId;
+    expect(top("When is our next design review?")).toBe("soon");
+    expect(top("When was the last design review?")).toBe("recent");
+    expect(top("Show the design review closest to today.")).toBe("recent");
   });
 
   it("does not mistake conditional 'when' phrasing for a temporal ordering request", () => {

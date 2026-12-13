@@ -1,5 +1,6 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { AppContext } from "../types/index.js";
+import { requestRouteLabel } from "./context.js";
 import { toAppError } from "./errors.js";
 
 export function registerStructuredErrorHandler<TApp extends { setErrorHandler: (...args: any[]) => unknown }>(
@@ -11,7 +12,7 @@ export function registerStructuredErrorHandler<TApp extends { setErrorHandler: (
     context.logger.error(
       {
         method: request.method,
-        url: redactSensitiveUrlForLogging(request.url),
+        route: requestRouteLabel(request),
         requestId: request.requestId,
         errorCode: appError.code,
         errorType: error instanceof Error ? error.name : "non_error"
@@ -28,29 +29,4 @@ export function registerStructuredErrorHandler<TApp extends { setErrorHandler: (
       }
     });
   });
-}
-
-export function redactSensitiveUrlForLogging(url: string) {
-  const pathRedacted = url.replace(/(\/v1\/client\/)[^/?#]+/g, "$1[redacted]");
-  const questionIndex = pathRedacted.indexOf("?");
-  if (questionIndex === -1) return pathRedacted;
-  const path = pathRedacted.slice(0, questionIndex);
-  const queryAndHash = pathRedacted.slice(questionIndex + 1);
-  const hashIndex = queryAndHash.indexOf("#");
-  const query = hashIndex === -1 ? queryAndHash : queryAndHash.slice(0, hashIndex);
-  const redactedQuery = query
-    .split("&")
-    .map((part) => {
-      const [rawKey] = part.split("=", 1);
-      let key = rawKey ?? "";
-      try {
-        key = decodeURIComponent(key);
-      } catch {
-        return "[malformed-query-key]=[redacted]";
-      }
-      key = key.toLowerCase();
-      return `${rawKey}=[redacted]`;
-    })
-    .join("&");
-  return `${path}?${redactedQuery}`;
 }

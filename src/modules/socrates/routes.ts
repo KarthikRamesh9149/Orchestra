@@ -60,7 +60,8 @@ export const registerSocratesRoutes: FastifyPluginAsync = async (app) => {
   // GET /v1/projects/:projectId/socrates/sessions
   app.get(
     "/projects/:projectId/socrates/sessions",
-    authGuard(async (request) => {
+    authGuard(async (request, reply) => {
+      reply.header("Cache-Control", "private, no-store");
       const { projectId } = projectParamsSchema.parse(request.params);
       const { limit } = listSessionsQuerySchema.parse(request.query);
       const sessions = await request.appContext.services.socratesService.listSessions(
@@ -143,6 +144,7 @@ export const registerSocratesRoutes: FastifyPluginAsync = async (app) => {
         projectId,
         actorUserId: request.authUser!.userId,
         question: body.question ?? body.content ?? body.prompt!,
+        questionSource: body.questionSource,
         sessionId: body.sessionId ?? null,
         mode: body.mode,
         selectedSources: body.selectedSources,
@@ -183,6 +185,7 @@ export const registerSocratesRoutes: FastifyPluginAsync = async (app) => {
           projectId,
           actorUserId: request.authUser!.userId,
           question: body.question ?? body.content ?? body.prompt!,
+          questionSource: body.questionSource,
           sessionId: null,
           mode: body.mode,
           selectedSources: body.selectedSources,
@@ -210,6 +213,7 @@ export const registerSocratesRoutes: FastifyPluginAsync = async (app) => {
           projectId,
           actorUserId: request.authUser!.userId,
           question: body.question ?? body.content ?? body.prompt!,
+          questionSource: body.questionSource,
           sessionId,
           mode: body.mode,
           selectedSources: body.selectedSources,
@@ -316,7 +320,8 @@ export const registerSocratesRoutes: FastifyPluginAsync = async (app) => {
   // GET /v1/projects/:projectId/socrates/sessions/:sessionId/messages
   app.get(
     "/projects/:projectId/socrates/sessions/:sessionId/messages",
-    authGuard(async (request) => {
+    authGuard(async (request, reply) => {
+      reply.header("Cache-Control", "private, no-store");
       const { projectId, sessionId } = sessionParamsSchema.parse(request.params);
       const messages = await request.appContext.services.socratesService.getHistory(
         projectId,

@@ -40,10 +40,7 @@ function createInvitationPrisma(input?: { projectRole?: "dev" | "client"; useCou
       })),
       updateMany: vi.fn(async () => ({ count: 1 }))
     },
-    organizationMembership: {
-      findUnique: vi.fn(async () => null),
-      upsert: vi.fn(async ({ create }: any) => ({ id: "org-member-1", ...create }))
-    },
+    organizationMembership: { createMany: vi.fn(async () => ({ count: 1 })) },
     projectMember: {
       findUnique: vi.fn(async () => null),
       upsert: vi.fn(async ({ create }: any) => ({ id: "member-1", ...create }))
@@ -52,6 +49,10 @@ function createInvitationPrisma(input?: { projectRole?: "dev" | "client"; useCou
       create: vi.fn(async ({ data }: any) => ({ id: "redemption-1", ...data }))
     },
     refreshToken: { create: vi.fn(async () => undefined) },
+    $queryRaw: vi.fn(async (sql: TemplateStringsArray) =>
+      sql[0].includes("FROM projects") ? [{ id: "project-shared", orgId: "org-shared", name: "Shared project" }] :
+      sql[0].includes("FROM organization_memberships") ? [{ globalRole: "member", workspaceRoleDefault: input?.projectRole ?? "dev" }] :
+      [{ id: "authorized" }]),
     $transaction: vi.fn(async (callback: any) => callback(prisma))
   } as any;
   return prisma;
@@ -87,7 +88,10 @@ describe("AuthService refresh token safety", () => {
     expect(prisma.user.create).toHaveBeenCalledWith({
       data: expect.objectContaining({ passwordHash: expect.any(String), workspaceRoleDefault: "client" })
     });
-    expect(prisma.organizationMembership.upsert).toHaveBeenCalled();
+    expect(prisma.organizationMembership.createMany).toHaveBeenCalledWith({
+      data: expect.objectContaining({ workspaceRoleDefault: "client", globalRole: "member" }),
+      skipDuplicates: true
+    });
     expect(prisma.projectJoinCodeRedemption.create).toHaveBeenCalled();
     expect(jwt.decode(result.accessToken)).toMatchObject({ orgId: "org-shared", workspaceRoleDefault: "client" });
   });
@@ -162,7 +166,7 @@ describe("AuthService refresh token safety", () => {
     const service = new AuthService(
       prisma,
       { ...env, SIGNUP_MODE: "invite_only", SIGNUP_ALLOWED_EMAIL_DOMAINS: "trusted.example" },
-      { record: vi.fn() } as any
+      invitationAudit()
     );
 
     await service.signup({
@@ -254,7 +258,10 @@ describe("AuthService refresh token safety", () => {
           isActive: true
         }))
       },
-      refreshToken: { create: vi.fn(async () => undefined) }
+      refreshToken: { create: vi.fn(async () => undefined) },
+      $queryRaw: vi.fn(async (sql: TemplateStringsArray) => sql[0].includes("public.users")
+        ? [{ id: user.id }] : [{ id: "membership-1" }]),
+      $transaction: vi.fn(async (callback) => callback(prisma))
     } as any;
     const service = new AuthService(prisma, env, { record: vi.fn() } as any);
 
@@ -266,6 +273,14 @@ describe("AuthService refresh token safety", () => {
     });
     expect(payload).toMatchObject({ orgId: "org-1", globalRole: "admin", workspaceRoleDefault: "manager" });
     expect(result.user).toMatchObject({ globalRole: "admin", workspaceRoleDefault: "manager" });
+    for (const failure of ["account", "membership"]) {
+      if (failure === "membership") prisma.$queryRaw.mockResolvedValueOnce([{ id: user.id }]);
+      prisma.$queryRaw.mockResolvedValueOnce([]);
+      await expect(service.login({ email: user.email, password: "Password123!" }))
+        .rejects.toMatchObject({ code: "invalid_credentials" });
+    }
+    expect(prisma.refreshToken.create).toHaveBeenCalledTimes(1);
+    expect(prisma.user.update).toHaveBeenCalledTimes(1);
   });
 
   it("blocks public signup when signup mode is disabled before creating orgs or users", async () => {
@@ -503,6 +518,8 @@ describe("AuthService refresh token safety", () => {
     } as any;
     const service = new AuthService(prisma, env, { record: vi.fn() } as any);
 
+    prisma.$transaction = vi.fn(async (fn: any) => fn(prisma));
+    prisma.$queryRaw = vi.fn(async () => [{ id: "user-1" }]);
     prisma.$executeRaw = vi.fn(async () => 0);
     await expect(service.refresh(token)).rejects.toMatchObject({
       statusCode: 401,
@@ -510,7 +527,7 @@ describe("AuthService refresh token safety", () => {
     });
     expect(prisma.refreshToken.create).not.toHaveBeenCalled();
     expect(prisma.refreshToken.updateMany).toHaveBeenLastCalledWith({
-      where: { sessionId: "session-1" },
+      where: { sessionId: "session-1", userId: "user-1" },
       data: {
         revokedAt: expect.any(Date),
         reuseDetectedAt: expect.any(Date),
@@ -522,16 +539,18 @@ describe("AuthService refresh token safety", () => {
   it("revokes an entire refresh-token family on logout", async () => {
     const prisma = {
       refreshToken: {
-        findUnique: vi.fn(async () => ({ id: "refresh-1", sessionId: "session-1" })),
+        findUnique: vi.fn(async () => ({ id: "refresh-1", userId: "user-1", sessionId: "session-1" })),
         updateMany: vi.fn(async () => ({ count: 3 }))
       }
     } as any;
     const service = new AuthService(prisma, env, { record: vi.fn() } as any);
 
+    prisma.$transaction = vi.fn(async (fn: any) => fn(prisma));
+    prisma.$queryRaw = vi.fn(async () => [{ id: "user-1" }]);
     await service.logout("refresh-token-value");
 
     expect(prisma.refreshToken.updateMany).toHaveBeenCalledWith({
-      where: { sessionId: "session-1" },
+      where: { sessionId: "session-1", userId: "user-1" },
       data: { revokedAt: expect.any(Date), revokeReason: "logout" }
     });
   });
@@ -562,11 +581,13 @@ describe("AuthService refresh token safety", () => {
       user: { findUnique: vi.fn(async () => null) },
       organizationMembership: { findUnique: vi.fn(async () => null) }
     } as any;
+    prisma.$transaction = vi.fn(async (fn: any) => fn(prisma));
+    prisma.$queryRaw = vi.fn(async () => [{ id: "user-1" }]);
     const service = new AuthService(prisma, env, { record: vi.fn() } as any);
 
     await expect(service.refresh(token)).rejects.toMatchObject({ statusCode: 401, code: "refresh_reused" });
     expect(prisma.refreshToken.updateMany).toHaveBeenCalledWith({
-      where: { sessionId: "session-1" },
+      where: { sessionId: "session-1", userId: "user-1" },
       data: {
         revokedAt: expect.any(Date),
         reuseDetectedAt: expect.any(Date),

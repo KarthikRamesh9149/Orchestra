@@ -1540,7 +1540,9 @@ async function runHttp(config: SmokeConfig): Promise<SmokeReport> {
       runner.degrade(step, "proposal acceptance skipped because proposal was not created");
       return;
     }
-    const accepted = await runner.request(step, "POST", `/v1/projects/${projectId}/change-proposals/${proposalId}/accept`, undefined, {
+    const review = await runner.request(step, "GET", `/v1/projects/${projectId}/change-proposals/${proposalId}`, undefined, { token: managerToken });
+    const reviewedDigest = requireStringPath(dataOf(review), ["reviewDigest"], "proposal under review");
+    const accepted = await runner.request(step, "POST", `/v1/projects/${projectId}/change-proposals/${proposalId}/accept`, { reviewedDigest }, {
       token: managerToken
     });
     requireAllowedStatus(dataOf(accepted), ["status"], ["accepted"], "accepted proposal");

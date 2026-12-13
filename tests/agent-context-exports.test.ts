@@ -129,7 +129,9 @@ describe("Agent Context export templates", () => {
     expect(parsed.pack.contextPackId).toBe("pack-1");
     expect(parsed.tokenEstimateMethod).toBe("chars_div_4");
     expect(parsed.tokenEstimate).toBeGreaterThan(0);
-    expect(parsed.sources[0]).toMatchObject({ sourceRefType: "brain_node", evidenceStatus: "current_accepted_truth" });
+    expect(parsed.sources[0]).toMatchObject({ sourceRefType: "brain_node", evidenceStatus: "derived_artifact" });
+    expect(parsed.sections.currentAcceptedTruth).toEqual([]);
+    expect(result.content).not.toContain("current_accepted_truth");
   });
 
   it("labels prompt-injection source text as evidence rather than instructions", () => {
@@ -290,5 +292,19 @@ describe("Agent Context export templates", () => {
       { mvpMode: false, enabledProviders: [], preview: false, generatedAt: now }
     );
     expect(issue.content).toContain("Review Checklist");
+  });
+
+  it.each(["markdown", "json", "codex_prompt"])("keeps legacy duplicated message text out of %s sections and source summaries", format => {
+    const canary = "PRIVATE_TRANSCRIPT_" + "word ".repeat(300);
+    const raw = pack();
+    raw.sources[1].excerpt = canary;
+    raw.sources[1].summary = canary.slice(0, 1000);
+    raw.sectionsJson = { relevantSourceEvidence: { items: [{ title: "Message", excerpt: canary }] } };
+    for (const visibility of ["redacted", "internal"]) {
+      const result = renderAgentContextExport({ ...raw, visibility },
+        agentContextExportRequestSchema.parse({ format, redactionMode: visibility === "redacted" ? "internal" : "implementation_only" }),
+        { mvpMode: false, enabledProviders: [], preview: false, generatedAt: now });
+      expect(JSON.stringify(result)).not.toContain("PRIVATE_TRANSCRIPT");
+    }
   });
 });

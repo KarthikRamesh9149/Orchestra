@@ -1,4 +1,7 @@
-import type { PrismaClient } from "@prisma/client";
+import { randomUUID } from "node:crypto";
+import type { Prisma, PrismaClient } from "@prisma/client";
+import { lockDecisionAttempt } from "../jobs/decision-attempt.js";
+import type { ApplyAttempt } from "../jobs/types.js";
 import { invalidateProjectAggregateCaches } from "./aggregate-cache.js";
 import { jobKeys } from "../jobs/keys.js";
 import { JobNames, type JobDispatcher } from "../jobs/types.js";
@@ -6,6 +9,7 @@ import { JobNames, type JobDispatcher } from "../jobs/types.js";
 type DashboardRefreshScope = "general" | "project";
 type DashboardRefreshOptions = {
   skip?: boolean;
+  decision?: ApplyAttempt;
 };
 
 function enqueueTimeoutMs() {
@@ -29,40 +33,65 @@ async function enqueueDashboardRefresh(
     orgId: string;
     projectId?: string | null;
     reason: string;
-  }
+  },
+  decision?: ApplyAttempt
 ) {
   const operation = (async () => {
-    const key = jobKeys.refreshDashboardSnapshot(
+    const base = jobKeys.refreshDashboardSnapshot(
       input.scope,
       input.projectId ?? input.orgId,
       `${input.reason}:${triggerBucket()}`
     );
-    const payload = {
-      scope: input.scope,
-      orgId: input.orgId,
-      projectId: input.projectId ?? null,
-      reason: input.reason,
-      idempotencyKey: key
-    };
-
-    await prisma.jobRun.upsert({
-      where: { idempotencyKey: key },
-      update: {
-        jobType: JobNames.refreshDashboardSnapshot,
-        status: "pending",
-        payloadJson: payload,
-        finishedAt: null,
-        lastError: null
-      },
-      create: {
-        jobType: JobNames.refreshDashboardSnapshot,
-        status: "pending",
-        idempotencyKey: key,
-        payloadJson: payload
+    const jobType = JobNames.refreshDashboardSnapshot;
+    const issuer = randomUUID();
+    let key = base;
+    for (;;) {
+      const payload = { ...input, projectId: input.projectId ?? null, idempotencyKey: key };
+      // Keep the unique-key conflict atomic. Never clear an earlier worker's
+      // attempt, failure or completion to reuse a retained queue identity.
+      const reserve = (db: Prisma.TransactionClient) => db.jobRun.upsert({
+        where: { idempotencyKey: key },
+        update: { idempotencyKey: key },
+        create: { id: issuer, jobType, status: "pending", idempotencyKey: key, payloadJson: payload },
+        select: { id: true, status: true, attemptCount: true }
+      });
+      // An approval worker may have been replaced while looking up the
+      // project. Reserve its dashboard work under that same SQL attempt.
+      const row = decision ? await prisma.$transaction(async tx => {
+        await lockDecisionAttempt(tx, decision);
+        return reserve(tx);
+      }) : await reserve(prisma);
+      if (row.status === "pending" && row.attemptCount === 0) {
+        // A repeat can repair a process exit between staging and dispatch.
+        // Both durable transports deduplicate a pending delivery by key.
+        try {
+          await jobs.enqueue(jobType, payload, key);
+        } catch {
+          // An inline handler or another publisher may already own this job.
+          // Only its original producer may close a never-started dispatch.
+          if (row.id === issuer) await prisma.jobRun.updateMany({
+            where: { id: issuer, jobType, idempotencyKey: key, status: "pending", attemptCount: 0 },
+            data: { status: "failed", finishedAt: new Date(), lastError: "dashboard_dispatch_failed" }
+          });
+        }
+        return;
       }
-    });
 
-    await jobs.enqueue(JobNames.refreshDashboardSnapshot, payload, key);
+      // A trigger during execution needs one trailing generation. Look up
+      // the last suffix via the unique index, even in a busy minute. A
+      // concurrent winner is checked again by the same atomic upsert.
+      const prefix = base + ":g";
+      const latest = await prisma.jobRun.findFirst({
+        where: { idempotencyKey: { gte: prefix + "00000001", lte: prefix + "99999999" } },
+        orderBy: { idempotencyKey: "desc" },
+        select: { idempotencyKey: true, status: true, attemptCount: true }
+      });
+      const generation = latest ? Number(latest.idempotencyKey!.slice(prefix.length)) : 0;
+      if (!Number.isSafeInteger(generation) || generation >= 99999999) throw new Error("Invalid dashboard generation");
+      key = latest?.status === "pending" && latest.attemptCount === 0
+        ? latest.idempotencyKey!
+        : prefix + String(generation + 1).padStart(8, "0");
+    }
   })().catch(() => undefined);
 
   const timeoutMs = enqueueTimeoutMs();
@@ -124,11 +153,11 @@ export async function enqueueProjectDashboardRefreshByProjectId(
       orgId: project.orgId,
       projectId: project.id,
       reason
-    }),
+    }, options.decision),
     enqueueDashboardRefresh(prisma, jobs, {
       scope: "general",
       orgId: project.orgId,
       reason
-    })
+    }, options.decision)
   ]);
 }

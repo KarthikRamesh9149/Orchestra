@@ -2251,9 +2251,9 @@
     {
       "lock": "package-lock.json",
       "location": "node_modules/minimatch",
-      "version": "11.0.9",
+      "version": "11.0.12",
       "license": "BlueOak-1.0.0",
-      "integrity": "sha512-KCFkfyjqerNlSstjlhIGNXIKZGA/6O4V4RlhZ+Dsr621SPPw0mzlypE9D9ZOoPiVefHID+j7/XuMMlqfD/F60Q=="
+      "integrity": "sha512-dGyog28vhmnAFXZovYZ1g2HRZoWBXiVSkNSttBGkPU/1u33JN7ZX/iY+xsXbrDcTkkFfeG9kLrJ89IuHZvoxRg=="
     },
     {
       "lock": "package-lock.json",
@@ -5681,9 +5681,9 @@
     {
       "lock": "apps/beta-web/package-lock.json",
       "location": "node_modules/minimatch",
-      "version": "11.0.9",
+      "version": "11.0.12",
       "license": "BlueOak-1.0.0",
-      "integrity": "sha512-KCFkfyjqerNlSstjlhIGNXIKZGA/6O4V4RlhZ+Dsr621SPPw0mzlypE9D9ZOoPiVefHID+j7/XuMMlqfD/F60Q=="
+      "integrity": "sha512-dGyog28vhmnAFXZovYZ1g2HRZoWBXiVSkNSttBGkPU/1u33JN7ZX/iY+xsXbrDcTkkFfeG9kLrJ89IuHZvoxRg=="
     },
     {
       "lock": "apps/beta-web/package-lock.json",
@@ -5919,16 +5919,16 @@
     {
       "lock": "apps/beta-web/package-lock.json",
       "location": "node_modules/react-router",
-      "version": "7.18.2",
+      "version": "7.18.7",
       "license": "MIT",
-      "integrity": "sha512-aUVMjFm3GAPTTZL7oYr5E7ETiqfQCHRLH+B+5afnICvf0r7kkK4eR6SMuwbSTJw/7t+12khT/Kahij49fqOCIg=="
+      "integrity": "sha512-nXl672FFobymVY/Ywbo0DnlXV/+VXOB5pOslCeuVqoegwwL7sau2yASdyGoWHvPRxAoqUBrAiFZRdli4nT7Wow=="
     },
     {
       "lock": "apps/beta-web/package-lock.json",
       "location": "node_modules/react-router-dom",
-      "version": "7.18.2",
+      "version": "7.18.7",
       "license": "MIT",
-      "integrity": "sha512-AIKJ/jgGlFb3EbfCXk5Gzshiwt+l3mqbCrNjmEWMMjqQxNJ3svBa6bgzFyCC2Sw3RA0VWF1kg3uQf2OFhxb8hw=="
+      "integrity": "sha512-EBWBKV1TjvScebAIvidowN0Bfh9Bg7p54IDBRVJkFXz0wBKTBblDNLxUvCewx/GdzTiC7VWV/MOjWqsLWEMygA=="
     },
     {
       "lock": "apps/beta-web/package-lock.json",
@@ -6045,9 +6045,9 @@
     {
       "lock": "apps/beta-web/package-lock.json",
       "location": "node_modules/set-cookie-parser",
-      "version": "2.7.2",
+      "version": "2.7.3",
       "license": "MIT",
-      "integrity": "sha512-oeM1lpU/UvhTxw+g3cIfxXHyJRc/uidd3yK1P242gzHds0udQBYzs3y8j4gCCW+ZJ7ad0yctld8RYO+bdurlvw=="
+      "integrity": "sha512-irZHtTqurLna57KQG/s+fzOwv/J6XSH4cs8M/vsrY3uCaQ3S6+QJguAH0WdN47SXlk82voMZ4naWMQf8fdEoIg=="
     },
     {
       "lock": "apps/beta-web/package-lock.json",
@@ -7214,9 +7214,9 @@
     {
       "lock": "apps/vscode-extension/package-lock.json",
       "location": "node_modules/minimatch",
-      "version": "11.0.9",
+      "version": "11.0.12",
       "license": "BlueOak-1.0.0",
-      "integrity": "sha512-KCFkfyjqerNlSstjlhIGNXIKZGA/6O4V4RlhZ+Dsr621SPPw0mzlypE9D9ZOoPiVefHID+j7/XuMMlqfD/F60Q=="
+      "integrity": "sha512-dGyog28vhmnAFXZovYZ1g2HRZoWBXiVSkNSttBGkPU/1u33JN7ZX/iY+xsXbrDcTkkFfeG9kLrJ89IuHZvoxRg=="
     },
     {
       "lock": "apps/vscode-extension/package-lock.json",
@@ -7781,9 +7781,9 @@
     {
       "lock": "apps/desktop/package-lock.json",
       "location": "node_modules/cross-spawn",
-      "version": "7.0.6",
+      "version": "7.1.2",
       "license": "MIT",
-      "integrity": "sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA=="
+      "integrity": "sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg=="
     },
     {
       "lock": "apps/desktop/package-lock.json",
@@ -7795,9 +7795,9 @@
     {
       "lock": "apps/desktop/package-lock.json",
       "location": "node_modules/electron",
-      "version": "44.11.5",
+      "version": "44.12.2",
       "license": "MIT",
-      "integrity": "sha512-FgtBBAgWRyT/k2LbXDvlnHQRtc35sfp4UaWjYvktsh2HWWYSnfA/DnYGEOxQUZXpcp4EELj37x5zSSrh585nwg=="
+      "integrity": "sha512-jm3jhc6R4Nwi7Cae9V/8BfkDpt62PiwYyWlPSN10mPRp7u+xWSlPcddsYsMT0mGl7GbdlJHfVROo+Vr839132A=="
     },
     {
       "lock": "apps/desktop/package-lock.json",
@@ -7914,9 +7914,9 @@
     {
       "lock": "apps/desktop/package-lock.json",
       "location": "node_modules/minimatch",
-      "version": "11.0.9",
+      "version": "11.0.12",
       "license": "BlueOak-1.0.0",
-      "integrity": "sha512-KCFkfyjqerNlSstjlhIGNXIKZGA/6O4V4RlhZ+Dsr621SPPw0mzlypE9D9ZOoPiVefHID+j7/XuMMlqfD/F60Q=="
+      "integrity": "sha512-dGyog28vhmnAFXZovYZ1g2HRZoWBXiVSkNSttBGkPU/1u33JN7ZX/iY+xsXbrDcTkkFfeG9kLrJ89IuHZvoxRg=="
     },
     {
       "lock": "apps/desktop/package-lock.json",

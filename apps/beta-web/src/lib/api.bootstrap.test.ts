@@ -74,3 +74,47 @@ it("replaces stale CSRF once under the browser session lock, without retrying in
   expect(lock).toHaveBeenCalledTimes(1);
   expect(lock.mock.calls[0][0]).toBe("orchestra-session-refresh");
 });
+
+const [workspace] = payload.workspaces;
+it.each([
+  ["missing role", [{ ...workspace, role: null }]],
+  ["unknown role", [{ ...workspace, role: "staff" }]],
+  ["string selection", [{ ...workspace, current: "false" }]],
+  ["missing project", [{ ...workspace, projectId: "" }]],
+  ["foreign active organization", [{ ...workspace, organizationId: "tenant-2" }]],
+  ["ambiguous selection", [workspace, { ...workspace, projectId: "another" }]],
+  ["contradictory membership", [workspace, { ...workspace, current: false, role: "manager" }]],
+  ["client given staff workspace", [{ ...workspace, role: "manager" }]]
+] as const)("rejects %s before publishing any bootstrap identity", async (_, workspaces) => {
+  useWorkspaceStore.getState().setActiveProject("last", "Previous");
+  useWorkspaceStore.getState().setProfile("Previous", "previous@example.invalid");
+  server.use(
+    http.get(base + "/v1/auth/csrf", () => HttpResponse.json({ data: { csrfToken: "fixture" } })),
+    http.post(base + "/v1/auth/bootstrap", () => HttpResponse.json({ data: { user: payload.user, workspaces } })),
+  );
+  await expect(api.loadBootstrap()).rejects.toThrow(/confirm/);
+  expect(useWorkspaceStore.getState()).toMatchObject({ activeProjectId: "last", profileName: "Previous" });
+});
+
+it("keeps an inactive membership from another organization with its own role", async () => {
+  server.use(
+    http.get(base + "/v1/auth/csrf", () => HttpResponse.json({ data: { csrfToken: "fixture" } })),
+    http.post(base + "/v1/auth/bootstrap", () => HttpResponse.json({ data: { user: payload.user, workspaces: [
+      workspace, { ...workspace, projectId: "another", organizationId: "other", current: false, role: "manager" }
+    ] } })),
+  );
+  const result = await api.loadBootstrap();
+  expect(result.activeProject?.id).toBe(workspace.projectId);
+  expect(result.projects[1].projectRole).toBe("manager");
+});
+
+it.each([{ current: false }, { role: "staff" }, { role: "dev" }])("rejects an inconsistent switch receipt %j", async changes => {
+  useWorkspaceStore.getState().setActiveProject("last", "Previous");
+  server.use(
+    http.get(base + "/v1/auth/csrf", () => HttpResponse.json({ data: { csrfToken: "fixture" } })),
+    http.post(base + "/v1/me/workspaces/switch", () =>
+      HttpResponse.json({ data: { user: payload.user, workspace: { ...workspace, ...changes } } })),
+  );
+  await expect(api.switchWorkspace(workspace.projectId)).rejects.toThrow(/confirm/);
+  expect(useWorkspaceStore.getState().activeProjectId).toBe("last");
+});

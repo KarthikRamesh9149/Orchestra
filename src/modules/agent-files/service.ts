@@ -1,4 +1,13 @@
-import type { PrismaClient } from "@prisma/client";
+import type { ActiveProjectAuthorization } from "../../lib/auth/authorization.js";
+import { FilePublication } from "./publication.js";
+import { proposalEvidenceText } from "../changes/approval-wording.js";
+import { approvalSections, redactText, sourceExcerpt } from "./projection.js";
+import { readDashboardEvidence } from "../../lib/retrieval/dashboard-evidence.js";
+import type { Prisma, PrismaClient } from "@prisma/client";
+import { agentSourceRef } from "../../lib/retrieval/agent-lineage.js";
+import { authorizeLineage, sealLineage, readLineage, withoutLineage, unavailableEvidence, type Lineage, type LineageRef } from "../../lib/retrieval/lineage.js";
+import { hasRecordedApproval, canReadCommunicationMessage, readableCommunicationSelect, readableCommunicationWhere } from "../../lib/retrieval/source-access.js";
+import { eligibleAgentRows, requireAgentRow } from "../agent-context/replay.js";
 import { AppError } from "../../app/errors.js";
 import type { AppEnv } from "../../config/env.js";
 import { AuditService } from "../audit/service.js";
@@ -45,7 +54,27 @@ type ProjectionSource = {
   openTarget?: JsonRecord | null;
 };
 
+// Internal state must never be serialized by a status, diff or refresh endpoint.
+const sourceLineage = Symbol("source lineage");
+const rawVersion = Symbol("previous version");
+const previousNumber = Symbol("previous version number");
+const deliveredRows = Symbol("file delivery dependencies");
+
+// Hand MCP the same private inputs used to build this result, including
+// prior file versions compared with a preview. Symbols stay out of JSON.
+export function fileDeliveryEvidence(value: unknown): LineageRef[][] {
+  if (!value || typeof value !== "object") return [];
+  const file = value as { [sourceLineage]?: Lineage; [deliveredRows]?: LineageRef[] };
+  const projection = file[sourceLineage];
+  return [...(projection ? [projection.refs] : []), ...(file[deliveredRows] ?? []).map(ref => [ref])];
+}
+
+function comparedVersions(files: { [rawVersion]?: { id: string } }[]) {
+  return files.flatMap(file => file[rawVersion] ? [{ kind: "agent_file", id: file[rawVersion].id }] : []);
+}
+
 type Projection = {
+  lineage: Lineage;
   project: { id: string; orgId: string; name: string; description: string | null };
   branchProfile: AgentMarkdownBranchProfileApi;
   generatedAt: Date;
@@ -59,6 +88,7 @@ type Projection = {
   responsibilities: any[];
   manualContext: any[];
   communications: any[];
+  excludedProviders: number;
   contextPacks: any[];
   agentRuns: any[];
   qualityReviews: any[];
@@ -96,28 +126,68 @@ const CRITICAL_QUALITY_LABELS = new Set(["unsafe_or_blocked", "needs_improvement
 const CRITICAL_DRIFT_SEVERITIES = new Set(["critical", "high"]);
 const SECRET_VALUE_PATTERN =
   /\b(sk-[A-Za-z0-9_-]{12,}|xox[abprs]-[A-Za-z0-9-]{12,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|mcp_[A-Za-z0-9_-]{20,}|Bearer\s+[A-Za-z0-9._~+/=-]{20,}|(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|FIREFLIES_API_KEY|JWT_ACCESS_SECRET|JWT_REFRESH_SECRET|CLIENT_SHARE_TOKEN_SECRET|DATABASE_URL)\s*=|-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----)/i;
-const SECRET_VALUE_REDACTION_PATTERN =
-  /\b(sk-[A-Za-z0-9_-]{12,}|xox[abprs]-[A-Za-z0-9-]{12,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|mcp_[A-Za-z0-9_-]{20,}|Bearer\s+[A-Za-z0-9._~+/=-]{20,}|(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|FIREFLIES_API_KEY|JWT_ACCESS_SECRET|JWT_REFRESH_SECRET|CLIENT_SHARE_TOKEN_SECRET|DATABASE_URL)\s*=|-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----)/gi;
 
 export class AgentFilesService {
+  private readonly prisma: Prisma.TransactionClient;
+
   constructor(
-    private readonly prisma: PrismaClient,
+    private readonly root: PrismaClient,
     private readonly env: AppEnv,
     private readonly projectService: ProjectService,
-    private readonly auditService: AuditService
-  ) {}
+    private readonly auditService: AuditService,
+    private readonly publication?: FilePublication,
+    private readonly asOf?: Date
+  ) {
+    this.prisma = publication?.tx ?? root;
+  }
+
+  // Fix the presentation clock across a read-only retry. It contributes to
+  // Markdown bytes, content hashes, manifests and the generated README.
+  at(when: Date) {
+    return new AgentFilesService(this.root, this.env, this.projectService, this.auditService, undefined, when);
+  }
+
+  private async publish<T>(projectId: string, actorUserId: string, grant: ActiveProjectAuthorization | undefined,
+    work: (writer: AgentFilesService) => Promise<T>, authorize?: (tx: Prisma.TransactionClient) => Promise<void>) {
+    const member = await this.projectService.ensureProjectAccess(projectId, actorUserId);
+    if (!member.isActive || member.projectRole === "client" || member.projectId !== projectId || member.userId !== actorUserId ||
+        grant && (!grant.isActive || grant.id !== member.id || grant.projectId !== projectId || grant.userId !== actorUserId ||
+          grant.projectRole !== member.projectRole || grant.canApproveTruthChanges !== member.canApproveTruthChanges)) {
+      throw unavailableEvidence();
+    }
+    const initial: ActiveProjectAuthorization = grant ?? {
+      id: member.id, projectId, userId: actorUserId, isActive: true, projectRole: member.projectRole,
+      canApproveTruthChanges: member.canApproveTruthChanges
+    };
+    return this.root.$transaction(async tx => {
+      const scope = new FilePublication(tx, member.project.orgId, initial);
+      await scope.begin();
+      const writer = new AgentFilesService(this.root, this.env, this.projectService, this.auditService, scope, new Date());
+      const result = await work(writer);
+      await authorize?.(tx);
+      await scope.finish(writer.allowedProviders());
+      return result;
+    }, { isolationLevel: "ReadCommitted", timeout: 15_000 });
+  }
 
   async listFileSets(projectId: string, actorUserId: string, query: ListAgentFileSetsQuery) {
     await this.ensureAccess(projectId, actorUserId);
     const rows = await (this.prisma as any).agentMarkdownFileSet.findMany({
-      where: { projectId, ...(query.includeArchived ? {} : { archivedAt: null, status: "active" }) },
+      where: { projectId, redactionMode: "internal", visibility: "internal", ...(query.includeArchived ? {} : { archivedAt: null, status: "active" }) },
       include: { files: { orderBy: { generationOrder: "asc" } } },
       orderBy: { updatedAt: "desc" }
     });
     return { items: rows.map((row: any) => this.toFileSetDto(row)), meta: { totalCount: rows.length } };
   }
 
-  async createDefaultFileSet(projectId: string, actorUserId: string, input: CreateAgentFileSetInput = {}) {
+  async createDefaultFileSet(projectId: string, actorUserId: string, input: CreateAgentFileSetInput = {},
+    grant?: ActiveProjectAuthorization) {
+    return this.publish(projectId, actorUserId, grant, writer =>
+      writer.writeCreateDefaultFileSet(projectId, actorUserId, input));
+  }
+
+  private async writeCreateDefaultFileSet(projectId: string, actorUserId: string, input: CreateAgentFileSetInput = {}) {
+    this.assertInternalMode(input.redactionMode ?? "internal");
     const member = await this.ensureAccess(projectId, actorUserId);
     const project = await this.loadProject(projectId);
     const branchProfile = this.resolveBranchProfile(input.branchProfile);
@@ -156,7 +226,7 @@ export class AgentFilesService {
         updatedByUserId: actorUserId
       }))
     });
-    const created = await this.loadFileSet(projectId, fileSet.id);
+    const created = await this.loadFileSet(projectId, fileSet.id, actorUserId);
     await this.audit(project.orgId, projectId, actorUserId, "agent_file_set.created", fileSet.id, {
       branchProfile,
       fileCount: DEFAULT_AGENT_MARKDOWN_FILES.length,
@@ -165,49 +235,101 @@ export class AgentFilesService {
     return this.toFileSetDto(created);
   }
 
-  async getOrCreateDefault(projectId: string, actorUserId: string, input: CreateAgentFileSetInput = {}) {
+  async getOrCreateDefault(projectId: string, actorUserId: string, input: CreateAgentFileSetInput = {},
+    grant?: ActiveProjectAuthorization) {
+    return this.publish(projectId, actorUserId, grant, writer =>
+      writer.obtainDefault(projectId, actorUserId, input));
+  }
+
+  private async obtainDefault(projectId: string, actorUserId: string, input: CreateAgentFileSetInput = {}) {
+    const existing = await this.findDefault(projectId, actorUserId, input);
+    if (existing) {
+      await this.publication!.lockSet(existing.id);
+      return this.getFileSet(projectId, existing.id, actorUserId);
+    }
+    return this.writeCreateDefaultFileSet(projectId, actorUserId, input);
+  }
+
+  async findDefault(projectId: string, actorUserId: string, input: CreateAgentFileSetInput = {}) {
     await this.ensureAccess(projectId, actorUserId);
     const branchProfile = this.resolveBranchProfile(input.branchProfile);
+    this.assertInternalMode(input.redactionMode ?? "internal");
     const existing = await (this.prisma as any).agentMarkdownFileSet.findFirst({
       where: {
         projectId,
         branchProfile: toDbBranchProfile(branchProfile),
+        visibility: "internal",
         status: "active",
         archivedAt: null
       },
-      include: { files: { orderBy: { generationOrder: "asc" } } },
-      orderBy: { createdAt: "desc" }
+      include: { files: { where: { archivedAt: null }, orderBy: { generationOrder: "asc" } } },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }]
     });
-    return existing ? this.toFileSetDto(existing) : this.createDefaultFileSet(projectId, actorUserId, input);
+    return existing ? this.toFileSetDto(existing) : null;
   }
 
   async getFileSet(projectId: string, fileSetId: string, actorUserId: string) {
     await this.ensureAccess(projectId, actorUserId);
-    return this.toFileSetDto(await this.loadFileSet(projectId, fileSetId));
+    return this.toFileSetDto(await this.loadFileSet(projectId, fileSetId, actorUserId));
   }
 
-  async previewFileSet(projectId: string, fileSetId: string, actorUserId: string, input: PreviewAgentFileSetInput = { includeContent: true }) {
+  async previewDefault(projectId: string, actorUserId: string, input: PreviewAgentFileSetInput,
+    grant?: ActiveProjectAuthorization) {
+    return this.publish(projectId, actorUserId, grant, async writer => {
+      const branchProfile = writer.resolveBranchProfile(input.branchProfile);
+      const existing = await writer.findDefault(projectId, actorUserId, { branchProfile });
+      if (existing) return writer.writePreviewFileSet(projectId, existing.id, actorUserId, input);
+      const preview = await writer.buildFiles({
+        id: null, projectId, branchProfile: toDbBranchProfile(branchProfile), targetBranch: defaultTargetBranch(branchProfile),
+        repoName: null, repoOwner: null, files: DEFAULT_AGENT_MARKDOWN_FILES.map(file => ({ ...file, id: null }))
+      }, actorUserId, branchProfile);
+      return exportResult(preview, input.includeContent);
+    });
+  }
+
+  async generateDefault(projectId: string, actorUserId: string, input: PreviewAgentFileSetInput,
+    grant?: ActiveProjectAuthorization) {
+    return this.publish(projectId, actorUserId, grant, async writer => {
+      const set = await writer.obtainDefault(projectId, actorUserId, { branchProfile: input.branchProfile });
+      return writer.writeGenerateFileSet(projectId, set.id, actorUserId, input);
+    });
+  }
+
+  async previewFileSet(projectId: string, fileSetId: string, actorUserId: string, input: PreviewAgentFileSetInput = { includeContent: true },
+    grant?: ActiveProjectAuthorization) {
+    return this.publish(projectId, actorUserId, grant, writer =>
+      writer.writePreviewFileSet(projectId, fileSetId, actorUserId, input));
+  }
+
+  private async writePreviewFileSet(projectId: string, fileSetId: string, actorUserId: string, input: PreviewAgentFileSetInput = { includeContent: true }) {
     await this.ensureAccess(projectId, actorUserId);
     const project = await this.loadProject(projectId);
-    const fileSet = await this.loadFileSet(projectId, fileSetId);
-    const result = await this.buildFiles(fileSet, input.branchProfile);
+    const fileSet = await this.loadFileSet(projectId, fileSetId, actorUserId);
+    const result = await this.buildFiles(fileSet, actorUserId, input.branchProfile);
     await this.auditSecretRedactionIfNeeded(project.orgId, projectId, actorUserId, fileSet.id, "preview", result);
     await (this.prisma as any).agentMarkdownSyncRun.create({
-      data: this.syncRunData(project, fileSet.id, actorUserId, "preview", result)
+      data: await this.syncRunData(project, fileSet, actorUserId, "preview", result)
     });
     await this.audit(project.orgId, projectId, actorUserId, "agent_file.previewed", fileSet.id, {
       branchProfile: result.branchProfile,
       fileCount: result.files.length,
       warningCount: result.warnings.length
     });
-    return result;
+    await this.checkProjection(projectId, actorUserId, result);
+    return exportResult(result, input.includeContent);
   }
 
-  async generateFileSet(projectId: string, fileSetId: string, actorUserId: string, input: PreviewAgentFileSetInput = { includeContent: true }) {
+  async generateFileSet(projectId: string, fileSetId: string, actorUserId: string, input: PreviewAgentFileSetInput = { includeContent: true },
+    grant?: ActiveProjectAuthorization) {
+    return this.publish(projectId, actorUserId, grant, writer =>
+      writer.writeGenerateFileSet(projectId, fileSetId, actorUserId, input));
+  }
+
+  private async writeGenerateFileSet(projectId: string, fileSetId: string, actorUserId: string, input: PreviewAgentFileSetInput = { includeContent: true }) {
     await this.ensureAccess(projectId, actorUserId);
     const project = await this.loadProject(projectId);
-    const fileSet = await this.loadFileSet(projectId, fileSetId);
-    const result = await this.buildFiles(fileSet, input.branchProfile);
+    const fileSet = await this.loadFileSet(projectId, fileSetId, actorUserId);
+    const result = await this.buildFiles(fileSet, actorUserId, input.branchProfile);
     await this.auditSecretRedactionIfNeeded(project.orgId, projectId, actorUserId, fileSet.id, "generate", result);
     const generatedAt = new Date();
     const persistedFiles = [];
@@ -232,7 +354,7 @@ export class AgentFilesService {
           contextPackIdsJson: result.contextPackIds,
           agentRunCutoffAt: result.agentRunCutoffAt,
           reviewCutoffAt: result.reviewCutoffAt,
-          sourceRefsJson: file.sourceRefs,
+          sourceRefsJson: { sources: file.sourceRefs, __lineage: result[sourceLineage] },
           citationsJson: file.citations,
           openTargetsJson: file.openTargets,
           limitationsJson: file.limitations,
@@ -243,7 +365,7 @@ export class AgentFilesService {
           generatedAt
         }
       });
-      await this.safeUpdateFileStatus(file.fileId, "current");
+      await this.updateFileStatus(file.fileId, "current");
       persistedFiles.push({ ...file, latestVersion: this.toVersionDto(version, false) });
       await this.audit(project.orgId, projectId, actorUserId, "agent_file.version_created", file.fileId, {
         fileSetId,
@@ -259,7 +381,7 @@ export class AgentFilesService {
       });
     }
     const syncRun = await (this.prisma as any).agentMarkdownSyncRun.create({
-      data: this.syncRunData(project, fileSetId, actorUserId, "generate", { ...result, files: persistedFiles })
+      data: await this.syncRunData(project, fileSet, actorUserId, "generate", { ...result, files: persistedFiles })
     });
     await this.audit(project.orgId, projectId, actorUserId, "agent_file.generated", fileSetId, {
       branchProfile: result.branchProfile,
@@ -267,25 +389,19 @@ export class AgentFilesService {
       syncRunId: syncRun.id,
       noRepoWrite: true
     });
-    return { ...result, files: persistedFiles, syncRunId: syncRun.id, noRepoWrite: true };
+    await this.checkProjection(projectId, actorUserId, result);
+    return exportResult({ ...result, files: persistedFiles, syncRunId: syncRun.id, noRepoWrite: true }, input.includeContent);
   }
 
-  async getStaleness(projectId: string, fileSetId: string, actorUserId: string) {
+  async getStaleness(projectId: string, fileSetId: string, actorUserId: string, _options: { persist: false } = { persist: false }) {
     await this.ensureAccess(projectId, actorUserId);
-    const project = await this.loadProject(projectId);
-    const fileSet = await this.loadFileSet(projectId, fileSetId);
-    const state = await this.computeFileSetState(fileSet);
-    for (const file of state.files) {
-      await this.safeUpdateFileStatus(file.fileId, file.stale ? "stale" : "current");
-      if (file.stale) {
-        await this.audit(project.orgId, projectId, actorUserId, "agent_file.marked_stale", file.fileId, {
-          fileSetId,
-          filePath: file.filePath,
-          reasons: file.staleReasons.map((reason: StaleReason) => ({ domain: reason.domain, severity: reason.severity }))
-        });
-      }
-    }
+    const fileSet = await this.loadFileSet(projectId, fileSetId, actorUserId);
+    const state = await this.computeFileSetState(fileSet, actorUserId);
+    await this.checkProjection(projectId, actorUserId, state.current,
+      state.files.flatMap((file: any) => file[rawVersion] ? [file[rawVersion]] : []));
     return {
+      [sourceLineage]: state.current[sourceLineage],
+      [deliveredRows]: comparedVersions(state.files),
       projectId,
       fileSetId,
       targetBranch: fileSet.targetBranch,
@@ -299,11 +415,25 @@ export class AgentFilesService {
     };
   }
 
-  async refreshFileSet(projectId: string, fileSetId: string, actorUserId: string, input: RefreshAgentFileSetInput = { staleOnly: false }) {
+  async refreshDefaultForMcp(projectId: string, actorUserId: string, authorize: (tx: Prisma.TransactionClient) => Promise<void>,
+    grant?: ActiveProjectAuthorization) {
+    return this.publish(projectId, actorUserId, grant, async writer => {
+      const fileSet = await writer.obtainDefault(projectId, actorUserId);
+      return writer.writeRefreshFileSet(projectId, fileSet.id, actorUserId, { staleOnly: true });
+    }, authorize);
+  }
+
+  async refreshFileSet(projectId: string, fileSetId: string, actorUserId: string, input: RefreshAgentFileSetInput = { staleOnly: false },
+    grant?: ActiveProjectAuthorization) {
+    return this.publish(projectId, actorUserId, grant, writer =>
+      writer.writeRefreshFileSet(projectId, fileSetId, actorUserId, input));
+  }
+
+  private async writeRefreshFileSet(projectId: string, fileSetId: string, actorUserId: string, input: RefreshAgentFileSetInput = { staleOnly: false }) {
     await this.ensureAccess(projectId, actorUserId);
     const project = await this.loadProject(projectId);
-    const fileSet = await this.loadFileSet(projectId, fileSetId);
-    const state = await this.computeFileSetState(fileSet, input.branchProfile);
+    const fileSet = await this.loadFileSet(projectId, fileSetId, actorUserId);
+    const state = await this.computeFileSetState(fileSet, actorUserId, input.branchProfile);
     const selected = new Set(input.fileIds ?? []);
     const generatedAt = new Date();
     const changedFiles: any[] = [];
@@ -322,16 +452,16 @@ export class AgentFilesService {
       }
       const next = state.current.files.find((item: any) => item.fileId === file.fileId);
       if (!next) continue;
-      const latest = file.latestVersionRaw;
+      const latest = file[rawVersion];
       if (latest?.contentHash === next.contentHash) {
-        await this.safeUpdateFileStatus(file.fileId, "current");
+        await this.updateFileStatus(file.fileId, "current");
         unchangedFiles.push(file);
         continue;
       }
       const version = await (this.prisma as any).agentMarkdownFileVersion.create({
-        data: this.versionData(project, fileSetId, file.fileId, actorUserId, state.current, next, generatedAt, Number(latest?.versionNumber ?? 0) + 1)
+        data: this.versionData(project, fileSetId, file.fileId, actorUserId, state.current, next, generatedAt, Number(latest?.versionNumber ?? file[previousNumber] ?? 0) + 1)
       });
-      await this.safeUpdateFileStatus(file.fileId, "current");
+      await this.updateFileStatus(file.fileId, "current");
       const persisted = { ...next, latestVersion: this.toVersionDto(version, false) };
       changedFiles.push(persisted);
       await this.audit(project.orgId, projectId, actorUserId, "agent_file.version_created", file.fileId, {
@@ -351,7 +481,7 @@ export class AgentFilesService {
     }
 
     const syncRun = await (this.prisma as any).agentMarkdownSyncRun.create({
-      data: this.syncRunData(project, fileSetId, actorUserId, "refresh", {
+      data: await this.syncRunData(project, fileSet, actorUserId, "refresh", {
         ...state.current,
         files: changedFiles,
         warnings: [...state.current.warnings, ...conflictedFiles.map((file: any) => `Manual conflict blocked refresh for ${file.filePath}.`)]
@@ -366,8 +496,12 @@ export class AgentFilesService {
       syncRunId: syncRun.id,
       noRepoWrite: true
     });
+    await this.checkProjection(projectId, actorUserId, state.current,
+      [...unchangedFiles, ...conflictedFiles].flatMap(file => file[rawVersion] ? [file[rawVersion]] : []));
     return {
       ...state.current,
+      [deliveredRows]: [...comparedVersions([...unchangedFiles, ...conflictedFiles]),
+        ...changedFiles.map(file => ({ kind: "agent_file", id: file.latestVersion.id }))],
       files: state.files.map((file: any) => changedFiles.find((changed: any) => changed.fileId === file.fileId) ?? file),
       changedFiles,
       unchangedFiles,
@@ -379,32 +513,25 @@ export class AgentFilesService {
 
   async getDiff(projectId: string, fileSetId: string, actorUserId: string) {
     await this.ensureAccess(projectId, actorUserId);
-    const project = await this.loadProject(projectId);
-    const fileSet = await this.loadFileSet(projectId, fileSetId);
-    const state = await this.computeFileSetState(fileSet);
+    const fileSet = await this.loadFileSet(projectId, fileSetId, actorUserId);
+    const state = await this.computeFileSetState(fileSet, actorUserId);
     const files = state.files.map((file: any) => {
       const next = state.current.files.find((item: any) => item.fileId === file.fileId);
-      const action = file.status === "manual_conflict" ? "conflict" : !file.latestVersionRaw ? "create" : file.stale ? "update" : "unchanged";
+      const action = file.status === "manual_conflict" ? "conflict" : !file[rawVersion] ? "create" : file.stale ? "update" : "unchanged";
       return {
         fileId: file.fileId,
         filePath: file.filePath,
         action,
         stale: file.stale,
         conflictStatus: file.status === "manual_conflict" ? "manual_conflict" : null,
-        summary: next ? diffSummary(file.latestVersionRaw?.contentMarkdown, next.contentMarkdown) : null,
+        summary: next ? diffSummary(file[rawVersion]?.contentMarkdown, next.contentMarkdown) : null,
         staleReasons: file.staleReasons,
         warnings: file.warnings,
         limitations: file.limitations
       };
     });
-    await (this.prisma as any).agentMarkdownSyncRun.create({
-      data: this.syncRunData(project, fileSetId, actorUserId, "diff", { ...state.current, files })
-    });
-    await this.audit(project.orgId, projectId, actorUserId, "agent_file.diff_generated", fileSetId, {
-      branchProfile: state.current.branchProfile,
-      fileCount: files.length,
-      noRepoWrite: true
-    });
+    await this.checkProjection(projectId, actorUserId, state.current,
+      state.files.flatMap((file: any) => file[rawVersion] ? [file[rawVersion]] : []));
     return {
       projectId,
       fileSetId,
@@ -425,31 +552,24 @@ export class AgentFilesService {
     };
   }
 
-  async getManifest(projectId: string, fileSetId: string, actorUserId: string) {
+  async getManifest(projectId: string, fileSetId: string, actorUserId: string, _options: { persist: false } = { persist: false }) {
     await this.ensureAccess(projectId, actorUserId);
-    const project = await this.loadProject(projectId);
-    const fileSet = await this.loadFileSet(projectId, fileSetId);
-    const state = await this.computeFileSetState(fileSet);
+    const fileSet = await this.loadFileSet(projectId, fileSetId, actorUserId);
+    const state = await this.computeFileSetState(fileSet, actorUserId);
     const manifest = this.buildManifestDto(fileSet, state);
-    await (this.prisma as any).agentMarkdownSyncRun.create({
-      data: this.syncRunData(project, fileSetId, actorUserId, "manifest", { ...state.current, files: manifest.files })
-    });
-    await this.audit(project.orgId, projectId, actorUserId, "agent_file.manifest_generated", fileSetId, {
-      branchProfile: state.current.branchProfile,
-      fileCount: manifest.files.length
-    });
-    return manifest;
+    await this.checkProjection(projectId, actorUserId, state.current,
+      state.files.flatMap((file: any) => file[rawVersion] ? [file[rawVersion]] : []));
+    return { ...manifest, [sourceLineage]: state.current[sourceLineage], [deliveredRows]: comparedVersions(state.files) };
   }
 
   async downloadBundle(projectId: string, fileSetId: string, actorUserId: string) {
     await this.ensureAccess(projectId, actorUserId);
-    const project = await this.loadProject(projectId);
-    const fileSet = await this.loadFileSet(projectId, fileSetId);
-    const state = await this.computeFileSetState(fileSet);
+    const fileSet = await this.loadFileSet(projectId, fileSetId, actorUserId);
+    const state = await this.computeFileSetState(fileSet, actorUserId);
     const manifest = this.buildManifestDto(fileSet, state);
-    const generatedAt = new Date().toISOString();
+    const generatedAt = (this.asOf ?? new Date()).toISOString();
     const markdownFiles = state.files.map((file: any) => {
-      const latest = file.latestVersionRaw;
+      const latest = file[rawVersion];
       const next = state.current.files.find((item: any) => item.fileId === file.fileId);
       const contentMarkdown = latest?.contentMarkdown ?? next?.contentMarkdown ?? "";
       return { path: file.filePath, contentMarkdown, contentHash: sha256(contentMarkdown) };
@@ -469,16 +589,7 @@ export class AgentFilesService {
       { path: "manifest.json", contentMarkdown: manifestContent, contentHash: sha256(manifestContent) },
       { path: "README_GENERATED_BY_ORCHESTRA.md", contentMarkdown: readmeContent, contentHash: sha256(readmeContent) }
     ];
-    const syncRun = await (this.prisma as any).agentMarkdownSyncRun.create({
-      data: this.syncRunData(project, fileSetId, actorUserId, "download", { ...state.current, files })
-    });
-    await this.audit(project.orgId, projectId, actorUserId, "agent_file.downloaded", fileSetId, {
-      branchProfile: state.current.branchProfile,
-      fileCount: files.length,
-      syncRunId: syncRun.id,
-      noGitHubWrite: true,
-      noRepoWrite: true
-    });
+    await this.checkProjection(projectId, actorUserId, state.current, state.files.flatMap((file: any) => file[rawVersion] ? [file[rawVersion]] : []));
     return {
       projectId,
       fileSetId,
@@ -488,7 +599,7 @@ export class AgentFilesService {
       generatedAt,
       files,
       manifest,
-      syncRunId: syncRun.id,
+      syncRunId: null,
       noRepoWrite: true,
       noGitHubWrite: true
     };
@@ -502,16 +613,25 @@ export class AgentFilesService {
       orderBy: { versionNumber: "desc" }
     });
     if (!version) throw new AppError(404, "Generated file version not found", "agent_file_version_not_found");
-    const project = await this.loadProject(projectId);
-    await this.audit(project.orgId, projectId, actorUserId, "agent_file.latest_fetched", fileId, { fileSetId, filePath: file.filePath });
-    return { ...file, latestVersion: this.toVersionDto(version, true), zones: parseAgentFileZones(version.contentMarkdown), noRepoWrite: true };
+    if (file.latestVersion?.id !== version.id) throw unavailableEvidence();
+    await requireAgentRow(this.prisma, projectId, actorUserId, "agent_file", version.id, this.allowedProviders());
+    return { ...file, latestVersion: this.toVersionDto(version, true), zones: parseAgentFileZones(version.contentMarkdown),
+      [deliveredRows]: [{ kind: "agent_file", id: version.id }], noRepoWrite: true };
   }
 
-  async reportConflict(projectId: string, fileSetId: string, actorUserId: string, input: ReportAgentFileConflictInput) {
+  async reportConflict(projectId: string, fileSetId: string, actorUserId: string, input: ReportAgentFileConflictInput,
+    grant?: ActiveProjectAuthorization) {
+    return this.publish(projectId, actorUserId, grant, writer =>
+      writer.writeReportConflict(projectId, fileSetId, actorUserId, input));
+  }
+
+  private async writeReportConflict(projectId: string, fileSetId: string, actorUserId: string, input: ReportAgentFileConflictInput) {
     await this.ensureAccess(projectId, actorUserId);
     const project = await this.loadProject(projectId);
     const file = await this.getFile(projectId, fileSetId, input.fileId, actorUserId);
-    await this.safeUpdateFileStatus(input.fileId, "manual_conflict");
+    const fileSet = await this.loadFileSet(projectId, fileSetId, actorUserId);
+    const __lineage = await this.fileEvidence(fileSet, actorUserId, [], true);
+    await this.updateFileStatus(input.fileId, "manual_conflict");
     const conflictSummary = input.conflictSummary ? redactText(input.conflictSummary) : input.conflictSummary;
     const conflictSummaryRedacted = conflictSummary !== input.conflictSummary;
     const syncRun = await (this.prisma as any).agentMarkdownSyncRun.create({
@@ -522,7 +642,7 @@ export class AgentFilesService {
         mode: "local_cli",
         status: "completed_with_warnings",
         summaryJson: {
-          fileId: input.fileId,
+          __lineage, fileId: input.fileId,
           filePath: file.filePath,
           conflictType: input.conflictType,
           markerStatus: input.markerStatus,
@@ -556,10 +676,17 @@ export class AgentFilesService {
     return { fileId: input.fileId, fileSetId, status: "manual_conflict", syncRunId: syncRun.id };
   }
 
-  async createSyncRun(projectId: string, fileSetId: string, actorUserId: string, input: SyncRunCreateInput) {
+  async createSyncRun(projectId: string, fileSetId: string, actorUserId: string, input: SyncRunCreateInput,
+    grant?: ActiveProjectAuthorization) {
+    return this.publish(projectId, actorUserId, grant, writer =>
+      writer.writeCreateSyncRun(projectId, fileSetId, actorUserId, input));
+  }
+
+  private async writeCreateSyncRun(projectId: string, fileSetId: string, actorUserId: string, input: SyncRunCreateInput) {
     await this.ensureAccess(projectId, actorUserId);
     const project = await this.loadProject(projectId);
-    await this.loadFileSet(projectId, fileSetId);
+    const fileSet = await this.loadFileSet(projectId, fileSetId, actorUserId);
+    const __lineage = await this.fileEvidence(fileSet, actorUserId, [], true);
     const summaryJson = redactJsonValue(input.summary ?? {});
     const changedFilesJson = redactJsonValue(input.changedFiles ?? []);
     const metadataRedacted = JSON.stringify(summaryJson) !== JSON.stringify(input.summary ?? {}) || JSON.stringify(changedFilesJson) !== JSON.stringify(input.changedFiles ?? []);
@@ -570,9 +697,9 @@ export class AgentFilesService {
         fileSetId,
         mode: input.mode,
         status: input.status ?? "running",
-        summaryJson,
+        summaryJson: { ...(summaryJson as JsonRecord), __lineage },
         changedFilesJson,
-        warningsJson: input.warnings ?? [],
+        warningsJson: redactJsonValue(input.warnings ?? []),
         limitationsJson: ["Sync runs are operational metadata, not Product Brain truth."],
         createdByUserId: actorUserId,
         startedAt: new Date(),
@@ -591,43 +718,59 @@ export class AgentFilesService {
         metadataFields: ["summary", "changedFiles"]
       });
     }
+    await requireAgentRow(this.prisma, projectId, actorUserId, "agent_sync", syncRun.id, this.allowedProviders());
     return this.toSyncRunDto(syncRun);
   }
 
   async listSyncRuns(projectId: string, fileSetId: string, actorUserId: string) {
     await this.ensureAccess(projectId, actorUserId);
-    await this.loadFileSet(projectId, fileSetId);
+    const fileSet = await this.loadFileSet(projectId, fileSetId, actorUserId);
     const rows = await (this.prisma as any).agentMarkdownSyncRun.findMany({
       where: { projectId, fileSetId },
       orderBy: { createdAt: "desc" },
       take: 50
     });
-    return { items: rows.map((row: any) => this.toSyncRunDto(row)), meta: { totalCount: rows.length } };
+    const visible = await eligibleAgentRows(this.prisma, projectId, actorUserId, "agent_sync", rows, this.allowedProviders(fileSet.branchProfile));
+    return { items: visible.map(row => this.toSyncRunDto(row)), meta: { totalCount: visible.length } };
   }
 
   async getSyncRun(projectId: string, fileSetId: string, syncRunId: string, actorUserId: string) {
     await this.ensureAccess(projectId, actorUserId);
+    const profile = await this.requireInternalSet(projectId, fileSetId);
     const row = await (this.prisma as any).agentMarkdownSyncRun.findFirst({ where: { id: syncRunId, projectId, fileSetId } });
     if (!row) throw new AppError(404, "Agent file sync run not found", "agent_file_sync_run_not_found");
+    await requireAgentRow(this.prisma, projectId, actorUserId, "agent_sync", row.id, this.allowedProviders(profile));
     return this.toSyncRunDto(row);
   }
 
-  async updateSyncRun(projectId: string, fileSetId: string, syncRunId: string, actorUserId: string, input: SyncRunUpdateInput) {
+  async updateSyncRun(projectId: string, fileSetId: string, syncRunId: string, actorUserId: string, input: SyncRunUpdateInput,
+    grant?: ActiveProjectAuthorization) {
+    return this.publish(projectId, actorUserId, grant, writer =>
+      writer.writeUpdateSyncRun(projectId, fileSetId, syncRunId, actorUserId, input));
+  }
+
+  private async writeUpdateSyncRun(projectId: string, fileSetId: string, syncRunId: string, actorUserId: string, input: SyncRunUpdateInput) {
     await this.ensureAccess(projectId, actorUserId);
     const project = await this.loadProject(projectId);
-    await this.getSyncRun(projectId, fileSetId, syncRunId, actorUserId);
+    const prior = await this.prisma.agentMarkdownSyncRun.findFirst({ where: { id: syncRunId, projectId, fileSetId } });
+    const inherited = readLineage(prior?.summaryJson);
+    if (!prior || !inherited?.length || prior.createdByUserId !== actorUserId ||
+        !["local_cli", "download"].includes(prior.mode)) throw unavailableEvidence();
+    await requireAgentRow(this.prisma, projectId, actorUserId, "agent_sync", prior.id, this.allowedProviders());
+    const fileSet = await this.loadFileSet(projectId, fileSetId, actorUserId);
+    const __lineage = await this.fileEvidence(fileSet, actorUserId, inherited, true);
     const summaryJson = input.summary === undefined ? undefined : redactJsonValue(input.summary);
     const changedFilesJson = input.changedFiles === undefined ? undefined : redactJsonValue(input.changedFiles);
     const metadataRedacted =
       (input.summary !== undefined && JSON.stringify(summaryJson) !== JSON.stringify(input.summary)) ||
       (input.changedFiles !== undefined && JSON.stringify(changedFilesJson) !== JSON.stringify(input.changedFiles));
     const updated = await (this.prisma as any).agentMarkdownSyncRun.update({
-      where: { id: syncRunId },
+      where: { id: syncRunId, projectId, fileSetId, summaryJson: { equals: prior.summaryJson } },
       data: {
         status: input.status,
-        summaryJson,
+        summaryJson: { ...((summaryJson ?? prior.summaryJson) as JsonRecord), __lineage },
         changedFilesJson,
-        warningsJson: input.warnings ?? undefined,
+        warningsJson: input.warnings && redactJsonValue(input.warnings),
         finishedAt: input.status === "running" ? null : new Date()
       }
     });
@@ -641,35 +784,39 @@ export class AgentFilesService {
         metadataFields: ["summary", "changedFiles"]
       });
     }
+    await requireAgentRow(this.prisma, projectId, actorUserId, "agent_sync", updated.id, this.allowedProviders());
     return this.toSyncRunDto(updated);
   }
 
   async getGithubReadiness(projectId: string, fileSetId: string, actorUserId: string) {
     await this.ensureAccess(projectId, actorUserId);
     const project = await this.loadProject(projectId);
-    const fileSet = await this.loadFileSet(projectId, fileSetId);
+    const fileSet = await this.loadFileSet(projectId, fileSetId, actorUserId);
     const quality = await this.buildQualityReport(project, fileSet, actorUserId, { persist: false });
     const drift = await this.buildDriftReport(project, fileSet, actorUserId, { persist: false });
     const readiness = this.evaluateGithubReadiness(fileSet, quality, drift);
-    await this.audit(project.orgId, projectId, actorUserId, readiness.ready ? "agent_file.github_sync_requested" : "agent_file.github_sync_denied", fileSetId, {
-      mode: "github_pr_readiness",
-      branchProfile: toApiBranchProfile(fileSet.branchProfile),
-      result: readiness.ready ? "ready" : "blocked",
-      blockers: readiness.blockers,
-      noAutoMerge: true,
-      noCodeFileWrite: true
-    });
-    return readiness;
+    const evidence = await this.fileEvidence(fileSet, actorUserId, [...quality[sourceLineage].refs, ...drift[sourceLineage].refs]);
+    return { ...readiness, [sourceLineage]: evidence };
   }
 
-  async syncGithubPr(projectId: string, fileSetId: string, actorUserId: string, input: GithubPrSyncInput = { dryRun: true, force: false }) {
+  async syncGithubPr(projectId: string, fileSetId: string, actorUserId: string, input: GithubPrSyncInput = { dryRun: true, force: false },
+    grant?: ActiveProjectAuthorization) {
+    return this.publish(projectId, actorUserId, grant, writer =>
+      writer.writeSyncGithubPr(projectId, fileSetId, actorUserId, input));
+  }
+
+  private async writeSyncGithubPr(projectId: string, fileSetId: string, actorUserId: string, input: GithubPrSyncInput = { dryRun: true, force: false }) {
     await this.ensureAccess(projectId, actorUserId);
     const project = await this.loadProject(projectId);
-    const fileSet = await this.loadFileSet(projectId, fileSetId);
+    const fileSet = await this.loadFileSet(projectId, fileSetId, actorUserId);
     const quality = await this.buildQualityReport(project, fileSet, actorUserId, { persist: false });
     const drift = await this.buildDriftReport(project, fileSet, actorUserId, { persist: false });
     const readiness = this.evaluateGithubReadiness(fileSet, quality, drift, input);
-    const manifest = this.buildManifestDto(fileSet, await this.computeFileSetState(fileSet));
+    const state = await this.computeFileSetState(fileSet, actorUserId);
+    const manifest = this.buildManifestDto(fileSet, state);
+    const __lineage = await this.fileEvidence(fileSet, actorUserId, [
+      ...quality[sourceLineage].refs, ...drift[sourceLineage].refs, ...state.current[sourceLineage].refs
+    ]);
     const files = this.githubPrFiles(fileSet, manifest, input.selectedFileIds);
     let prTitle = input.title ?? defaultGithubPrTitle(fileSet);
     let prBody = input.body ?? this.buildGithubPrBody(fileSet, quality, drift, files, readiness);
@@ -708,7 +855,7 @@ export class AgentFilesService {
         fileSetId,
         mode: "github_pr",
         status,
-        summaryJson: summary,
+        summaryJson: { ...summary, __lineage },
         changedFilesJson: files.map((file: any) => ({ filePath: file.filePath, contentHash: file.contentHash, allowed: true })),
         warningsJson: readiness.warnings,
         limitationsJson: [
@@ -751,6 +898,7 @@ export class AgentFilesService {
         githubWriteAttempted: false
       }
     );
+    await this.checkProjection(projectId, actorUserId, { [sourceLineage]: __lineage });
     return {
       projectId,
       fileSetId,
@@ -780,75 +928,91 @@ export class AgentFilesService {
 
   async getQualityReport(projectId: string, fileSetId: string, actorUserId: string) {
     await this.ensureAccess(projectId, actorUserId);
-    const fileSet = await this.loadFileSet(projectId, fileSetId);
-    const latest = await (this.prisma as any).agentMarkdownFileQualityReport?.findFirst?.({
-      where: { projectId, fileSetId },
-      orderBy: { createdAt: "desc" }
-    });
-    if (latest) return this.toQualityReportDto(latest);
+    const fileSet = await this.loadFileSet(projectId, fileSetId, actorUserId);
+    // Recompute against the caller's currently visible versions and sources.
     const project = await this.loadProject(projectId);
-    return this.buildQualityReport(project, fileSet, actorUserId, { persist: true });
+    return this.buildQualityReport(project, fileSet, actorUserId, { persist: false });
   }
 
-  async refreshQualityReport(projectId: string, fileSetId: string, actorUserId: string, _input: RefreshQualityReportInput = { includeEvidence: false }) {
+  async refreshQualityReport(projectId: string, fileSetId: string, actorUserId: string, _input: RefreshQualityReportInput = { includeEvidence: false },
+    grant?: ActiveProjectAuthorization) {
+    return this.publish(projectId, actorUserId, grant, writer =>
+      writer.writeRefreshQualityReport(projectId, fileSetId, actorUserId, _input));
+  }
+
+  private async writeRefreshQualityReport(projectId: string, fileSetId: string, actorUserId: string, _input: RefreshQualityReportInput = { includeEvidence: false }) {
     await this.ensureAccess(projectId, actorUserId);
     const project = await this.loadProject(projectId);
-    const fileSet = await this.loadFileSet(projectId, fileSetId);
+    const fileSet = await this.loadFileSet(projectId, fileSetId, actorUserId);
     return this.buildQualityReport(project, fileSet, actorUserId, { persist: true });
   }
 
   async getDriftReport(projectId: string, fileSetId: string, actorUserId: string) {
     await this.ensureAccess(projectId, actorUserId);
-    const fileSet = await this.loadFileSet(projectId, fileSetId);
-    const latest = await (this.prisma as any).agentMarkdownFileDriftReport?.findFirst?.({
-      where: { projectId, fileSetId },
-      orderBy: { createdAt: "desc" }
-    });
-    if (latest) return this.toDriftReportDto(latest);
+    const fileSet = await this.loadFileSet(projectId, fileSetId, actorUserId);
+    // Recompute against the caller's currently visible versions and sources.
     const project = await this.loadProject(projectId);
+    return this.buildDriftReport(project, fileSet, actorUserId, { persist: false });
+  }
+
+  async refreshDriftReport(projectId: string, fileSetId: string, actorUserId: string, _input: RefreshDriftReportInput = { includeEvidence: false, includeLowConfidenceFindings: true },
+    grant?: ActiveProjectAuthorization) {
+    return this.publish(projectId, actorUserId, grant, writer =>
+      writer.writeRefreshDriftReport(projectId, fileSetId, actorUserId, _input));
+  }
+
+  private async writeRefreshDriftReport(projectId: string, fileSetId: string, actorUserId: string, _input: RefreshDriftReportInput = { includeEvidence: false, includeLowConfidenceFindings: true }) {
+    await this.ensureAccess(projectId, actorUserId);
+    const project = await this.loadProject(projectId);
+    const fileSet = await this.loadFileSet(projectId, fileSetId, actorUserId);
     return this.buildDriftReport(project, fileSet, actorUserId, { persist: true });
   }
 
-  async refreshDriftReport(projectId: string, fileSetId: string, actorUserId: string, _input: RefreshDriftReportInput = { includeEvidence: false, includeLowConfidenceFindings: true }) {
-    await this.ensureAccess(projectId, actorUserId);
-    const project = await this.loadProject(projectId);
-    const fileSet = await this.loadFileSet(projectId, fileSetId);
-    return this.buildDriftReport(project, fileSet, actorUserId, { persist: true });
+  async checkReleaseGate(projectId: string, fileSetId: string, actorUserId: string,
+    grant?: ActiveProjectAuthorization) {
+    return this.publish(projectId, actorUserId, grant, writer =>
+      writer.getReleaseGate(projectId, fileSetId, actorUserId));
   }
 
-  async checkReleaseGate(projectId: string, fileSetId: string, actorUserId: string) {
+  async getReleaseGate(projectId: string, fileSetId: string, actorUserId: string) {
     await this.ensureAccess(projectId, actorUserId);
     const project = await this.loadProject(projectId);
-    const fileSet = await this.loadFileSet(projectId, fileSetId);
+    const fileSet = await this.loadFileSet(projectId, fileSetId, actorUserId);
     const quality = await this.buildQualityReport(project, fileSet, actorUserId, { persist: false });
     const drift = await this.buildDriftReport(project, fileSet, actorUserId, { persist: false });
+    const __lineage = await this.fileEvidence(fileSet, actorUserId, [
+      ...quality[sourceLineage].refs, ...drift[sourceLineage].refs
+    ]);
     const status = this.releaseGateStatus(quality, drift);
     const blockers = [
       ...quality.findings.filter((finding: any) => finding.severity === "critical").map((finding: any) => finding.summary),
       ...drift.findings.filter((finding: any) => finding.severity === "critical").map((finding: any) => finding.summary)
     ];
     const warnings = [...quality.warnings, ...drift.warnings];
-    await (this.prisma as any).agentMarkdownSyncRun.create({
-      data: {
-        orgId: project.orgId,
-        projectId,
-        fileSetId,
+    if (this.publication) {
+      await (this.prisma as any).agentMarkdownSyncRun.create({
+        data: {
+          orgId: project.orgId,
+          projectId,
+          fileSetId,
+          mode: "release_gate",
+          status: status === "fail" ? "failed" : warnings.length ? "completed_with_warnings" : "completed",
+          summaryJson: { __lineage, status, blockerCount: blockers.length, noTruthMutation: true, noCodeFileWrite: true, noAutoMerge: true },
+          changedFilesJson: [],
+          warningsJson: warnings,
+          limitationsJson: ["Release gates are operational checks and do not mutate Product Brain or Live Doc truth."],
+          createdByUserId: actorUserId,
+          startedAt: new Date(),
+          finishedAt: new Date()
+        }
+      });
+      await this.audit(project.orgId, projectId, actorUserId, "agent_file.release_gate_checked", fileSetId, {
         mode: "release_gate",
-        status: status === "fail" ? "failed" : warnings.length ? "completed_with_warnings" : "completed",
-        summaryJson: { status, blockerCount: blockers.length, noTruthMutation: true, noCodeFileWrite: true, noAutoMerge: true },
-        changedFilesJson: [],
-        warningsJson: warnings,
-        limitationsJson: ["Release gates are operational checks and do not mutate Product Brain or Live Doc truth."],
-        createdByUserId: actorUserId,
-        startedAt: new Date(),
-        finishedAt: new Date()
-      }
-    });
-    await this.audit(project.orgId, projectId, actorUserId, "agent_file.release_gate_checked", fileSetId, {
-      mode: "release_gate",
-      result: status,
-      blockerCount: blockers.length
-    });
+        result: status,
+        blockerCount: blockers.length
+      });
+    }
+    await this.checkProjection(projectId, actorUserId, { [sourceLineage]: __lineage });
     return {
       projectId,
       fileSetId,
@@ -868,52 +1032,76 @@ export class AgentFilesService {
 
   async getFile(projectId: string, fileSetId: string, fileId: string, actorUserId: string) {
     await this.ensureAccess(projectId, actorUserId);
+    const profile = await this.requireInternalSet(projectId, fileSetId);
     const file = await (this.prisma as any).agentMarkdownFile.findFirst({
       where: { id: fileId, projectId, fileSetId, archivedAt: null },
       include: { versions: { orderBy: { versionNumber: "desc" }, take: 1 } }
     });
     if (!file) throw new AppError(404, "Agent Markdown file not found", "agent_file_not_found");
-    return this.toFileDto(file, file.versions?.[0] ?? null);
+    const visible = await eligibleAgentRows(this.prisma, projectId, actorUserId, "agent_file", file.versions ?? [], this.allowedProviders(profile));
+    return this.toFileDto(file, visible[0] ?? null);
   }
 
   async listFileVersions(projectId: string, fileSetId: string, fileId: string, actorUserId: string) {
     await this.ensureAccess(projectId, actorUserId);
     await this.getFile(projectId, fileSetId, fileId, actorUserId);
+    const profile = await this.requireInternalSet(projectId, fileSetId);
     const versions = await (this.prisma as any).agentMarkdownFileVersion.findMany({
       where: { projectId, fileSetId, fileId },
       orderBy: { versionNumber: "desc" }
     });
-    return { items: versions.map((version: any) => this.toVersionDto(version, false)), meta: { totalCount: versions.length } };
+    const visible = await eligibleAgentRows(this.prisma, projectId, actorUserId, "agent_file", versions, this.allowedProviders(profile));
+    return { items: visible.map(version => this.toVersionDto(version, false)), meta: { totalCount: visible.length } };
   }
 
   async getFileVersion(projectId: string, fileSetId: string, fileId: string, versionId: string, actorUserId: string) {
     await this.ensureAccess(projectId, actorUserId);
+    const profile = await this.requireInternalSet(projectId, fileSetId);
     const version = await (this.prisma as any).agentMarkdownFileVersion.findFirst({
       where: { id: versionId, projectId, fileSetId, fileId }
     });
     if (!version) throw new AppError(404, "Agent Markdown file version not found", "agent_file_version_not_found");
+    await requireAgentRow(this.prisma, projectId, actorUserId, "agent_file", version.id, this.allowedProviders(profile));
     return this.toVersionDto(version, true);
   }
 
-  async archiveFileSet(projectId: string, fileSetId: string, actorUserId: string) {
+  async archiveFileSet(projectId: string, fileSetId: string, actorUserId: string,
+    grant?: ActiveProjectAuthorization) {
+    return this.publish(projectId, actorUserId, grant, writer =>
+      writer.writeArchiveFileSet(projectId, fileSetId, actorUserId));
+  }
+
+  private async writeArchiveFileSet(projectId: string, fileSetId: string, actorUserId: string) {
     await this.ensureAccess(projectId, actorUserId);
     const project = await this.loadProject(projectId);
-    await this.loadFileSet(projectId, fileSetId);
+    await this.publication!.lockSet(fileSetId);
+    await this.requireInternalSet(projectId, fileSetId);
     const updated = await (this.prisma as any).agentMarkdownFileSet.update({
       where: { id: fileSetId },
       data: { status: "archived", archivedAt: new Date(), updatedByUserId: actorUserId }
     });
+    this.publication!.archive(fileSetId);
     await this.audit(project.orgId, projectId, actorUserId, "agent_file_set.archived", fileSetId, { fileSetId });
     return this.toFileSetDto({ ...updated, files: [] });
   }
 
-  private async computeFileSetState(fileSet: any, overrideProfile?: AgentMarkdownBranchProfileApi) {
-    const current = await this.buildFiles(fileSet, overrideProfile);
+  private async computeFileSetState(fileSet: any, actorUserId: string, overrideProfile?: AgentMarkdownBranchProfileApi) {
+    const current = await this.buildFiles(fileSet, actorUserId, overrideProfile);
     const currentById = new Map(current.files.map((file: any) => [file.fileId, file]));
     const files = (fileSet.files ?? []).map((file: any) => {
       const latest = file.versions?.[0] ?? null;
       const next = currentById.get(file.id) as any | undefined;
       const staleReasons = this.computeStaleReasons(latest, next, current, fileSet);
+      if (!latest && file[previousNumber]) {
+        staleReasons.splice(0, staleReasons.length, {
+          domain: "projection_content", severity: "critical", generated: null, current: next?.contentHash ?? null,
+          explanation: "Previous evidence changed or access expired. Regenerate from authorized sources."
+        });
+        if (fileSet.defaultTemplateVersion !== AGENT_MARKDOWN_TEMPLATE_VERSION) staleReasons.push({
+          domain: "template", severity: "warning", generated: fileSet.defaultTemplateVersion, current: AGENT_MARKDOWN_TEMPLATE_VERSION,
+          explanation: "The generated file template has changed."
+        });
+      }
       const zones = latest?.contentMarkdown ? parseAgentFileZones(latest.contentMarkdown) : null;
       const hasConflict = file.status === "manual_conflict" || zones?.markerStatus === "manual_zone_parse_failed";
       return {
@@ -928,7 +1116,8 @@ export class AgentFilesService {
         staleReasons,
         conflictStatus: hasConflict ? "manual_conflict" : null,
         latestVersion: latest ? this.toVersionDto(latest, false) : null,
-        latestVersionRaw: latest,
+        [rawVersion]: latest,
+        [previousNumber]: file[previousNumber],
         contentHash: next?.contentHash ?? latest?.contentHash ?? null,
         generatedZoneHash: zones?.generatedZoneHash ?? next?.generatedZoneHash ?? null,
         manualZoneHash: zones?.manualZoneHash ?? next?.manualZoneHash ?? null,
@@ -1041,7 +1230,7 @@ export class AgentFilesService {
       contextPackIdsJson: result.contextPackIds,
       agentRunCutoffAt: result.agentRunCutoffAt,
       reviewCutoffAt: result.reviewCutoffAt,
-      sourceRefsJson: file.sourceRefs,
+      sourceRefsJson: { sources: file.sourceRefs, __lineage: result[sourceLineage] },
       citationsJson: file.citations,
       openTargetsJson: file.openTargets,
       limitationsJson: file.limitations,
@@ -1060,7 +1249,7 @@ export class AgentFilesService {
       targetBranch: fileSet.targetBranch,
       branchProfile: state.current.branchProfile,
       templateVersion: state.current.templateVersion,
-      generatedAt: new Date().toISOString(),
+      generatedAt: (this.asOf ?? new Date()).toISOString(),
       productBrainVersion: state.current.productBrainVersion,
       liveDocVersion: state.current.liveDocVersion,
       documentVersionIds: state.current.documentVersionIds,
@@ -1094,13 +1283,13 @@ export class AgentFilesService {
   }
 
   private async buildQualityReport(project: { id: string; orgId: string }, fileSet: any, actorUserId: string, options: { persist: boolean }) {
-    const state = await this.computeFileSetState(fileSet);
+    const state = await this.computeFileSetState(fileSet, actorUserId);
     const manifest = this.buildManifestDto(fileSet, state);
     const findings: any[] = [];
     const perFileScores = state.files.map((file: any) => {
       let score = 100;
       const fileFindings: any[] = [];
-      const latest = file.latestVersionRaw;
+      const latest = file[rawVersion];
       if (!latest) fileFindings.push(qualityFinding("critical", "missing_file_version", file.filePath, "No generated file version exists."));
       if (file.stale) fileFindings.push(qualityFinding("warning", "stale_file", file.filePath, "File is stale and needs refresh or explanation."));
       if (file.conflictStatus) fileFindings.push(qualityFinding("critical", "manual_conflict", file.filePath, "Manual/local sync conflict blocks safe sync."));
@@ -1171,9 +1360,10 @@ export class AgentFilesService {
         "Quality scoring is deterministic and conservative; it is an operational release aid, not Product Brain truth.",
         "AI-assisted scoring is not required for safety gates."
       ],
-      generatedAt: new Date().toISOString()
+      generatedAt: (this.asOf ?? new Date()).toISOString()
     };
-    if (!options.persist) return report;
+    const __lineage = await this.fileEvidence(fileSet, actorUserId, state.current[sourceLineage].refs);
+    if (!options.persist) return { ...report, [sourceLineage]: __lineage };
     const row = await (this.prisma as any).agentMarkdownFileQualityReport.create({
       data: {
         orgId: project.orgId,
@@ -1188,7 +1378,7 @@ export class AgentFilesService {
         invalidOpenTargetsJson: invalidOpenTargets,
         staleFilesJson: report.staleFiles,
         missingFilesJson: report.missingFiles,
-        readinessJson: readiness,
+        readinessJson: { ...readiness, __lineage },
         limitationsJson: report.limitations,
         warningsJson: report.warnings,
         createdByUserId: actorUserId
@@ -1201,7 +1391,9 @@ export class AgentFilesService {
         fileSetId: fileSet.id,
         mode: "quality",
         status: criticalIssueCount ? "failed" : warningCount ? "completed_with_warnings" : "completed",
-        summaryJson: { reportId: row.id, overallScore, scoreLabel, criticalIssueCount, warningCount },
+        summaryJson: { __lineage: await sealLineage(this.prisma, project.id, actorUserId, [
+          { kind: "agent_quality", id: row.id }
+        ]), reportId: row.id, overallScore, scoreLabel, criticalIssueCount, warningCount },
         changedFilesJson: [],
         warningsJson: report.warnings,
         limitationsJson: report.limitations,
@@ -1218,17 +1410,18 @@ export class AgentFilesService {
       criticalIssueCount,
       warningCount
     });
-    return this.toQualityReportDto(row);
+    await requireAgentRow(this.prisma, project.id, actorUserId, "agent_quality", row.id, this.allowedProviders());
+    return { ...this.toQualityReportDto(row), [sourceLineage]: __lineage };
   }
 
   private async buildDriftReport(project: { id: string; orgId: string }, fileSet: any, actorUserId: string, options: { persist: boolean }) {
-    const state = await this.computeFileSetState(fileSet);
+    const state = await this.computeFileSetState(fileSet, actorUserId);
     const findings: any[] = [];
     for (const file of state.files) {
       for (const reason of file.staleReasons ?? []) {
         findings.push(driftFinding(reason.severity === "critical" ? "critical" : "medium", reason.domain, file.filePath, reason.explanation, reason.generated, reason.current));
       }
-      const content = file.latestVersionRaw?.contentMarkdown ?? "";
+      const content = file[rawVersion]?.contentMarkdown ?? "";
       if (containsDisabledProviderLeak(content, toApiBranchProfile(fileSet.branchProfile))) findings.push(driftFinding("critical", "mvp_provider_mismatch", file.filePath, "MVP-disabled provider support or evidence appears in generated output."));
       if (/MCP (?:can|may|should).*(?:mutate|update).*(?:Product Brain|Live Doc|truth)/i.test(content)) findings.push(driftFinding("critical", "mcp_truth_mutation_claim", file.filePath, "Generated file claims MCP can mutate truth."));
       if (/auto-merge|automerge|direct protected branch write|push directly to protected/i.test(content)) findings.push(driftFinding("critical", "unsafe_repo_sync_claim", file.filePath, "Generated file claims unsupported auto-merge or protected branch write behavior."));
@@ -1262,10 +1455,11 @@ export class AgentFilesService {
         "Generated-file drift reports are review aids and operational metadata, not Product Brain truth.",
         "Refresh files from current Product Brain before treating stale projections as usable context."
       ],
-      createdAt: new Date().toISOString(),
+      createdAt: (this.asOf ?? new Date()).toISOString(),
       noTruthMutation: true
     };
-    if (!options.persist) return report;
+    const __lineage = await this.fileEvidence(fileSet, actorUserId, state.current[sourceLineage].refs);
+    if (!options.persist) return { ...report, [sourceLineage]: __lineage };
     const row = await (this.prisma as any).agentMarkdownFileDriftReport.create({
       data: {
         orgId: project.orgId,
@@ -1277,7 +1471,7 @@ export class AgentFilesService {
         highFindingCount,
         findingsJson: findings,
         recommendationsJson: report.recommendations,
-        citationsJson: report.citations,
+        citationsJson: { citations: report.citations, __lineage },
         openTargetsJson: report.openTargets,
         limitationsJson: report.limitations,
         warningsJson: report.warnings,
@@ -1291,7 +1485,9 @@ export class AgentFilesService {
         fileSetId: fileSet.id,
         mode: "drift",
         status: criticalFindingCount ? "failed" : highFindingCount ? "completed_with_warnings" : "completed",
-        summaryJson: { reportId: row.id, status: report.status, highestSeverity, criticalFindingCount, highFindingCount },
+        summaryJson: { __lineage: await sealLineage(this.prisma, project.id, actorUserId, [
+          { kind: "agent_drift", id: row.id }
+        ]), reportId: row.id, status: report.status, highestSeverity, criticalFindingCount, highFindingCount },
         changedFilesJson: [],
         warningsJson: report.warnings,
         limitationsJson: report.limitations,
@@ -1307,7 +1503,8 @@ export class AgentFilesService {
       findingCount: findings.length,
       criticalFindingCount
     });
-    return this.toDriftReportDto(row);
+    await requireAgentRow(this.prisma, project.id, actorUserId, "agent_drift", row.id, this.allowedProviders());
+    return { ...this.toDriftReportDto(row), [sourceLineage]: __lineage };
   }
 
   private evaluateGithubReadiness(fileSet: any, quality: any, drift: any, input: Partial<GithubPrSyncInput> = {}) {
@@ -1373,7 +1570,7 @@ export class AgentFilesService {
       "",
       "## Metadata",
       "",
-      `- File Set ID: ${fileSet.id}`,
+      `- File Set ID: ${fileSet.id ?? "Unsaved preview"}`,
       `- Branch Profile: ${toApiBranchProfile(fileSet.branchProfile)}`,
       `- Target Branch: ${fileSet.targetBranch}`,
       `- Quality: ${quality.scoreLabel} (${quality.overallScore})`,
@@ -1418,7 +1615,7 @@ export class AgentFilesService {
       invalidOpenTargets: parseArray(row.invalidOpenTargetsJson),
       staleFiles: parseArray(row.staleFilesJson),
       missingFiles: parseArray(row.missingFilesJson),
-      readiness: row.readinessJson ?? {},
+      readiness: withoutLineage(row.readinessJson ?? {}),
       limitations: parseArray(row.limitationsJson),
       warnings: parseArray(row.warningsJson),
       createdAt: toIso(row.createdAt),
@@ -1437,7 +1634,7 @@ export class AgentFilesService {
       highFindingCount: row.highFindingCount,
       findings: parseArray(row.findingsJson),
       recommendations: parseArray(row.recommendationsJson),
-      citations: parseArray(row.citationsJson),
+      citations: parseArray(row.citationsJson?.citations),
       openTargets: parseArray(row.openTargetsJson),
       limitations: parseArray(row.limitationsJson),
       warnings: parseArray(row.warningsJson),
@@ -1446,25 +1643,46 @@ export class AgentFilesService {
     };
   }
 
-  private async safeUpdateFileStatus(fileId: string, status: string) {
-    const delegate = (this.prisma as any).agentMarkdownFile;
-    if (!delegate?.update) return;
-    try {
-      await delegate.update({ where: { id: fileId }, data: { status } });
-    } catch {
-      // Older test doubles or partially migrated databases may not expose new enum values yet.
-    }
+  private async updateFileStatus(fileId: string, status: "manual_conflict" | "current" | "stale") {
+    if (!this.publication) throw new Error("File status requires a publication transaction.");
+    await this.prisma.agentMarkdownFile.update({ where: { id: fileId }, data: { status } });
   }
 
-  private async buildFiles(fileSet: any, overrideProfile?: AgentMarkdownBranchProfileApi) {
+  private async checkProjection(projectId: string, actor: string, projection: { [sourceLineage]: Lineage }, previous: { id: string }[] = []) {
+    this.publication?.observe(projection[sourceLineage].refs);
+    const allowed = await authorizeLineage(this.prisma, projectId, actor, [projection[sourceLineage].refs,
+      ...previous.map(row => [{kind: "agent_file", id: row.id}])], this.allowedProviders());
+    if (allowed.length !== previous.length + 1 || !allowed.every(Boolean)) throw unavailableEvidence();
+  }
+
+  private async buildFiles(fileSet: any, actorUserId: string, overrideProfile?: AgentMarkdownBranchProfileApi) {
     const branchProfile = this.resolveBranchProfile(overrideProfile ?? toApiBranchProfile(fileSet.branchProfile));
-    const projection = await this.buildProjection(fileSet.projectId, branchProfile);
+    const allowed = this.allowedProviders(fileSet.branchProfile) ?? this.allowedProviders(branchProfile);
+    const collect = (db: Prisma.TransactionClient) => this.buildProjection(db, fileSet.projectId, actorUserId, branchProfile, allowed);
+    const projection = this.publication
+      ? await this.publication.stable(() => collect(this.prisma))
+      : await this.root.$transaction(collect, { isolationLevel: "RepeatableRead" });
+    this.publication?.observe(projection.lineage.refs);
+    if (this.publication && fileSet.id && projection.excludedProviders) {
+      await this.audit(projection.project.orgId, fileSet.projectId, actorUserId, "agent_file.disabled_provider_evidence_excluded",
+        fileSet.id, { branchProfile, excludedCount: projection.excludedProviders });
+    }
+    const preserved: LineageRef[] = [];
     const files = (fileSet.files ?? []).map((file: any) => {
       const contentMarkdown = renderAgentMarkdownFile(file.fileKind, projection, fileSet, file);
       const safeMarkdownBase = redactText(contentMarkdown);
       const previousContent = file.versions?.[0]?.contentMarkdown;
       const merged = preserveManualZone(previousContent, safeMarkdownBase);
       const safeMarkdown = merged.content;
+      if (previousContent && safeMarkdown !== preserveManualZone(null, safeMarkdownBase).content) {
+        const previous = file.versions[0];
+        const old = readLineage(previous.sourceRefsJson);
+        if (!old) throw unavailableEvidence();
+        // Carry the original manual-zone input across refreshes. Repeated
+        // refreshes must not build an unbounded chain of identical versions.
+        const origins = old.filter(ref => ref.kind === "agent_file");
+        preserved.push(...(origins.length && !merged.conflict ? origins : [{ kind: "agent_file", id: previous.id }]));
+      }
       const zones = parseAgentFileZones(safeMarkdown);
       const warnings = [...projection.warnings];
       if (SECRET_VALUE_PATTERN.test(contentMarkdown)) warnings.push("Secret-like content was redacted from generated Markdown.");
@@ -1489,6 +1707,8 @@ export class AgentFilesService {
       };
     });
     return {
+      [sourceLineage]: preserved.length ? await sealLineage(this.prisma, fileSet.projectId, actorUserId,
+        [...projection.lineage.refs, ...preserved]) : projection.lineage,
       fileSetId: fileSet.id,
       projectId: fileSet.projectId,
       repoOwner: fileSet.repoOwner,
@@ -1516,39 +1736,57 @@ export class AgentFilesService {
     };
   }
 
-  private async buildProjection(projectId: string, branchProfile: AgentMarkdownBranchProfileApi): Promise<Projection> {
-    const project = await this.loadProject(projectId);
-    const [
-      productBrain,
-      liveDoc,
-      brainNodes,
-      acceptedChanges,
-      acceptedDecisions,
-      codingRequirements,
-      diagrams,
-      responsibilities,
-      manualContext,
-      communications,
-      contextPacks,
-      agentRuns,
-      qualityReviews,
-      dashboardSnapshot
-    ] = await Promise.all([
-      this.latestArtifact(projectId, "product_brain"),
-      this.latestArtifact(projectId, "live_doc"),
-      this.safeMany("brainNode", { where: { projectId, status: "accepted" }, orderBy: { createdAt: "desc" }, take: 20 }),
-      this.safeMany("specChangeProposal", { where: { projectId, status: "accepted" }, orderBy: { acceptedAt: "desc" }, take: 10 }),
-      this.safeMany("decisionRecord", { where: { projectId, status: "accepted" }, orderBy: { acceptedAt: "desc" }, take: 10 }),
-      this.safeMany("projectCodingRequirements", { where: { projectId }, orderBy: { createdAt: "desc" }, take: 5, include: { artifactVersion: true } }),
-      this.safeMany("projectDiagram", { where: { projectId, status: "active" }, orderBy: { updatedAt: "desc" }, take: 10 }),
-      this.safeMany("projectResponsibility", { where: { projectId, status: { not: "done" } }, orderBy: { updatedAt: "desc" }, take: 10 }),
-      this.safeMany("projectContextEntry", { where: { projectId, status: "active" }, orderBy: { updatedAt: "desc" }, take: 10 }),
-      this.loadAllowedCommunications(projectId, branchProfile),
-      this.safeMany("agentContextPack", { where: { projectId, status: "active", deletedAt: null }, orderBy: { updatedAt: "desc" }, take: 10 }),
-      this.safeMany("agentRun", { where: { projectId, deletedAt: null }, orderBy: { updatedAt: "desc" }, take: 10 }),
-      this.safeMany("agentQualityReview", { where: { projectId, deletedAt: null, archivedAt: null }, orderBy: { createdAt: "desc" }, take: 10 }),
-      this.safeOne("dashboardSnapshot", { where: { projectId, scope: "project" }, orderBy: { computedAt: "desc" } })
+  private async buildProjection(db: Prisma.TransactionClient, projectId: string, actor: string, branchProfile: AgentMarkdownBranchProfileApi,
+    providers?: ReadonlySet<string>): Promise<Projection> {
+    const project = await db.project.findUnique({where: {id: projectId}, select: {id: true, orgId: true, name: true, description: true}});
+    if (!project) throw new AppError(404, "Project not found", "project_not_found");
+    const latest = (artifactType: "product_brain" | "live_doc") => db.artifactVersion.findFirst({
+      where: { projectId, artifactType, status: "accepted" }, orderBy: { versionNumber: "desc" }
+    });
+    const [brain, doc, nodes, changes, decisions, coding, diagramsFound, tasks, contexts, { messages, excludedProviders }, packs, runs, reviews, dashboard] = await Promise.all([
+      latest("product_brain"), latest("live_doc"),
+      db.brainNode.findMany({ where: { projectId, status: { not: "deprecated" }, artifactVersion: { projectId, status: "accepted" } }, orderBy: { createdAt: "desc" }, take: 20 }),
+      db.specChangeProposal.findMany({ where: { projectId, status: "accepted" }, orderBy: [{ acceptedAt: "desc" }, { id: "asc" }], take: 10,
+        include: { links: { select: { linkType: true, linkRefId: true } } } }),
+      db.decisionRecord.findMany({ where: { projectId, status: "accepted" }, orderBy: { acceptedAt: "desc" }, take: 10 }),
+      db.projectCodingRequirements.findMany({ where: { projectId }, orderBy: { createdAt: "desc" }, take: 5, include: { artifactVersion: true } }),
+      db.projectDiagram.findMany({ where: { projectId, status: "active" }, orderBy: { updatedAt: "desc" }, take: 10 }),
+      db.projectResponsibility.findMany({ where: { projectId, status: { not: "done" } }, orderBy: { updatedAt: "desc" }, take: 10 }),
+      db.projectContextEntry.findMany({ where: { projectId, status: "active", deletedAt: null }, orderBy: { updatedAt: "desc" }, take: 10 }),
+      this.loadAllowedCommunications(db, projectId, providers),
+      db.agentContextPack.findMany({ where: { projectId, status: "active", visibility: "internal", deletedAt: null }, orderBy: { updatedAt: "desc" }, take: 10 }),
+      db.agentRun.findMany({ where: { projectId, deletedAt: null, archivedAt: null, visibility: "internal" }, orderBy: { updatedAt: "desc" }, take: 10 }),
+      db.agentQualityReview.findMany({ where: { projectId, deletedAt: null, archivedAt: null }, orderBy: { createdAt: "desc" }, take: 10 }),
+      db.dashboardSnapshot.findFirst({ where: { projectId, scope: "project" }, orderBy: { computedAt: "desc" } })
     ]);
+    // Resolve all candidate roots in one graph traversal before any text,
+    // citation or manual-zone metadata is copied into the projection.
+    const groups: Record<string, Array<{id:string}>> = {
+      artifact: [...(brain ? [brain] : []), ...(doc ? [doc] : [])],
+      brain_node: nodes, change_proposal: changes.filter(hasRecordedApproval), decision_record: decisions.filter(hasRecordedApproval),
+      coding_requirement: coding, diagram: diagramsFound, responsibility: tasks, project_context: contexts,
+      message: messages, agent_pack: packs, agent_run: runs, agent_review: reviews, dashboard: dashboard ? [dashboard] : []
+    };
+    const roots = Object.entries(groups).flatMap(([kind, rows]) => rows.map(({id}) => ({kind, id})));
+    const allowed = await authorizeLineage(db, projectId, actor, roots.map(ref => [ref]), providers);
+    const keys = new Set(roots.filter((_, i) => allowed[i]).map(ref => ref.kind + ":" + ref.id));
+    const eligible = (kind: string) => (row: {id:string}) => keys.has(kind + ":" + row.id);
+    const productBrain = brain && eligible("artifact")(brain) ? brain : null;
+    const liveDoc = doc && eligible("artifact")(doc) ? doc : null;
+    const brainNodes = nodes.filter(eligible("brain_node"));
+    const acceptedChanges = changes.filter(eligible("change_proposal")).flatMap(row => {
+      const summary = proposalEvidenceText(row);
+      return summary ? [{ id: row.id, title: row.title, summary }] : [];
+    });
+    const acceptedDecisions = decisions.filter(eligible("decision_record")), codingRequirements = coding.filter(eligible("coding_requirement"));
+    const diagrams = diagramsFound.filter(eligible("diagram")), responsibilities = tasks.filter(eligible("responsibility"));
+    const manualContext = contexts.filter(eligible("project_context")), communications = messages.filter(eligible("message"));
+    const contextPacks = packs.filter(eligible("agent_pack")), agentRuns = runs.filter(eligible("agent_run"));
+    const qualityReviews = reviews.filter(eligible("agent_review"));
+    const readinessDashboard = dashboard && eligible("dashboard")(dashboard)
+      ? readDashboardEvidence(projectId, dashboard) : null;
+    const dashboardSnapshot = dashboard && readinessDashboard
+      ? { id: dashboard.id, computedAt: dashboard.computedAt, payloadJson: readinessDashboard } : null;
     const refs = buildSourceRefs({
       productBrain,
       liveDoc,
@@ -1565,18 +1803,12 @@ export class AgentFilesService {
       qualityReviews,
       dashboardSnapshot
     });
-    const readinessDashboard =
-      dashboardSnapshot?.payloadJson && typeof dashboardSnapshot.payloadJson === "object" && dashboardSnapshot.payloadJson.dashboardKind === "fde_readiness"
-        ? dashboardSnapshot.payloadJson
-        : null;
-    const providerWarnings =
-      branchProfile === "mvp-v0"
-        ? ["MVP mode excludes hidden advanced providers unless flags explicitly enable them."]
-        : [];
+    const lineage = await sealLineage(db, projectId, actor, [{kind: "project", id: projectId}, ...refs.map(agentSourceRef)]);
+    const providerWarnings = providers ? ["Only enabled communication providers are included."] : [];
     return {
       project,
       branchProfile,
-      generatedAt: new Date(),
+      generatedAt: this.asOf ?? new Date(),
       productBrain,
       liveDoc,
       brainNodes,
@@ -1592,6 +1824,8 @@ export class AgentFilesService {
       qualityReviews,
       dashboardSnapshot,
       readinessDashboard,
+      excludedProviders,
+      lineage,
       sourceRefs: refs,
       citations: refs.map((ref) => ref.citation).filter(Boolean) as JsonRecord[],
       openTargets: refs.map((ref) => ref.openTarget).filter(Boolean) as JsonRecord[],
@@ -1602,35 +1836,70 @@ export class AgentFilesService {
         "Staleness uses exact version IDs where available and safe timestamp cutoffs where branch modules do not expose version IDs.",
         "Generated/manual zones support safe local sync contracts; the backend never overwrites repository files.",
         "Engineering readiness sections are dashboard projections and do not mutate Product Brain or Live Doc truth.",
-        ...(productBrain ? [] : ["No accepted Product Brain artifact was available for this projection."]),
-        ...(liveDoc ? [] : ["No accepted Live Doc artifact was available for this projection."])
+        ...(productBrain ? [] : ["No authorized Product Brain artifact was available for this projection."]),
+        ...(liveDoc ? [] : ["No authorized Live Doc artifact was available for this projection."])
       ],
       warnings: providerWarnings,
       staleReasons: []
     };
   }
 
-  private async loadAllowedCommunications(projectId: string, branchProfile: AgentMarkdownBranchProfileApi) {
-    const rows = await this.safeMany("communicationMessage", {
-      where: { projectId, isDeletedByProvider: false },
+  // A template profile can narrow workspace policy, never expand it.
+  allowedProviders(profile?: string) {
+    const restricted = profile === "mvp-v0" || profile === "mvp_v0";
+    if (this.publication && restricted) this.publication.restrictProviders = true;
+    if (!this.env.MVP_MODE && !restricted && !this.publication?.restrictProviders) return undefined;
+    const enabled = this.env.MVP_ENABLED_COMMUNICATION_PROVIDERS ?? DEFAULT_MVP_COMMUNICATION_PROVIDERS;
+    return new Set<string>(enabled.filter(provider => !HIDDEN_MVP_PROVIDERS.has(provider)));
+  }
+
+  private async loadAllowedCommunications(db: Prisma.TransactionClient, projectId: string, allowed?: ReadonlySet<string>) {
+    const raw = await db.communicationMessage.findMany({
+      where: readableCommunicationWhere(projectId),
+      select: { ...readableCommunicationSelect, id: true, bodyText: true, sentAt: true },
       orderBy: { sentAt: "desc" },
       take: 20
     });
-    if (branchProfile !== "mvp-v0") return rows.slice(0, 10);
-    const allowed = new Set(((this.env as any).MVP_ENABLED_COMMUNICATION_PROVIDERS ?? DEFAULT_MVP_COMMUNICATION_PROVIDERS).map(String));
-    const visible = rows.filter((row: any) => allowed.has(String(row.provider)) && !HIDDEN_MVP_PROVIDERS.has(String(row.provider)));
-    if (rows.length !== visible.length) {
-      const project = await this.loadProject(projectId);
-      await this.audit(project.orgId, projectId, null, "agent_file.disabled_provider_evidence_excluded", null, {
-        branchProfile,
-        excludedCount: rows.length - visible.length
-      });
+    const rows = raw.filter(canReadCommunicationMessage).map(({ id, provider, bodyText, sentAt }) => ({ id, provider, bodyText, sentAt }));
+    if (!allowed) return { messages: rows.slice(0, 10), excludedProviders: 0 };
+    const visible = rows.filter(row => allowed.has(row.provider));
+    return { messages: visible.slice(0, 10), excludedProviders: rows.length - visible.length };
+  }
+
+  private assertInternalMode(mode: string) {
+    if (mode !== "internal") {
+      throw new AppError(409, "This export mode is unavailable. Use an internal file set.", "agent_file_redaction_unsupported");
     }
-    return visible.slice(0, 10);
+  }
+
+  private async requireInternalSet(projectId: string, id: string) {
+    const set = await this.prisma.agentMarkdownFileSet.findFirst({
+      where: { id, projectId, archivedAt: null, status: "active", visibility: "internal" },
+      select: { id: true, redactionMode: true, branchProfile: true }
+    });
+    if (!set) throw new AppError(404, "Agent file set not found", "agent_file_set_not_found");
+    this.assertInternalMode(set.redactionMode);
+    return set.branchProfile;
+  }
+
+  private assertSetScope(row: any, projectId: string) {
+    if (row.projectId !== projectId || row.visibility !== "internal" ||
+        row.files.some((file: any) => file.projectId !== projectId || file.orgId !== row.orgId || file.fileSetId !== row.id ||
+          file.versions?.some((v: any) => v.projectId !== projectId || v.orgId !== row.orgId || v.fileSetId !== row.id || v.fileId !== file.id))) {
+      throw unavailableEvidence();
+    }
   }
 
   private async ensureAccess(projectId: string, actorUserId: string) {
-    return this.projectService.ensureProjectAccess(projectId, actorUserId);
+    const member = this.publication ? await this.prisma.projectMember.findFirst({
+      where: { projectId, userId: actorUserId, isActive: true, user: { isActive: true },
+        project: { orgId: this.publication.orgId, status: { not: "archived" },
+          organization: { memberships: { some: { userId: actorUserId, isActive: true, workspaceRoleDefault: { not: "client" } } } } } },
+      select: { projectRole: true }
+    }) : await this.projectService.ensureProjectAccess(projectId, actorUserId);
+    if (!member) throw new AppError(403, "Project access denied", "project_access_denied");
+    if (member.projectRole === "client") throw new AppError(403, "Agent files require an internal project role.", "client_agent_files_access_forbidden");
+    return member;
   }
 
   private async loadProject(projectId: string) {
@@ -1642,9 +1911,10 @@ export class AgentFilesService {
     return project;
   }
 
-  private async loadFileSet(projectId: string, fileSetId: string) {
+  private async loadFileSet(projectId: string, fileSetId: string, actor: string) {
+    await this.publication?.lockSet(fileSetId);
     const fileSet = await (this.prisma as any).agentMarkdownFileSet.findFirst({
-      where: { id: fileSetId, projectId, archivedAt: null },
+      where: { id: fileSetId, projectId, archivedAt: null, status: "active", visibility: "internal" },
       include: {
         files: {
           where: { archivedAt: null },
@@ -1654,34 +1924,18 @@ export class AgentFilesService {
       }
     });
     if (!fileSet) throw new AppError(404, "Agent file set not found", "agent_file_set_not_found");
-    return fileSet;
-  }
-
-  private async latestArtifact(projectId: string, artifactType: string) {
-    return this.safeOne("artifactVersion", {
-      where: { projectId, artifactType, status: "accepted" },
-      orderBy: { versionNumber: "desc" }
-    });
-  }
-
-  private async safeMany(model: string, args: JsonRecord) {
-    const delegate = (this.prisma as any)[model];
-    if (!delegate?.findMany) return [];
-    try {
-      return await delegate.findMany(args);
-    } catch {
-      return [];
-    }
-  }
-
-  private async safeOne(model: string, args: JsonRecord) {
-    const delegate = (this.prisma as any)[model];
-    if (!delegate?.findFirst) return null;
-    try {
-      return await delegate.findFirst(args);
-    } catch {
-      return null;
-    }
+    this.assertInternalMode(fileSet.redactionMode);
+    this.assertSetScope(fileSet, projectId);
+    const versions = fileSet.files.flatMap((file: any) => file.versions ?? []);
+    const permitted = await eligibleAgentRows(this.prisma, projectId, actor, "agent_file", versions, this.allowedProviders(fileSet.branchProfile));
+    const ids = new Set(permitted.map(row => row.id));
+    if (permitted.length) this.publication?.observe(permitted.map(row => ({ kind: "agent_file", id: row.id })));
+    // A withdrawn version cannot seed a new manual zone. Retain only the
+    // sequence number for a fresh generation, leaving historical rows intact.
+    return { ...fileSet, files: fileSet.files.map((file: any) => ({
+      ...file, [previousNumber]: file.versions?.[0]?.versionNumber,
+      versions: (file.versions ?? []).filter((row: any) => ids.has(row.id))
+    })) };
   }
 
   private resolveBranchProfile(input?: AgentMarkdownBranchProfileApi): AgentMarkdownBranchProfileApi {
@@ -1689,14 +1943,30 @@ export class AgentFilesService {
     return Boolean((this.env as any).MVP_MODE) ? "mvp-v0" : "main";
   }
 
-  private syncRunData(project: { orgId: string; id: string }, fileSetId: string, actorUserId: string, mode: string, result: any) {
+  private async fileEvidence(fileSet: any, actor: string, extra: LineageRef[], requireAll = false) {
+    const versions: LineageRef[] = fileSet.files.flatMap((file: any) => {
+      if (requireAll && file[previousNumber] && !file.versions?.length) throw unavailableEvidence();
+      return (file.versions ?? []).map((version: any) => ({ kind: "agent_file", id: version.id }));
+    });
+    const evidence = await sealLineage(this.prisma, fileSet.projectId, actor,
+      [{ kind: "project", id: fileSet.projectId }, ...versions, ...extra]);
+    this.publication?.observe(evidence.refs);
+    return evidence;
+  }
+
+  private async syncRunData(project: { orgId: string; id: string }, fileSet: any, actorUserId: string, mode: string, result: any) {
+    const fileSetId = fileSet.id;
+    const __lineage = await this.fileEvidence(fileSet, actorUserId, [
+      ...result[sourceLineage].refs,
+      ...result.files.flatMap((file: any) => file.latestVersion?.id ? [{ kind: "agent_file", id: file.latestVersion.id }] : [])
+    ]);
     return {
       orgId: project.orgId,
       projectId: project.id,
       fileSetId,
       mode,
       status: result.warnings.length > 0 ? "completed_with_warnings" : "completed",
-      summaryJson: { fileCount: result.files.length, noRepoWrite: true, branchProfile: result.branchProfile },
+      summaryJson: { __lineage, fileCount: result.files.length, noRepoWrite: true, branchProfile: result.branchProfile },
       changedFilesJson: result.files.map((file: any) => ({ fileId: file.fileId, filePath: file.filePath, contentHash: file.contentHash })),
       warningsJson: result.warnings,
       limitationsJson: result.limitations,
@@ -1707,6 +1977,8 @@ export class AgentFilesService {
   }
 
   private toFileSetDto(row: any) {
+    this.assertInternalMode(row.redactionMode);
+    this.assertSetScope(row, row.projectId);
     return {
       id: row.id,
       projectId: row.projectId,
@@ -1785,7 +2057,7 @@ export class AgentFilesService {
       fileSetId: row.fileSetId,
       mode: row.mode,
       status: row.status,
-      summary: row.summaryJson ?? {},
+      summary: withoutLineage(row.summaryJson ?? {}),
       changedFiles: parseArray(row.changedFilesJson),
       warnings: parseArray(row.warningsJson),
       limitations: parseArray(row.limitationsJson),
@@ -1796,7 +2068,7 @@ export class AgentFilesService {
   }
 
   private async audit(orgId: string, projectId: string, actorUserId: string | null, eventType: string, entityId: string | null, payload: JsonRecord) {
-    await this.auditService.record({
+    const event = {
       orgId,
       projectId,
       actorUserId,
@@ -1804,7 +2076,9 @@ export class AgentFilesService {
       entityType: "agent_markdown_file",
       entityId,
       payload
-    });
+    };
+    if (!this.publication) throw new Error("Agent file audits require a publication transaction.");
+    await this.auditService.recordWithClient(this.prisma, event);
   }
 
   private async auditSecretRedactionIfNeeded(orgId: string, projectId: string, actorUserId: string, fileSetId: string, mode: "preview" | "generate", result: any) {
@@ -1817,6 +2091,18 @@ export class AgentFilesService {
       filePaths: redactedFiles.map((file: any) => file.filePath)
     });
   }
+}
+
+// Content omission applies to the whole file graph. In particular the source
+// previews and the nested version citations can reproduce the original text.
+function exportResult<T extends { files: any[] }>(value: T, includeContent: boolean) {
+  if (includeContent) return value;
+  return { ...value, files: value.files.map(file => ({
+    fileId: file.fileId, filePath: file.filePath, fileKind: file.fileKind, templateKey: file.templateKey,
+    contentHash: file.contentHash, generatedZoneHash: file.generatedZoneHash, manualZoneHash: file.manualZoneHash,
+    markerStatus: file.markerStatus,
+    ...(file.latestVersion && { latestVersion: { id: file.latestVersion.id, versionNumber: file.latestVersion.versionNumber } })
+  })) };
 }
 
 function renderAgentMarkdownFile(kind: AgentMarkdownFileKind, projection: Projection, fileSet: any, file: any) {
@@ -1851,8 +2137,8 @@ function renderAgentMarkdownFile(kind: AgentMarkdownFileKind, projection: Projec
       break;
     case "root_context":
       sections.push(
-        section("Current Mission", [summarizeArtifact(projection.productBrain) || projection.project.description || "No accepted Product Brain summary available."]),
-        section("Accepted Truth Snapshot", projection.brainNodes.map((node) => `- ${node.title}: ${node.summary}`).slice(0, 12)),
+        section("Current Mission", [summarizeArtifact(projection.productBrain) || projection.project.description || "No authorized Product Brain summary available."]),
+        section("Generated Product Brain context", projection.brainNodes.map((node) => `- ${node.title}: ${node.summary}`).slice(0, 12)),
         section("Important Constraints", sharedConstraints(projection.branchProfile)),
         section("Open Questions", openQuestionLines(projection)),
         section("Important Citations", citationLines(projection))
@@ -1862,8 +2148,8 @@ function renderAgentMarkdownFile(kind: AgentMarkdownFileKind, projection: Projec
       sections.push(
         section("Product Identity", [projection.project.name, projection.project.description ?? "No project description recorded."]),
         section("Users, Roles, And Workflows", projection.brainNodes.map((node) => `- ${node.title}: ${node.summary}`).slice(0, 30)),
-        section("Accepted Changes", projection.acceptedChanges.map((change) => `- ${change.title}: ${change.summary}`)),
-        section("Accepted Decisions", projection.acceptedDecisions.map((decision) => `- ${decision.title}: ${decision.statement}`)),
+        approvalSections(projection.acceptedChanges.map(row => ({ title: row.title, body: row.summary })),
+          projection.acceptedDecisions.map(row => ({ title: row.title, body: row.statement }))),
         section("Provenance Summary", citationLines(projection)),
         section("Unresolved Areas", openQuestionLines(projection))
       );
@@ -1912,7 +2198,7 @@ function metadataBlock(projection: Projection, fileSet: any, file: any) {
     "## Generated Metadata",
     "",
     `- Project ID: ${projection.project.id}`,
-    `- File Set ID: ${fileSet.id}`,
+    `- File Set ID: ${fileSet.id ?? "Unsaved preview"}`,
     `- File Path: ${file.filePath}`,
     `- Branch Profile: ${projection.branchProfile}`,
     `- Target Branch: ${fileSet.targetBranch}`,
@@ -2012,12 +2298,12 @@ function citationLines(projection: Projection) {
 
 function buildSourceRefs(input: Record<string, any>): ProjectionSource[] {
   const refs: ProjectionSource[] = [];
-  if (input.productBrain) refs.push(sourceRef("artifact", "product_brain", input.productBrain.id, "Accepted Product Brain", input.productBrain.changeSummary));
-  if (input.liveDoc) refs.push(sourceRef("artifact", "live_doc", input.liveDoc.id, "Accepted Live Doc", input.liveDoc.changeSummary));
+  if (input.productBrain) refs.push(sourceRef("artifact", "product_brain", input.productBrain.id, "Generated Product Brain", input.productBrain.changeSummary));
+  if (input.liveDoc) refs.push(sourceRef("artifact", "live_doc", input.liveDoc.id, "Generated Live Doc", input.liveDoc.changeSummary));
   for (const row of input.brainNodes ?? []) refs.push(sourceRef("product_brain", "brain_node", row.id, row.title, row.summary));
   for (const row of input.acceptedChanges ?? []) refs.push(sourceRef("accepted_change", "change_proposal", row.id, row.title, row.summary));
   for (const row of input.acceptedDecisions ?? []) refs.push(sourceRef("accepted_decision", "decision_record", row.id, row.title, row.statement));
-  for (const row of input.codingRequirements ?? []) refs.push(sourceRef("coding_requirement", "artifact_version", row.artifactVersionId, "Coding requirements", row.artifactVersion?.changeSummary));
+  for (const row of input.codingRequirements ?? []) refs.push(sourceRef("coding_requirement", "coding_requirements", row.id, "Coding requirements", row.artifactVersion?.changeSummary));
   for (const row of input.diagrams ?? []) refs.push(sourceRef("diagram", "project_diagram", row.id, row.title, row.description));
   for (const row of input.responsibilities ?? []) refs.push(sourceRef("responsibility", "project_responsibility", row.id, row.title, row.description));
   for (const row of input.manualContext ?? []) refs.push(sourceRef("manual_context", "project_context", row.id, row.title, row.body));
@@ -2029,13 +2315,14 @@ function buildSourceRefs(input: Record<string, any>): ProjectionSource[] {
   return refs;
 }
 
-function sourceRef(sourceType: string, sourceRefType: string, sourceRefId: string, title: string, summary?: string | null, provider?: string | null): ProjectionSource {
+function sourceRef(sourceType: string, sourceRefType: string, sourceRefId: string, rawTitle: string, summary?: string | null, provider?: string | null): ProjectionSource {
+  const title = redactText(rawTitle);
   return {
     sourceType,
     sourceRefType,
     sourceRefId,
     title,
-    summary: summary ? truncate(redactText(summary), 400) : null,
+    summary: summary ? sourceExcerpt(summary) : null,
     provider,
     citation: { type: sourceRefType, id: sourceRefId, label: title },
     openTarget: { targetType: sourceRefType, targetRef: { id: sourceRefId }, label: title }
@@ -2054,6 +2341,7 @@ function summarizePayload(value: unknown): string[] {
   if (typeof value === "object") {
     const result: string[] = [];
     for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (key === "__lineage") continue;
       if (result.length >= 12) break;
       if (typeof item === "string") result.push(`${humanize(key)}: ${truncate(redactText(item), 300)}`);
       else if (Array.isArray(item)) result.push(...item.flatMap(summarizePayload).slice(0, 4));
@@ -2155,15 +2443,11 @@ function unique<T>(values: T[]): T[] {
   return [...new Set(values)];
 }
 
-function redactText(value: string) {
-  return value.replace(SECRET_VALUE_REDACTION_PATTERN, "[redacted]");
-}
-
 function redactJsonValue(value: unknown): unknown {
   if (typeof value === "string") return redactText(value);
   if (Array.isArray(value)) return value.map((item) => redactJsonValue(item));
   if (value && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, redactJsonValue(item)]));
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).filter(([key]) => key !== "__lineage").map(([key, item]) => [key, redactJsonValue(item)]));
   }
   return value;
 }

@@ -1,4 +1,6 @@
+import { workerErrorCode } from "./worker-errors.js";
 import { createJobHandlers } from "./handlers.js";
+import { attachWorkerMaintenance } from "./worker-maintenance.js";
 import { registerWorker } from "./queue.js";
 import type { AppContext } from "../../types/index.js";
 
@@ -14,7 +16,8 @@ export function startEmbeddedWorker(context: AppContext) {
     throw new Error("ORCHESTRA_EMBED_WORKER requires QUEUE_MODE=bullmq");
   }
   worker.on("error", (error: Error) => {
-    context.logger.error({ err: error }, "embedded_worker_error");
+    context.logger.error({ code: workerErrorCode(error) }, "embedded_worker_error");
   });
+  attachWorkerMaintenance(context, worker);
   return worker;
 }

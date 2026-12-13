@@ -122,7 +122,7 @@ export function SocratesMarkdown({ content, streaming = false, citations = EMPTY
 }) {
   const citationPlugin = useMemo(() => evidenceLinks(citations, openTargets, primarySource), [citations, openTargets, primarySource]);
   return (
-    <div className="socrates-markdown font-sans text-[14px] leading-relaxed text-[var(--text-default)]" aria-live={streaming ? "polite" : undefined}>
+    <div className="socrates-markdown font-sans text-[14px] leading-relaxed text-[var(--text-default)]" aria-live="off" aria-busy={streaming}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm, citationPlugin]}
         skipHtml

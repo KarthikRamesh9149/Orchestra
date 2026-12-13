@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { sealLineage } from "../src/lib/retrieval/lineage.js";
+import { DASHBOARD_FRESH_MS } from "../src/lib/retrieval/dashboard-evidence.js";
 import type { EvidenceCard } from "../src/lib/retrieval/evidence-pack.js";
 import { CitationValidationService, OpenTargetValidationService } from "../src/modules/socrates/validation.js";
 
@@ -138,6 +140,11 @@ function prismaMock() {
     projectContextChunk: {
       findFirst: vi.fn().mockResolvedValue({
         id: contextChunkId,
+        chunkIndex: 0,
+        rawText: "Review",
+        contextualText: "Manual context: decision_note / Notes — Review",
+        lexicalText: "Notes\ndecision_note\n\n\n\nReview",
+        contextEntry: { id: contextId, status: "active", type: "decision_note", title: "Notes", body: "Review", bodyHash: "h" },
         contextEntryId: contextId,
         projectId,
       }),
@@ -330,7 +337,7 @@ describe("CitationValidationService", () => {
     expect(result.dropped[0]?.reason).toBe("client_forbidden");
   });
 
-  it("keeps retrieved general dashboard snapshot citations with null projectId", async () => {
+  it("blocks retrieved general dashboard citations even in the same organization", async () => {
     const prisma = prismaMock();
     prisma.dashboardSnapshot.findFirst.mockResolvedValue({
       id: snapshotId,
@@ -353,16 +360,54 @@ describe("CitationValidationService", () => {
       intent: "dashboard_status",
     });
 
-    expect(result.valid).toHaveLength(1);
+    expect(result.valid).toHaveLength(0);
+    expect(result.dropped[0]?.reason).toBe("stale_or_not_current");
     expect(prisma.dashboardSnapshot.findFirst).toHaveBeenCalledWith({
-      where: {
-        id: snapshotId,
-        OR: [
-          { projectId },
-          { projectId: null, scope: "general", organization: { projects: { some: { id: projectId } } } },
-        ],
-      },
+      where: { id: snapshotId, projectId, scope: "project" },
+      select: { id: true, computedAt: true, payloadJson: true }
     });
+  });
+
+  it("requires the exact current dashboard and its live dependencies when emitting a new citation", async () => {
+    const actorUserId = "reader";
+    const project = { name: "Cedar", description: null };
+    const db = {
+      projectMember: { findFirst: vi.fn().mockResolvedValue({ projectRole: "manager", project: { orgId: "o" } }) },
+      project: { findFirst: vi.fn().mockResolvedValue(project) },
+      dashboardSnapshot: { findFirst: vi.fn(), findMany: vi.fn() }
+    };
+    const computedAt = new Date();
+    const snapshot = { id: snapshotId, computedAt, payloadJson: {
+      project: { id: projectId, name: project.name }, computedAt: computedAt.toISOString(),
+      scope: "project", evidenceVersion: 1, dashboardKind: "fde_readiness",
+      decisions: [], changes: [], documents: [], responsibilities: [], findings: [],
+      __lineage: await sealLineage(db as never, projectId, actorUserId, [{ kind: "project", id: projectId }])
+    } };
+    db.dashboardSnapshot.findFirst.mockResolvedValue(snapshot);
+    db.dashboardSnapshot.findMany.mockResolvedValue([snapshot]);
+    const pin = () => sealLineage(db as never, projectId, actorUserId, [{ kind: "dashboard", id: snapshotId }]);
+    const service = new CitationValidationService(db);
+    const input = {
+      citations: [{ type: "dashboard_snapshot", refId: snapshotId, label: "Dashboard" }],
+      evidenceCards: [card({ sourceType: "dashboard_snapshot", citationRef: {
+        type: "dashboard_snapshot", id: snapshotId, label: "Dashboard"
+      }, trace: { dashboardSnapshotId: snapshotId } })],
+      projectId, isClientContext: false, intent: "dashboard_status" as const, actorUserId, seal: await pin()
+    };
+    expect((await service.validate(input)).valid).toHaveLength(1);
+    expect((await service.validate({ ...input, seal: undefined })).valid).toHaveLength(0);
+    expect((await service.validate({ ...input, actorUserId: undefined })).valid).toHaveLength(0);
+    db.projectMember.findFirst.mockResolvedValueOnce(null);
+    expect((await service.validate(input)).valid).toHaveLength(0);
+    db.project.findFirst.mockResolvedValueOnce({ ...project, name: "Changed" });
+    expect((await service.validate(input)).valid).toHaveLength(0);
+    db.dashboardSnapshot.findFirst.mockResolvedValueOnce({ ...snapshot, payloadJson: {
+      ...snapshot.payloadJson, project: { id: projectId, name: "Tampered" }
+    } });
+    expect((await service.validate(input)).valid).toHaveLength(0);
+    snapshot.computedAt = new Date(Date.now() - DASHBOARD_FRESH_MS - 1);
+    snapshot.payloadJson.computedAt = snapshot.computedAt.toISOString();
+    expect((await service.validate({ ...input, seal: await pin() })).valid).toHaveLength(0);
   });
 
   it("validates project responsibility citations for internal evidence only", async () => {
@@ -566,12 +611,27 @@ describe("CitationValidationService", () => {
     expect(result.dropped[0]?.reason).toBe("stale_or_not_current");
   });
 
+  it.each(["acceptedBy", "acceptedAt"])("denies status-only approval missing %s", async field => {
+    const prisma = prismaMock();
+    prisma.specChangeProposal.findFirst.mockResolvedValue({
+      id: proposalId, projectId, status: "accepted", acceptedBy: "manager-1", acceptedAt: new Date(), [field]: null
+    });
+    const result = await new CitationValidationService(prisma as never).validate({
+      citations: [{ type: "change_proposal", refId: proposalId, label: "Claim" }],
+      evidenceCards: [card({ sourceType: "accepted_change",
+        citationRef: { type: "change_proposal", id: proposalId, label: "Claim" }, trace: { changeProposalId: proposalId } })],
+      projectId, isClientContext: false, intent: "current_truth"
+    });
+    expect(result.valid).toHaveLength(0);
+    expect(result.dropped[0]?.reason).toBe("not_accepted_truth");
+  });
+
   it("allows accepted proposal citations for current truth", async () => {
     const prisma = prismaMock();
     prisma.specChangeProposal.findFirst.mockResolvedValue({
       id: proposalId,
       projectId,
-      status: "accepted",
+      status: "accepted", acceptedBy: "manager-1", acceptedAt: new Date(),
       title: "Accepted change",
     });
     const service = new CitationValidationService(prisma as never);

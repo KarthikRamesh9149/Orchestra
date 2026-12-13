@@ -2,11 +2,12 @@ import {Prisma} from '@prisma/client';
 import {createHash} from 'node:crypto';
 import {z} from 'zod';
 import {encryptBackup,decryptBackup} from '../lib/storage/encrypted-backup.js';
+import {assertPortableRows} from './project-transfer-lineage.js';
 
 // Reviewed scalar-field inventory. Schema additions never become exportable automatically.
 export const transferFields={
  Document:'id projectId kind title currentVersionId uploadedBy visibility archivedAt createdAt updatedAt',
- DocumentVersion:'id documentId projectId fileKey checksumSha256 mimeType fileSize status parseRevision parseConfidence sourceLabel parseWarningJson uploadedBy createdAt processedAt',
+ DocumentVersion:'id documentId projectId fileKey checksumSha256 mimeType fileSize status parseRevision parseConfidence sourceLabel lineageJson parseWarningJson uploadedBy createdAt processedAt',
  DocumentSection:'id documentVersionId projectId parseRevision sectionKey headingPath pageNumber pageStart pageEnd anchorId anchorText normalizedText charStart charEnd orderIndex metadataJson createdAt',
  DocumentChunk:'id documentVersionId sectionId projectId parseRevision chunkIndex content contextualContent lexicalContent tokenCount pageNumber metadataJson createdAt',
  ProjectLiveDocSource:'id orgId projectId documentId documentVersionId sourceKind setByUserId createdAt updatedAt',
@@ -14,12 +15,12 @@ export const transferFields={
  BrainNode:'id artifactVersionId projectId nodeKey nodeType title summary status priority metadataJson createdAt',
  BrainEdge:'id artifactVersionId projectId fromNodeId toNodeId edgeType weight metadataJson createdAt',
  BrainSectionLink:'id projectId artifactVersionId brainNodeId documentSectionId relationship createdAt',
- SpecChangeProposal:'id projectId title summary proposalType status sourceMessageCount oldUnderstandingJson newUnderstandingJson impactSummaryJson externalEvidenceRefsJson acceptedBrainVersionId decisionRecordId acceptedBy acceptedAt createdAt updatedAt',
+ SpecChangeProposal:'id projectId title summary proposalType status sourceMessageCount oldUnderstandingJson newUnderstandingJson impactSummaryJson externalEvidenceRefsJson lineageJson acceptedBrainVersionId decisionRecordId acceptedBy acceptedAt createdAt updatedAt',
  SpecChangeLink:'id specChangeProposalId projectId linkType linkRefId relationship createdAt',
  DecisionRecord:'id projectId title statement status sourceSummary acceptedBy acceptedAt createdAt updatedAt',
- LiveDocSectionDraft:'id projectId artifactVersionId sectionKey sectionLabel baseContent proposedContent sourceDocumentId sourceDocumentVersionId documentSectionId anchorId status createdBy linkedProposalId createdAt updatedAt',
- LiveDocComment:'id projectId sectionKey draftId commentType bodyText authorUserId sourceLabel createdAt updatedAt',
- LiveDocSectionRevision:'id projectId sectionKey artifactVersionId draftId proposalId actorUserId sourceDocumentId sourceDocumentVersionId documentSectionId anchorId eventType previousContent nextContent changeSummary eventKey createdAt'
+ LiveDocSectionDraft:'id projectId artifactVersionId sectionKey sectionLabel baseContent proposedContent sourceDocumentId sourceDocumentVersionId documentSectionId anchorId lineageJson status createdBy linkedProposalId createdAt updatedAt',
+ LiveDocComment:'id projectId sectionKey draftId commentType bodyText authorUserId sourceLabel lineageJson createdAt updatedAt',
+ LiveDocSectionRevision:'id projectId sectionKey artifactVersionId draftId proposalId actorUserId sourceDocumentId sourceDocumentVersionId documentSectionId anchorId lineageJson eventType previousContent nextContent changeSummary eventKey createdAt'
 } as const;
 export type TransferModel=keyof typeof transferFields;
 export const transferModels=Object.keys(transferFields) as TransferModel[];
@@ -32,6 +33,7 @@ const historySchema=z.object({digest:hash,source:sourceSchema,actors:z.array(act
 const envelopeSchema=z.object({format:z.literal('orchestra-project-transfer'),version:z.literal(1),source:sourceSchema,
  actors:z.array(actorSchema).max(1000),
  history:z.array(historySchema).max(100).default([]),
+ withheld:z.partialRecord(z.enum(transferModels),z.number().int().positive().max(10000)).optional(),
  records:z.record(z.string(),z.array(z.record(z.string(),z.unknown())).max(10000)),
  files:z.array(z.object({sha256:hash,base64:z.string().max(maxBytes)}).strict()).max(1000)
 }).strict();
@@ -60,6 +62,9 @@ function validateRow(name:TransferModel,row:Row){
  const model=models.get(name)!;const allowed=transferFields[name].split(' ');
  if(Object.keys(row).some(key=>!allowed.includes(key)))fail('Unexpected '+name+' field');
  for(const key of allowed){
+  // Legacy direct uploads have no lineage column. Generated inputs and
+  // proposals must still pass the manifest check below.
+  if(key==='lineageJson'&&row[key]===undefined)row[key]=null;
   const field=model.fields.find(item=>item.name===key)!;const value=row[key];
   if(value===undefined)fail('Missing '+name+'.'+key);
   if(value===null){if(field.isRequired)fail('Required '+name+'.'+key);continue;}
@@ -138,6 +143,7 @@ export function validateProjectTransfer(input:unknown){
  const nodes=new Map(transfer.records.BrainNode!.map(row=>[row.id,row]));
  for(const row of transfer.records.BrainEdge!)if([row.fromNodeId,row.toNodeId].some(id=>nodes.get(id)?.artifactVersionId!==row.artifactVersionId))fail('Brain edge crosses artifact versions');
  for(const row of transfer.records.BrainSectionLink!)if(nodes.get(row.brainNodeId)?.artifactVersionId!==row.artifactVersionId)fail('BrainSectionLink node belongs to another artifact version');
+ assertPortableRows(transfer.records,transfer.source,actors);
  return {transfer,digest:sha(Buffer.from(canonical(transfer)))};
 }
 export function sealProjectTransfer(input:unknown,passphrase:string){z.string().min(16).max(1024).parse(passphrase);return encryptBackup(Buffer.from(canonical(validateProjectTransfer(input).transfer)),passphrase);}
@@ -157,9 +163,13 @@ export function prepareProjectImport(input:unknown,options:{digest:string;target
  if(mapped.length!==transfer.actors.length||new Set(mapped.map(([,value])=>value)).size!==mapped.length)fail('Complete one-to-one identity mapping required');
  for(const actor of transfer.actors){const target=options.identityMap[actor.id];if(!target||!allowed.has(target))fail('Target identity is not authorised');uuid.parse(target);}
  const records=structuredClone(transfer.records);
- for(const name of transferModels)for(const row of records[name]!){
-  row.projectId=options.targetProjectId;if('orgId'in row)row.orgId=options.targetOrgId;
-  for(const relation of models.get(name)!.fields.filter(field=>field.kind==='object'&&field.type==='User'))for(const key of relation.relationFromFields??[])if(row[key]!==null)row[key]=options.identityMap[String(row[key])];
- }
+ assertPortableRows(records,transfer.source,new Set(transfer.actors.map(actor=>actor.id)),options);
+ // Archive v1 deliberately omits model-specific embeddings. The original
+ // status describes the exporting installation. A destination may only claim
+ // lexical coverage after rebuilding and verifying its own current index.
+ for(const row of records.DocumentVersion!)row.status='partial';
+ // A historical decision approves its statement, not its supporting snippets.
+ for(const row of records.DecisionRecord!)row.sourceSummary=null;
+ assertPortableRows(records,{projectId:options.targetProjectId,orgId:options.targetOrgId},new Set(Object.values(options.identityMap)));
  return {digest,records,files:transfer.files,provenance:{source:transfer.source,actors:transfer.actors,identityMap:{...options.identityMap},historicalTruthAcknowledged:true,history:transfer.history}};
 }

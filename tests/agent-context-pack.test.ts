@@ -34,6 +34,35 @@ const baseCandidate = {
   isPending: false
 } satisfies AgentContextEvidenceCandidate;
 
+describe("task and exact source relevance", () => {
+  const docs = Array.from({ length: 24 }, (_, i) => ({ ...baseCandidate,
+    id: String(i), sourceRefId: String(i), sourceRefType: "document_section", sourceType: "document_section",
+    title: i === 21 ? "Freight schedule" : i === 22 ? "Driver roster" : "Training",
+    excerpt: "Operational note", evidenceStatus: "original_source" as const, isCurrentTruth: false }));
+  it("promotes distinct documents for two tasks in the same workspace", () => {
+    for (const [taskPrompt, id] of [["Update the driver roster", "22"], ["Update the freight schedule", "21"]]) {
+      const ranked = rankAgentContextSources(docs, { budgetPreset: "compact", taskPrompt });
+      expect(ranked[0].id).toBe(id);
+      expect(ranked[0].isCurrentTruth).toBe(false);
+    }
+  });
+  it("retains a selected document in a compact pack full of higher priority records", () => {
+    const records = Array.from({ length: 9 }, (_, i) => ({ ...baseCandidate, score: 150,
+      sourceRefId: String(i), sourceRefType: "decision_record", evidenceStatus: "accepted_decision" as const }));
+    const ranked = rankAgentContextSources([...records, ...docs], {
+      budgetPreset: "compact", seedReference: { type: "document_section", id: "3" }
+    });
+    expect(ranked).toHaveLength(6);
+    expect(ranked.at(-1)).toMatchObject({ sourceRefId: "3", sourceRefType: "document_section", isCurrentTruth: false });
+  });
+
+  it("gives an exact seed priority over similar documents of the same type", () => {
+    const ranked = rankAgentContextSources(docs, { budgetPreset: "compact", taskPrompt: "Freight schedule",
+      seedReference: { type: "document_section", id: "23" } });
+    expect(ranked[0].id).toBe("23");
+  });
+});
+
 describe("Agent Context Pack foundation", () => {
   it("validates the create request contract and rejects unsafe task prompts", () => {
     const parsed = createAgentContextPackSchema.parse({
@@ -185,7 +214,16 @@ describe("Agent Context Pack foundation", () => {
     expect(parsed.possibleProductBrainImplications).toBe(true);
     expect(updateAgentRunSchema.safeParse({ status: "accepted" }).success).toBe(false);
     expect(() => updateAgentRunStatusSchema.parse({ status: "accepted" })).toThrow();
-    expect(() => reviewAgentRunSchema.parse({ reviewResult: "accepted", humanReviewNotes: "Useful implementation evidence." })).not.toThrow();
+    const review = { reviewResult: "accepted", humanReviewNotes: "Useful implementation evidence." };
+    expect(() => reviewAgentRunSchema.parse(review)).toThrow();
+    expect(() => reviewAgentRunSchema.parse({ ...review, reviewedDigest: "not-a-digest" })).toThrow();
+    expect(() => reviewAgentRunSchema.parse({ ...review, reviewedDigest: "a".repeat(64) })).not.toThrow();
+  });
+
+  it("keeps omitted evidence and redaction untouched by a partial owner edit", () => {
+    expect(updateAgentRunSchema.parse({ branchName: "release" })).toEqual({ branchName: "release" });
+    expect(updateAgentRunSchema.parse({ testsRun: [], possibleProductBrainImplications: false }))
+      .toEqual({ testsRun: [], possibleProductBrainImplications: false });
   });
 
   it("redacts secret-like content in agent-run text fields", () => {

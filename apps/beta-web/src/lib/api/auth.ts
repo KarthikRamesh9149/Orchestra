@@ -7,6 +7,7 @@ export {
   loadActiveProject,
   login,
   logout,
+  openCreatedWorkspace,
   setActiveProject,
   signup,
   switchWorkspace

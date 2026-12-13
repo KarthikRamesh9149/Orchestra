@@ -105,6 +105,23 @@
   white-space: nowrap;
   font-size: 11px;
 }
+.desk-context .desk-workspace-link,
+.desk-context .desk-workspace-link a {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.desk-context .desk-workspace-link a {
+  gap: 3px;
+  min-height: 32px;
+  text-underline-offset: 3px;
+  color: var(--text-default);
+}
+.desk-context .desk-workspace-link a:hover,
+.desk-context .desk-workspace-link a:focus-visible {
+  text-decoration: underline;
+  outline-offset: -2px;
+}
 .desk-scroll {
   height: 100%;
   overflow-y: auto;
@@ -515,17 +532,32 @@
   background: var(--bg-page);
   max-width: 48ch;
 }
+.branch-search-label {
+  display: block;
+  margin-top: 18px;
+  color: var(--text-default);
+  font-size: 13px;
+  font-weight: 500;
+}
 .branch-search {
   display: flex;
   align-items: center;
   gap: 12px;
-  min-height: 51px;
+  min-height: 42px;
+  margin-bottom: 12px;
   color: var(--text-muted);
 }
 .branch-search input {
   flex: 1;
   min-width: 0;
+  min-height: 36px;
+  color: var(--text-default);
+  background: transparent;
   font-size: 14px;
+}
+.branch-search input::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
 }
 .branch-search small,
 .branch-foot {
@@ -752,10 +784,14 @@
   .desk-context {
     min-height: 38px;
   }
-  .desk-context span:first-child:not(:last-child) {
+  .desk-context .desk-org {
     display: none;
   }
-  .desk-context span:nth-child(2):before {
+  .desk-context .desk-workspace-link {
+    flex-shrink: 0;
+    max-width: 65%;
+  }
+  .desk-context .desk-org + span:before {
     display: none;
   }
   .desk-brand {
