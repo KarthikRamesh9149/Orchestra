@@ -81,7 +81,7 @@
   "overrides": {
     "picomatch": "$picomatch",
     "@vscode/vsce": {
-      "minimatch": "11.0.9"
+      "minimatch": "11.0.12"
     }
   }
 }

@@ -1,3 +1,4 @@
+import { withAiDispatch } from "../../lib/ai/dispatch.js";
 import { createHash, randomUUID } from "node:crypto";
 import type {
   Prisma,
@@ -12,13 +13,24 @@ import type { AppEnv } from "../../config/env.js";
 import type { EmbeddingProvider } from "../../lib/ai/provider.js";
 import { enqueueProjectDashboardRefreshByProjectId } from "../../lib/dashboard/refresh.js";
 import { jobKeys } from "../../lib/jobs/keys.js";
+import { PostgresJobDispatcher } from "../../lib/jobs/postgres.js";
+import { transactionClient } from "../../lib/jobs/postgres-worker.js";
 import { JobNames, type JobDispatcher } from "../../lib/jobs/types.js";
-import { shouldEnableImageContext, shouldEnableImageVisionSummary } from "../../lib/mvp/policy.js";
+import { isMvpEqualProjectAccessEnabled, shouldEnableImageContext, shouldEnableImageVisionSummary } from "../../lib/mvp/policy.js";
 import { parseDocumentBuffer } from "../../lib/parsers/index.js";
 import { assertDocumentBufferSafe, looksLikePdf, looksLikeZip } from "../../lib/parsers/file-safety.js";
-import { chunkText, estimateTokenCount } from "../../lib/retrieval/chunking.js";
+import { withCommittedWorkerRead } from "../../lib/jobs/committed-read.js";
+import { buildContextChunks, contextIndexDigest, currentContextChunk, imageContextLimitation, jsonStringArray } from "../../lib/retrieval/context-chunks.js";
+export { buildContextChunks } from "../../lib/retrieval/context-chunks.js";
+import {
+  authorizeLineage, authorizeProjectLineage, contextLineage, readLineage, sealLineage,
+  unavailableEvidence, type Lineage
+} from "../../lib/retrieval/lineage.js";
 import type { TelemetryService } from "../../lib/observability/telemetry.js";
 import type { StorageDriver } from "../../lib/storage/types.js";
+import { originalSource, verifiedDelivery } from "../../lib/storage/verified-original.js";
+import { isDeepStrictEqual } from "node:util";
+import { assertTeamAccess, pinTeamAccess } from "./membership-authority.js";
 import { AuditService } from "../audit/service.js";
 import { ProjectService } from "./service.js";
 import type {
@@ -52,10 +64,41 @@ type ContextRow = Prisma.ProjectContextEntryGetPayload<{
 }>;
 
 type TxClient = Prisma.TransactionClient;
+type ContextAuthority = Pick<ContextRow, "id" | "source" | "projectId" | "orgId" | "bodyHash" | "lineageJson" | "deepResearchRunId">;
 
-const chunkingTypes = new Set<ProjectContextType>(["chat_export", "manual_transcript", "meeting_note"]);
-const imageContextLimitation =
-  "This image was not parsed as text. Socrates only has the user-provided caption/description unless vision summary is enabled.";
+function derivedContext(row: ContextAuthority) {
+  return row.lineageJson != null || !!row.deepResearchRunId || !["manual", "imported"].includes(row.source);
+}
+
+function privateConversationContext(row: ContextAuthority) {
+  return readLineage(row.lineageJson)?.some(ref => ref.kind === "socrates_message") ?? false;
+}
+
+async function visibleContexts<T extends ContextAuthority>(
+  db: TxClient, projectId: string, actorUserId: string | null, rows: T[]
+) {
+  if (!rows.length) return [];
+  // A direct note has no ancestors. Its workspace and tenant are still an
+  // authority boundary, including when a background worker has no session.
+  const project = await db.project.findUnique({
+    where: { id: projectId, status: { not: "archived" } }, select: { orgId: true }
+  });
+  if (!project) return [];
+  if (actorUserId !== null) await assertTeamAccess(db, projectId, actorUserId, "internal", undefined, undefined, project.orgId);
+  const scoped = rows.filter(row => row.projectId === projectId && row.orgId === project.orgId);
+  const derived = scoped.filter(derivedContext);
+  const groups = derived.map(contextLineage);
+  const permitted = actorUserId === null
+    ? await authorizeProjectLineage(db, projectId, groups)
+    : await authorizeLineage(db, projectId, actorUserId, groups);
+  const allowed = new Set(derived.filter((_, i) => permitted[i]).map(row => row.id));
+  return scoped.filter(row => !derivedContext(row) || allowed.has(row.id));
+}
+
+async function requireContextAccess(db: TxClient, row: ContextAuthority, actorUserId: string | null) {
+  if (!(await visibleContexts(db, row.projectId, actorUserId, [row])).length) throw unavailableEvidence();
+}
+
 const audioExtensionPattern = /\.(mp3|wav|m4a|aac|flac|ogg|webm)$/i;
 const allowedImageExtensions = new Set([".png", ".jpg", ".jpeg", ".webp"]);
 const allowedDocumentExtensions = new Set([".pdf", ".docx", ".txt", ".md", ".markdown"]);
@@ -72,6 +115,10 @@ export class ProjectContextService {
     private readonly telemetry?: TelemetryService
   ) {}
 
+  private managementRole() {
+    return isMvpEqualProjectAccessEnabled(this.env) ? "internal" as const : "manager" as const;
+  }
+
   async listContext(projectId: string, actorUserId: string, query: ListProjectContextEntriesQuery) {
     if (query.includeDeleted) {
       await this.projectService.ensureProjectMemberCanManageTeamContext(projectId, actorUserId);
@@ -81,17 +128,35 @@ export class ProjectContextService {
     const page = Math.max(query.page ?? 1, 1);
     const pageSize = Math.min(query.pageSize ?? 25, 100);
     const where = this.buildListWhere(projectId, query);
-    const [totalCount, rows] = await Promise.all([
-      this.prisma.projectContextEntry.count({ where }),
-      this.prisma.projectContextEntry.findMany({
-        where,
-        include: this.contextInclude(),
-        orderBy: [{ importance: "desc" }, { updatedAt: "desc" }],
-        skip: (page - 1) * pageSize,
-        take: pageSize
-      })
-    ]);
+    // Count only visible rows. A hidden title, match count or skipped page
+    // must not reveal a private conversation through search or pagination.
+    const { totalCount, rows } = await this.withTransaction(async tx => {
+      const orderBy = [{ importance: "desc" }, { updatedAt: "desc" }, { id: "asc" }] as const;
+      const ids: string[] = [];
+      let totalCount = 0, cursor: string | undefined;
+      for (;;) {
+        const batch = await tx.projectContextEntry.findMany({
+          where, orderBy: [...orderBy], take: 256,
+          select: { id: true, source: true, orgId: true, projectId: true, bodyHash: true, lineageJson: true, deepResearchRunId: true },
+          ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {})
+        });
+        for (const row of await visibleContexts(tx, projectId, actorUserId, batch)) {
+          if (totalCount >= (page - 1) * pageSize && ids.length < pageSize) ids.push(row.id);
+          totalCount++;
+        }
+        if (batch.length < 256) break;
+        cursor = batch[batch.length - 1].id;
+      }
+      const rows = ids.length ? await tx.projectContextEntry.findMany({
+        where: { ...where, id: { in: ids } }, include: this.contextInclude(), orderBy: [...orderBy], take: pageSize
+      }) : [];
+      return { totalCount, rows };
+    }, "RepeatableRead");
 
+    await assertTeamAccess(this.prisma, projectId, actorUserId, query.includeDeleted ? this.managementRole() : "internal");
+    if (rows.length && (await visibleContexts(this.prisma, projectId, actorUserId, rows)).length !== rows.length) {
+      throw unavailableEvidence();
+    }
     return {
       items: rows.map((row) => this.toDto(row)),
       meta: {
@@ -105,13 +170,7 @@ export class ProjectContextService {
 
   async getContext(projectId: string, contextId: string, actorUserId: string) {
     await this.projectService.ensureProjectMemberCanUseSocrates(projectId, actorUserId);
-    const row = await this.prisma.projectContextEntry.findFirst({
-      where: { id: contextId, projectId, status: "active" },
-      include: this.contextInclude()
-    });
-    if (!row) {
-      throw new AppError(404, "Context entry not found", "project_context_not_found");
-    }
+    const row = await this.loadActiveContext(projectId, contextId, actorUserId);
     return this.toDto(row);
   }
 
@@ -122,23 +181,27 @@ export class ProjectContextService {
     actorUserId: string
   ) {
     const attachment = await this.loadStoredAttachment(projectId, contextId, attachmentId, actorUserId);
-    const url =
-      this.env.STORAGE_DRIVER === "local"
-        ? `/v1/projects/${projectId}/context/${contextId}/attachments/${attachmentId}/content`
-        : await this.storage.getSignedUrl(attachment.storageKey);
+    // A public object-store URL would outlive logout and permission changes.
+    // Return a session-bound endpoint for both storage drivers.
+    const url = `/v1/projects/${projectId}/context/${contextId}/attachments/${attachmentId}/content`;
     return {
       attachmentId: attachment.id,
       contextId: attachment.contextEntryId,
       url,
-      expiresInSeconds: this.env.STORAGE_DRIVER === "local" ? 0 : this.env.SIGNED_URL_TTL_SECONDS,
+      expiresInSeconds: 0,
       mimeType: attachment.mimeType,
       originalFilename: attachment.originalFilename ?? attachment.filename
     };
   }
 
-  async getContextAttachmentFile(projectId: string, contextId: string, attachmentId: string, actorUserId: string) {
+  async getContextAttachmentFile(projectId: string, contextId: string, attachmentId: string, actorUserId: string, signal?: AbortSignal) {
     const attachment = await this.loadStoredAttachment(projectId, contextId, attachmentId, actorUserId);
-    const stored = await this.storage.getObjectStream(attachment.storageKey);
+    const source = originalSource({ fileKey: attachment.storageKey, fileSize: attachment.fileSize,
+      checksumSha256: attachment.checksumSha256 });
+    const stored = await verifiedDelivery(this.storage, source, async () => {
+      const current = await this.loadStoredAttachment(projectId, contextId, attachmentId, actorUserId);
+      if (!isDeepStrictEqual(current, attachment)) throw unavailableEvidence();
+    }, signal);
     return {
       attachmentId: attachment.id,
       contextId: attachment.contextEntryId,
@@ -149,14 +212,19 @@ export class ProjectContextService {
     };
   }
 
-  async createContext(projectId: string, actorUserId: string, input: CreateProjectContextEntryInput) {
+  async createContext(projectId: string, actorUserId: string, input: CreateProjectContextEntryInput,
+    trusted?: { lineage: Lineage }) {
     await this.projectService.ensureProjectMemberCanManageTeamContext(projectId, actorUserId);
     const project = await this.loadProject(projectId);
     const linkedMember = input.linkedMemberId ? await this.ensureActiveProjectMember(projectId, input.linkedMemberId) : null;
     const normalized = this.normalizeInput(input);
     const bodyHash = computeProjectContextBodyHash(normalized);
 
-    const created = await this.withTransaction(async (tx) => {
+    const { row: created, delivery } = await this.withTransaction(async (tx) => {
+      await assertTeamAccess(tx, projectId, actorUserId, this.managementRole(), undefined, undefined, project.orgId);
+      // Only an internal, explicitly applied suggestion can supply this argument.
+      if (trusted && !trusted.lineage.refs.some(ref => ref.kind === "socrates_message" && ref.hash)) throw unavailableEvidence();
+      const lineageJson = trusted ? { __lineage: await sealLineage(tx, projectId, actorUserId, trusted.lineage.refs) } : undefined;
       const row = await tx.projectContextEntry.create({
         data: {
           orgId: project.orgId,
@@ -169,7 +237,8 @@ export class ProjectContextService {
           tagsJson: normalized.tags,
           linkedMemberId: linkedMember?.id ?? null,
           importance: normalized.importance,
-          source: "manual",
+          source: trusted ? "socrates" : "manual",
+          lineageJson,
           status: "active",
           bodyHash,
           createdByUserId: actorUserId,
@@ -207,13 +276,16 @@ export class ProjectContextService {
         entityId: row.id,
         payload: this.auditSnapshot(row)
       });
-      return row;
+      const delivery = await this.stageIndexJob(tx, row, "create");
+      await pinTeamAccess(tx, projectId, actorUserId, this.managementRole(), project.orgId);
+      return { row, delivery };
     });
 
-    await this.enqueueIndexJob(created.id, created.bodyHash);
+    await delivery?.();
     await this.enqueueDashboardRefresh(projectId, "project_context_created");
     this.telemetry?.increment("project_context_created_total", { type: created.type });
 
+    await requireContextAccess(this.prisma, created, actorUserId);
     return this.toDto(created);
   }
 
@@ -281,6 +353,7 @@ export class ProjectContextService {
       throw new AppError(422, "Context upload did not produce indexable text", "empty_context_upload_body");
     }
 
+    await assertTeamAccess(this.prisma, projectId, actorUserId, this.managementRole(), undefined, undefined, project.orgId);
     await this.storage.putObject({ key: storageKey, body: input.file.buffer, contentType: normalizedMime });
 
     const normalized = {
@@ -301,7 +374,8 @@ export class ProjectContextService {
       evidenceLimitations: isImage ? [imageContextLimitation] : []
     };
 
-    const created = await this.withTransaction(async (tx) => {
+    const { row: created, delivery } = await this.withTransaction(async (tx) => {
+      await assertTeamAccess(tx, projectId, actorUserId, this.managementRole(), undefined, undefined, project.orgId);
       const row = await tx.projectContextEntry.create({
         data: {
           id: contextId,
@@ -377,16 +451,19 @@ export class ProjectContextService {
           tags: normalized.tags
         }
       });
-      return row;
+      const delivery = await this.stageIndexJob(tx, row, "create");
+      await pinTeamAccess(tx, projectId, actorUserId, this.managementRole(), project.orgId);
+      return { row, delivery };
     }).catch(async (error) => {
       await this.storage.deleteObject(storageKey).catch(() => undefined);
       throw error;
     });
 
-    await this.enqueueIndexJob(created.id, created.bodyHash);
+    await delivery?.();
     await this.enqueueDashboardRefresh(projectId, "project_context_created");
     this.telemetry?.increment("project_context_upload_created_total", { type: created.type, attachmentKind });
 
+    await requireContextAccess(this.prisma, created, actorUserId);
     return this.toDto(created);
   }
 
@@ -397,7 +474,7 @@ export class ProjectContextService {
     input: UpdateProjectContextEntryInput
   ) {
     await this.projectService.ensureProjectMemberCanManageTeamContext(projectId, actorUserId);
-    const existing = await this.loadActiveContext(projectId, contextId);
+    const existing = await this.loadActiveContext(projectId, contextId, actorUserId);
     const linkedMember = Object.prototype.hasOwnProperty.call(input, "linkedMemberId") && input.linkedMemberId
       ? await this.ensureActiveProjectMember(projectId, input.linkedMemberId)
       : null;
@@ -411,7 +488,10 @@ export class ProjectContextService {
         }))
       : [];
 
-    const updated = await this.withTransaction(async (tx) => {
+    const { row: updated, delivery } = await this.withTransaction(async (tx) => {
+      await assertTeamAccess(tx, projectId, actorUserId, this.managementRole(), undefined, undefined, existing.orgId);
+      await requireContextAccess(tx, existing, actorUserId);
+      if (needsReindex) await tx.projectContextChunk.deleteMany({ where: { contextEntryId: existing.id, projectId } });
       if (input.attachments) {
         await tx.projectContextAttachment.deleteMany({
           where: { contextEntryId: existing.id, storageKey: null }
@@ -424,7 +504,7 @@ export class ProjectContextService {
         }
       }
       const row = await tx.projectContextEntry.update({
-        where: { id: existing.id },
+        where: { id: existing.id, projectId, bodyHash: existing.bodyHash, status: "active", deletedAt: null },
         data: {
           type: next.type,
           title: next.title,
@@ -473,25 +553,28 @@ export class ProjectContextService {
           after: this.auditSnapshot(row)
         }
       });
-      return row;
+      const delivery = needsReindex ? await this.stageIndexJob(tx, row, "edit") : null;
+      await pinTeamAccess(tx, projectId, actorUserId, this.managementRole(), existing.orgId);
+      return { row, delivery };
     });
 
-    if (needsReindex) {
-      await this.enqueueIndexJob(updated.id, updated.bodyHash);
-    }
+    await delivery?.();
     await this.cleanupPendingStorageObjects(projectId);
     await this.enqueueDashboardRefresh(projectId, "project_context_updated");
 
+    await requireContextAccess(this.prisma, updated, actorUserId);
     return this.toDto(updated);
   }
 
   async deleteContext(projectId: string, contextId: string, actorUserId: string) {
     await this.projectService.ensureProjectMemberCanManageTeamContext(projectId, actorUserId);
-    const existing = await this.loadActiveContext(projectId, contextId);
+    const existing = await this.loadActiveContext(projectId, contextId, actorUserId);
 
     await this.withTransaction(async (tx) => {
+      await assertTeamAccess(tx, projectId, actorUserId, this.managementRole(), undefined, undefined, existing.orgId);
+      await requireContextAccess(tx, existing, actorUserId);
       await tx.projectContextEntry.update({
-        where: { id: existing.id },
+        where: { id: existing.id, projectId, bodyHash: existing.bodyHash, status: "active", deletedAt: null },
         data: {
           status: "deleted",
           deletedAt: new Date(),
@@ -512,6 +595,7 @@ export class ProjectContextService {
           deleted: this.auditSnapshot(existing)
         }
       });
+      await pinTeamAccess(tx, projectId, actorUserId, this.managementRole(), existing.orgId);
     });
     await this.enqueueDashboardRefresh(projectId, "project_context_deleted");
 
@@ -520,9 +604,20 @@ export class ProjectContextService {
 
   async reindexContext(projectId: string, contextId: string, actorUserId: string) {
     await this.projectService.ensureProjectMemberCanManageTeamContext(projectId, actorUserId);
-    const existing = await this.loadActiveContext(projectId, contextId);
-    await this.enqueueIndexJob(existing.id, existing.bodyHash);
-    await this.withTransaction(async (tx) => {
+    const existing = await this.loadActiveContext(projectId, contextId, actorUserId);
+    if (privateConversationContext(existing)) throw new AppError(409, "Private conversation notes cannot be indexed for the team.", "private_context");
+    const delivery = await this.withTransaction(async (tx) => {
+      await assertTeamAccess(tx, projectId, actorUserId, this.managementRole(), undefined, undefined, existing.orgId);
+      await tx.$queryRaw`SELECT id FROM project_context_entries WHERE id = ${contextId}::uuid
+        AND project_id = ${projectId}::uuid FOR SHARE`;
+      const current = await tx.projectContextEntry.findFirst({
+        where: { id: contextId, projectId, status: "active", deletedAt: null },
+        include: this.contextInclude()
+      });
+      if (!current || privateConversationContext(current) || contextIndexDigest(current) !== contextIndexDigest(existing)) {
+        throw unavailableEvidence();
+      }
+      await requireContextAccess(tx, current, actorUserId);
       await this.recordAudit(tx, {
         orgId: existing.orgId,
         projectId,
@@ -532,7 +627,11 @@ export class ProjectContextService {
         entityId: existing.id,
         payload: this.auditSnapshot(existing)
       });
+      const send = await this.stageIndexJob(tx, current, "retry");
+      await pinTeamAccess(tx, projectId, actorUserId, this.managementRole(), existing.orgId);
+      return send;
     });
+    await delivery?.();
     await this.enqueueDashboardRefresh(projectId, "project_context_reindexed");
 
     return { ok: true, contextId: existing.id, status: "queued" as const };
@@ -546,20 +645,53 @@ export class ProjectContextService {
     if (!entry) {
       throw new AppError(404, "Context entry not found", "project_context_not_found");
     }
-    if (entry.status !== "active") {
+    if (entry.status !== "active" || entry.deletedAt) {
       await this.prisma.projectContextChunk.deleteMany({ where: { contextEntryId: contextId } });
       return { ok: true, contextId, chunkCount: 0, skipped: "deleted" as const };
     }
 
+    if (privateConversationContext(entry)) {
+      await this.prisma.projectContextChunk.deleteMany({ where: { contextEntryId: contextId, projectId: entry.projectId } });
+      return { ok: true, contextId, chunkCount: 0, skipped: "private" as const };
+    }
+    const snapshot = contextIndexDigest(entry);
+    const verify = async (db: TxClient) => {
+      const current = await db.projectContextEntry.findUnique({ where: { id: contextId }, include: this.contextInclude() });
+      if (!current || current.status !== "active" || current.deletedAt || contextIndexDigest(current) !== snapshot) {
+        throw unavailableEvidence();
+      }
+      await requireContextAccess(db, current, null);
+    };
     const chunks = buildContextChunks(entry);
-    const chunksWithEmbeddings = await Promise.all(
-      chunks.map(async (chunk) => ({
-        ...chunk,
-        embedding: await this.embeddingProvider.embedText(chunk.contextualText)
-      }))
-    );
+    // Lexical context is still useful without an embedding provider. Never
+    // publish mock vectors, assume paid access or fan out unbounded requests.
+    const chunksWithEmbeddings: Array<(typeof chunks)[number] & { embedding?: number[] }> = [];
+    let lexicalOnly = Boolean(this.embeddingProvider.unavailable);
+    for (const chunk of chunks) {
+      let embedding: number[] | undefined;
+      if (!lexicalOnly) {
+        // Each call needs a new committed snapshot, even inside a long-lived
+        // worker transaction. A rollback cannot retract text already sent.
+        await withCommittedWorkerRead(this.prisma, verify);
+        try {
+          embedding = await withAiDispatch(() => withCommittedWorkerRead(this.prisma, verify), () =>
+            this.embeddingProvider.embedText(chunk.contextualText));
+        } catch (error) {
+          if (!(error instanceof AppError) ||
+              !["ai_request_budget_exceeded", "embedding_not_configured"].includes(error.code)) throw error;
+          lexicalOnly = true;
+        }
+      }
+      chunksWithEmbeddings.push({ ...chunk, embedding });
+    }
 
+    await withCommittedWorkerRead(this.prisma, verify);
     await this.withTransaction(async (tx) => {
+      // Serialize replacement with editors and deletion. An older desktop
+      // transaction fails serialization if a later revision already won.
+      await tx.$queryRaw`SELECT id FROM projects WHERE id = ${entry.projectId}::uuid FOR SHARE`;
+      await tx.$queryRaw`SELECT id FROM project_context_entries WHERE id = ${contextId}::uuid FOR UPDATE`;
+      await verify(tx);
       await tx.projectContextChunk.deleteMany({ where: { contextEntryId: contextId } });
       for (const chunk of chunksWithEmbeddings) {
         const created = await tx.projectContextChunk.create({
@@ -572,26 +704,27 @@ export class ProjectContextService {
             contextualText: chunk.contextualText,
             lexicalText: chunk.lexicalText,
             tokenEstimate: chunk.tokenEstimate,
-            metadataJson: chunk.metadataJson
+            metadataJson: { ...chunk.metadataJson, bodyHash: entry.bodyHash, contextDigest: snapshot, semanticIndexed: !!chunk.embedding }
           }
         });
-        await tx.$executeRawUnsafe(
+        if (chunk.embedding) await tx.$executeRawUnsafe(
           "UPDATE project_context_chunks SET embedding = CAST($1 AS extensions.vector) WHERE id = CAST($2 AS uuid)",
           `[${chunk.embedding.join(",")}]`,
           created.id
         );
       }
-    });
+    }, "Serializable");
 
-    return { ok: true, contextId, chunkCount: chunks.length };
+    return { ok: true, contextId, chunkCount: chunks.length,
+      embeddedChunkCount: chunksWithEmbeddings.filter(chunk => chunk.embedding).length };
   }
 
-  async getContextEvidenceForRetrieval(projectId: string, query: string, limit = 8) {
+  async getContextEvidenceForRetrieval(projectId: string, query: string, limit = 8, actorUserId?: string) {
     const tokens = tokenize(query);
     const rows = await this.prisma.projectContextChunk.findMany({
       where: {
         projectId,
-        contextEntry: { status: "active" }
+        contextEntry: { projectId, status: "active", deletedAt: null }
       },
       include: {
         contextEntry: {
@@ -608,21 +741,23 @@ export class ProjectContextService {
       orderBy: { updatedAt: "desc" }
     });
 
-    return rows
+    const visible = await visibleContexts(this.prisma, projectId, actorUserId ?? null, rows.map(row => row.contextEntry));
+    const ids = new Set(visible.map(row => row.id));
+    return rows.filter(row => ids.has(row.contextEntryId) && currentContextChunk(row))
       .map((row) => ({ row, score: scoreContextChunk(row.contextualText, tokens) }))
       .filter((item) => item.score > 0)
       .sort((left, right) => right.score - left.score)
       .slice(0, limit);
   }
 
-  async buildContextSummary(projectId: string) {
-    const rows = await this.prisma.projectContextEntry.findMany({
+  async buildContextSummary(projectId: string, actor: string | null = null, db: Prisma.TransactionClient = this.prisma) {
+    const rows = await db.projectContextEntry.findMany({
       where: { projectId, status: "active" },
       include: this.contextInclude(),
       orderBy: { updatedAt: "desc" },
       take: 200
     });
-    return buildManualContextSummary(projectId, rows);
+    return buildManualContextSummary(projectId, await visibleContexts(db, projectId, actor, rows));
   }
 
   private validateContextUploadFile(mimeType: string, fileName: string, buffer: Buffer) {
@@ -673,19 +808,23 @@ export class ProjectContextService {
         id: attachmentId,
         projectId,
         contextEntryId: contextId,
-        contextEntry: { status: "active" }
+        contextEntry: { projectId, status: "active", deletedAt: null }
       },
       select: {
         id: true,
         contextEntryId: true,
+        orgId: true,
         storageKey: true,
+        checksumSha256: true,
+        fileSize: true,
         storageStatus: true,
         mimeType: true,
         originalFilename: true,
         filename: true
       }
     });
-    if (!attachment) {
+    const context = await this.loadActiveContext(projectId, contextId, actorUserId);
+    if (!attachment || attachment.orgId !== context.orgId) {
       throw new AppError(404, "Context attachment not found", "project_context_attachment_not_found");
     }
     if (attachment.storageStatus !== "stored" || !attachment.storageKey) {
@@ -701,7 +840,7 @@ export class ProjectContextService {
     const tag = query.tag?.trim().toLowerCase();
     return {
       projectId,
-      ...(query.includeDeleted ? {} : { status: "active" as ProjectContextStatus }),
+      ...(query.includeDeleted ? {} : { status: "active" as ProjectContextStatus, deletedAt: null }),
       ...(query.type ? { type: query.type } : {}),
       ...(query.importance ? { importance: query.importance } : {}),
       ...(query.linkedMemberId ? { linkedMemberId: query.linkedMemberId } : {}),
@@ -719,7 +858,7 @@ export class ProjectContextService {
   }
 
   private async loadProject(projectId: string) {
-    const project = await this.prisma.project.findUnique({ where: { id: projectId }, select: { id: true, orgId: true } });
+    const project = await this.prisma.project.findUnique({ where: { id: projectId, status: { not: "archived" } }, select: { id: true, orgId: true } });
     if (!project) {
       throw new AppError(404, "Project not found", "project_not_found");
     }
@@ -737,14 +876,15 @@ export class ProjectContextService {
     return member;
   }
 
-  private async loadActiveContext(projectId: string, contextId: string) {
+  private async loadActiveContext(projectId: string, contextId: string, actorUserId: string) {
     const row = await this.prisma.projectContextEntry.findFirst({
-      where: { id: contextId, projectId, status: "active" },
+      where: { id: contextId, projectId, status: "active", deletedAt: null },
       include: this.contextInclude()
     });
     if (!row) {
       throw new AppError(404, "Context entry not found", "project_context_not_found");
     }
+    await requireContextAccess(this.prisma, row, actorUserId);
     return row;
   }
 
@@ -780,41 +920,35 @@ export class ProjectContextService {
     };
   }
 
-  private async enqueueIndexJob(contextId: string, bodyHash: string) {
-    const key = jobKeys.indexProjectContextEntry(contextId, bodyHash);
-    await this.recordQueuedJob(JobNames.indexProjectContextEntry, key, { contextId });
-    await this.jobs.enqueue(JobNames.indexProjectContextEntry, { contextId }, key);
-  }
-
-  private async recordQueuedJob(jobType: string, idempotencyKey: string, payload: unknown) {
-    if (!("jobRun" in this.prisma) || typeof this.prisma.jobRun?.upsert !== "function") {
-      return;
-    }
-    await this.prisma.jobRun.upsert({
+  // Create the receipt in the same transaction as the authorized audit.
+  // A manual retry or an edit back to earlier text must not reset an old
+  // completion or be deduplicated against it by either queue.
+  private async stageIndexJob(tx: TxClient, row: ContextRow, reason: "create" | "edit" | "retry") {
+    if (privateConversationContext(row)) return null;
+    const jobType = JobNames.indexProjectContextEntry;
+    const payload = { contextId: row.id };
+    const initial = jobKeys.indexProjectContextEntry(row.id, row.bodyHash);
+    const idempotencyKey = reason === "create" ? initial : `${initial}:${reason}:${randomUUID()}`;
+    await tx.jobRun.upsert({
       where: { idempotencyKey },
-      update: {
-        jobType,
-        status: "pending",
-        payloadJson: payload as Prisma.InputJsonValue,
-        finishedAt: null,
-        lastError: null
-      },
-      create: {
-        jobType,
-        status: "pending",
-        idempotencyKey,
-        payloadJson: payload as Prisma.InputJsonValue
-      }
+      update: {},
+      create: { jobType, status: "pending", idempotencyKey, payloadJson: payload }
     });
+    if (this.jobs instanceof PostgresJobDispatcher) {
+      await new PostgresJobDispatcher(transactionClient(tx)).enqueue(jobType, payload, idempotencyKey);
+      return null;
+    }
+    // Redis delivery must only observe a committed receipt.
+    return () => this.jobs.enqueue(jobType, payload, idempotencyKey);
   }
 
   private async enqueueDashboardRefresh(projectId: string, reason: string) {
     await enqueueProjectDashboardRefreshByProjectId(this.prisma, this.jobs, projectId, reason);
   }
 
-  private async withTransaction<T>(callback: (tx: TxClient) => Promise<T>) {
+  private async withTransaction<T>(callback: (tx: TxClient) => Promise<T>, isolationLevel?: Prisma.TransactionIsolationLevel) {
     if (typeof this.prisma.$transaction === "function") {
-      return this.prisma.$transaction(callback);
+      return this.prisma.$transaction(callback, isolationLevel ? { isolationLevel } : undefined);
     }
     return callback(this.prisma as unknown as TxClient);
   }
@@ -885,6 +1019,7 @@ export class ProjectContextService {
   }
 
   private auditSnapshot(row: ContextRow) {
+    if (derivedContext(row)) return { contextId: row.id, source: row.source, status: row.status, bodyHash: row.bodyHash };
     return {
       contextId: row.id,
       type: row.type,
@@ -1014,69 +1149,6 @@ export function buildManualContextSummary(projectId: string, rows: ContextRow[])
       contextPath: `/projects/${projectId}/context`
     }
   };
-}
-
-export function buildContextChunks(entry: ContextRow) {
-  const participants = jsonStringArray(entry.participantsJson);
-  const tags = jsonStringArray(entry.tagsJson);
-  const linkedMember = entry.linkedMember?.user.displayName ?? null;
-  const attachments = (entry.attachments ?? []).map((attachment) => ({
-    attachmentId: attachment.id,
-    attachmentKind: attachment.attachmentKind,
-    mimeType: attachment.mimeType,
-    originalFilename: attachment.originalFilename ?? attachment.filename,
-    caption: attachment.caption,
-    description: attachment.description
-  }));
-  const limitations = attachments.some((attachment) => attachment.attachmentKind === "image")
-    ? [imageContextLimitation]
-    : [];
-  const prefixParts = [
-    `Manual context: ${entry.type} / ${entry.title}`,
-    participants.length ? `participants ${participants.join(", ")}` : null,
-    tags.length ? `tags ${tags.join(", ")}` : null,
-    entry.sourceDate ? entry.sourceDate.toISOString().slice(0, 10) : null,
-    linkedMember ? `linked member ${linkedMember}` : null
-  ].filter(Boolean);
-  const prefix = `${prefixParts.join(" / ")} — `;
-  const chunkSize = chunkingTypes.has(entry.type) ? 500 : 900;
-  const chunks = chunkText({
-    content: entry.body,
-    documentTitle: entry.title,
-    kind: entry.type,
-    headingPath: [entry.type, entry.title],
-    pageNumber: null,
-    chunkSize,
-    overlapSize: 80
-  });
-  const baseChunks = chunks.length
-    ? chunks
-    : [{ chunkIndex: 0, content: entry.body, contextualContent: entry.body, tokenCount: estimateTokenCount(entry.body) }];
-
-  return baseChunks.map((chunk) => {
-    const contextualText = `${prefix}${chunk.content}`;
-    return {
-      chunkIndex: chunk.chunkIndex,
-      rawText: chunk.content,
-      contextualText,
-      lexicalText: `${entry.title}\n${entry.type}\n${participants.join(" ")}\n${tags.join(" ")}\n${linkedMember ?? ""}\n${entry.body}`,
-      tokenEstimate: chunk.tokenCount,
-      metadataJson: {
-        contextType: entry.type,
-        importance: entry.importance,
-        participants,
-        tags,
-        sourceDate: entry.sourceDate?.toISOString() ?? null,
-        linkedMemberId: entry.linkedMemberId,
-        attachments,
-        limitations
-      }
-    };
-  });
-}
-
-function jsonStringArray(value: Prisma.JsonValue) {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
 
 function normalizeTags(tags: string[]) {

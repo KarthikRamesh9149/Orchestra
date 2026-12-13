@@ -1,6 +1,6 @@
 import {createServer,type Socket} from 'node:net';
 import {chmod,lstat,unlink} from 'node:fs/promises';
-import {join} from 'node:path';
+import {mcpEndpoint} from './mcp-endpoint.js';
 import {z} from 'zod';
 import {mcpJsonRpcRequestSchema} from '../modules/mcp/schemas.js';
 import {AppError} from '../app/errors.js';
@@ -9,10 +9,9 @@ const maxBytes=1024*1024;
 /** Private Unix socket; no TCP port or installation-wide HTTP credential is
  * given to agent clients. Every RPC still authenticates its scoped MCP token. */
 export async function startMcpSocket(root:string,handle:(authorization:string,request:z.infer<typeof mcpJsonRpcRequestSchema>)=>Promise<unknown>){
- const directory=await lstat(root);
- if(!directory.isDirectory()||directory.isSymbolicLink()||(directory.mode&0o077)!==0)throw new Error('Private MCP directory required');
- const path=join(root,'mcp.sock');if(Buffer.byteLength(path)>100)throw new Error('MCP socket path exceeds supported length');
- try{const old=await lstat(path);if(!old.isSocket())throw new Error('Unexpected MCP socket path');await unlink(path);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+ const endpoint=await mcpEndpoint(root,'listen');
+ const {path}=endpoint;
+ try{const old=await lstat(path);if(!old.isSocket()||old.uid!==process.getuid?.())throw new Error('Unexpected MCP socket path');await unlink(path);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
  const clients=new Set<Socket>();
  const server=createServer(socket=>{
   if(clients.size>=8){socket.destroy();return;}clients.add(socket);socket.on('close',()=>clients.delete(socket));socket.on('error',()=>{});socket.setTimeout(15000,()=>socket.destroy());
@@ -35,5 +34,5 @@ export async function startMcpSocket(root:string,handle:(authorization:string,re
  });
  await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(path,()=>{server.off('error',reject);resolve();});});
  await chmod(path,0o600);const identity=await lstat(path);
- return {async close(){for(const socket of clients)socket.destroy();await new Promise<void>(resolve=>server.close(()=>resolve()));try{const current=await lstat(path);if(current.isSocket()&&current.ino===identity.ino)await unlink(path);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}}};
+ return {async close(){for(const socket of clients)socket.destroy();await new Promise<void>(resolve=>server.close(()=>resolve()));try{const current=await lstat(path);if(current.isSocket()&&current.ino===identity.ino&&current.dev===identity.dev)await unlink(path);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}finally{await endpoint.release();}}};
 }

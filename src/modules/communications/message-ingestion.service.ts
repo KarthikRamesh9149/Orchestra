@@ -1,3 +1,4 @@
+import { workerErrorCode } from "../../lib/jobs/worker-errors.js";
 import type { PrismaClient } from "@prisma/client";
 import { AppError } from "../../app/errors.js";
 import { stableBodyHash, stableHash } from "../../lib/communications/idempotency.js";
@@ -5,8 +6,6 @@ import type { NormalizedCommunicationBatch, NormalizedMessage } from "../../lib/
 import { jobKeys } from "../../lib/jobs/keys.js";
 import { JobNames, type JobDispatcher } from "../../lib/jobs/types.js";
 import { enqueueProjectDashboardRefreshByProjectId } from "../../lib/dashboard/refresh.js";
-
-const BACKGROUND_ENQUEUE_ERROR_LIMIT = 500;
 
 export class MessageIngestionService {
   constructor(
@@ -147,6 +146,8 @@ export class MessageIngestionService {
     }
 
     await Promise.all(indexedMessages.map(async (indexedMessage) => {
+      // The key already binds this exact body revision. Preserve the durable
+      // queue payload shape so an existing identical job stays idempotent.
       const key = jobKeys.indexCommunicationMessage(indexedMessage.messageId, indexedMessage.bodyHash);
       await this.prisma.jobRun.upsert({
         where: { idempotencyKey: key },
@@ -207,7 +208,7 @@ export class MessageIngestionService {
         data: {
           status: "failed",
           finishedAt: new Date(),
-          lastError: sanitizeBackgroundDispatchError(error)
+          lastError: workerErrorCode(error)
         }
       });
     } catch {
@@ -288,6 +289,8 @@ export class MessageIngestionService {
         revisionCreated = true;
       }
 
+      // The database invalidates dependent chunks in this same UPDATE,
+      // including edits made by a different writer or desktop import.
       await this.prisma.communicationMessage.update({
         where: { id: current.id },
         data: {
@@ -364,9 +367,4 @@ export class MessageIngestionService {
       });
     }
   }
-}
-
-function sanitizeBackgroundDispatchError(error: unknown) {
-  const message = error instanceof Error ? error.message : "Unknown communication indexing dispatch error";
-  return message.replace(/\s+/g, " ").slice(0, BACKGROUND_ENQUEUE_ERROR_LIMIT);
 }

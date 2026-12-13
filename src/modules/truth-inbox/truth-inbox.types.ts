@@ -59,6 +59,9 @@ export type TruthInboxItem = {
   sourceType: TruthInboxSourceType;
   sourceId: string;
   sourceFingerprint: string | null;
+  stateDigest: string;
+  reviewDigest?: string;
+  reviewWording?: string[];
   comparison?: {
     status: string;
     prior: string | null;

@@ -4,8 +4,9 @@ import { ProjectOpsService } from "../src/modules/project-ops/service.js";
 
 function createBaseDeps() {
   const prisma = {
+    projectMember:{findFirst:vi.fn().mockResolvedValue({projectRole:"manager",project:{orgId:"org-1"}})},
     project: {
-      findUnique: vi.fn(),
+      findUnique: vi.fn().mockResolvedValue({orgId:"org-1"}),
       findUniqueOrThrow: vi.fn()
     },
     projectEvent: {
@@ -34,7 +35,7 @@ function createBaseDeps() {
       delete: vi.fn()
     },
     jobRun: {
-      upsert: vi.fn()
+      upsert: vi.fn(async ({ create }) => ({ ...create, attemptCount: 0 }))
     }
   } as any;
 
@@ -55,6 +56,25 @@ function createBaseDeps() {
 }
 
 describe("ProjectOpsService", () => {
+  it("denies a stale linked event on detail, list and deletion even when the project role still grants access", async () => {
+    const {prisma,projectService,auditService,jobs} = createBaseDeps();
+    const service = new ProjectOpsService(prisma,projectService,auditService,jobs);
+    projectService.ensureProjectAccess.mockResolvedValue({projectRole:"manager"});
+    projectService.ensureProjectManager.mockResolvedValue({projectRole:"manager"});
+    const event = {id:"meeting",projectId:"project-1",title:"Restricted planning",source:"manual",
+      updatedAt:new Date(),linkedRefType:"message",linkedRefId:"deleted",lineageJson:null};
+    prisma.projectEvent.findFirst.mockResolvedValue(event);
+    prisma.projectEvent.findMany.mockImplementation(async ({select}:any) => select
+      ? [{id:event.id,updatedAt:event.updatedAt,source:event.source,linkedRefType:event.linkedRefType,linkedRefId:event.linkedRefId,lineageJson:null}]
+      : [event]);
+    prisma.communicationMessage = {findMany:vi.fn().mockResolvedValue([])};
+    await expect(service.listMeetings("project-1","actor")).resolves.toEqual([]);
+    await expect(service.getMeeting("project-1","meeting","actor")).rejects.toMatchObject({statusCode:404});
+    await expect(service.deleteMeeting("project-1","meeting","actor")).rejects.toMatchObject({statusCode:404});
+    expect(prisma.projectEvent.delete).not.toHaveBeenCalled();
+    expect(auditService.record).not.toHaveBeenCalled();
+  });
+
   it("returns a default financial summary when one has not been created", async () => {
     const { prisma, projectService, auditService, jobs } = createBaseDeps();
     projectService.ensureProjectAccess.mockResolvedValue({ projectRole: "dev" });
@@ -196,7 +216,7 @@ describe("ProjectOpsService", () => {
   it("groups meetings and deadlines by day in the calendar read model", async () => {
     const { prisma, projectService, auditService, jobs } = createBaseDeps();
     projectService.ensureProjectManager.mockResolvedValue({ projectRole: "manager" });
-    prisma.projectEvent.findMany.mockResolvedValue([
+    const events = [
       {
         id: "meeting-1",
         title: "Sprint planning",
@@ -211,7 +231,9 @@ describe("ProjectOpsService", () => {
         projectId: "project-1",
         project: { id: "project-1", name: "Apollo" }
       }
-    ]);
+    ];
+    prisma.projectEvent.findMany.mockImplementation(async ({select}:any) => select
+      ? events.map(({id,linkedRefType,linkedRefId,source})=>({id,linkedRefType,linkedRefId,source})) : events);
     prisma.projectDeadline.findMany.mockResolvedValue([
       {
         id: "deadline-1",
@@ -242,7 +264,7 @@ describe("ProjectOpsService", () => {
   it("builds a project ops summary with remaining amount and recurring costs", async () => {
     const { prisma, projectService, auditService, jobs } = createBaseDeps();
     const now = new Date();
-    prisma.projectEvent.findMany.mockResolvedValue([
+    const events = [
       {
         id: "meeting-1",
         title: "Client review",
@@ -257,7 +279,9 @@ describe("ProjectOpsService", () => {
         projectId: "project-1",
         project: { id: "project-1", name: "Apollo" }
       }
-    ]);
+    ];
+    prisma.projectEvent.findMany.mockImplementation(async ({select}:any) => select
+      ? events.map(({id,linkedRefType,linkedRefId,source})=>({id,linkedRefType,linkedRefId,source})) : events);
     prisma.projectDeadline.findMany.mockResolvedValue([
       {
         id: "deadline-1",

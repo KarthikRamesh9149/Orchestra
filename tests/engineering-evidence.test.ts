@@ -1,3 +1,6 @@
+import { runApprovalDigest } from "../src/modules/agent-context/run-approval.js";
+import { runIdentity, selectedDigest } from "../src/lib/retrieval/lineage-digest.js";
+import { engineeringFixture } from "./engineering-authority-fixture.js";
 import { describe, expect, it, vi } from "vitest";
 import { EngineeringEvidenceService } from "../src/modules/engineering-evidence/service.js";
 
@@ -80,8 +83,10 @@ function createService(overrides: Record<string, unknown> = {}) {
     $queryRaw: vi.fn().mockResolvedValue([{ id: "active-link" }]),
     $transaction: (fn: any) => fn(prisma)
   });
+  const {db,revoked}=engineeringFixture(transactionalPrisma,actor.orgId);
   return {
-    service: new EngineeringEvidenceService(transactionalPrisma as any, { ENGINEERING_EVIDENCE_CONTENT_SCAN_ENABLED: false } as any, projectService as any, auditService as any),
+    revoked,
+    service: new EngineeringEvidenceService(db as any, { ENGINEERING_EVIDENCE_CONTENT_SCAN_ENABLED: false } as any, projectService as any, auditService as any),
     prisma,
     projectService,
     auditService
@@ -89,6 +94,65 @@ function createService(overrides: Record<string, unknown> = {}) {
 }
 
 describe("EngineeringEvidenceService", () => {
+  it("withdraws only the affected acceptance on duplicate receipts, then withholds a stored item when its proof changes", async () => {
+    const [sample] = await createService().prisma.agentRun.findMany();
+    const reviewed = (id: string) => ({ ...sample, id, status: "accepted", humanReviewResult: "accepted", unverifiedClaims: false,
+      requiresHumanReview: false, reviewedAt: sample.updatedAt, reviewedByUserId: "reviewer", updatedByUserId: "reviewer",
+      createdByUserId: "author", fullOutput: "private version" });
+    const first = reviewed(sample.id), second = reviewed("33333333-3333-4333-8333-333333333333");
+    const proof = (run: typeof first) => ({
+      orgId: actor.orgId, projectId, actorUserId: "reviewer", entityId: run.id, eventType: "agent_run_accepted", entityType: "agent_run",
+      payloadJson: { agentRunId: run.id, previousStatus: "completed", newStatus: "accepted", reviewResult: "accepted",
+        reviewedDigest: "1".repeat(64), resultDigest: selectedDigest(run, runIdentity), approvalDigest: runApprovalDigest("1".repeat(64), run) }
+    });
+    const events = [proof(first), proof(first), proof(second)];
+    const {service,prisma} = createService({
+      agentRun: { findMany: vi.fn().mockResolvedValue([first,second]) },
+      auditEvent: { findMany: vi.fn(async ({ where, take }) => events.filter(row=>where.entityId.in.includes(row.entityId)).slice(0,take)) }
+    });
+    const result = await service.refresh(projectId, actor, { sourceTypes: ["agent_run"] });
+    expect(result.counts.agentRuns).toBe(1);
+    const item = { ...prisma.engineeringEvidenceItem.upsert.mock.calls[0][0].create, id: "current-review", updatedAt: sample.updatedAt };
+    expect(item).toMatchObject({ providerRawId: second.id, status: "accepted" });
+    expect(JSON.stringify(item)).not.toContain("private version");
+    prisma.engineeringEvidenceItem.findMany.mockResolvedValue([item]);
+    prisma.engineeringEvidenceItem.findFirst.mockResolvedValue(item);
+    await expect(service.getEvidence(projectId, item.id, actor)).resolves.toMatchObject({ id: item.id });
+    second.fullOutput = "changed private output";
+    await expect(service.getEvidence(projectId, item.id, actor)).rejects.toMatchObject({ statusCode: 404 });
+  });
+
+  it("withholds old registry rows and all derived previews after the GitHub grant disappears", async () => {
+    const item=evidenceItem({id:"ev-authority",sourceSubType:"changed_file",filePath:"restricted.ts",
+      title:"Restricted billing",summary:"TODO remove mock",branch:"private-branch"});
+    const {service,revoked}=createService({engineeringEvidenceItem:{
+      findFirst:vi.fn().mockResolvedValue(item),findMany:vi.fn().mockResolvedValue([item])
+    }});
+    await expect(service.getEvidence(projectId,item.id,actor)).resolves.toMatchObject({id:item.id});
+    revoked.add("raw-"+item.id);
+    await expect(service.getEvidence(projectId,item.id,actor)).rejects.toMatchObject({statusCode:404});
+    const previews=await Promise.all([service.listSources(projectId,actor),service.listEvidence(projectId,actor,{limit:10}),
+      service.listMockRealRegistry(projectId,actor),service.listTodoFixme(projectId,actor),
+      service.listIntegrationSeams(projectId,actor),service.listBranchDeployTruth(projectId,actor)]);
+    expect(previews[0].counts).toEqual({});
+    expect(JSON.stringify(previews)).not.toMatch(/restricted\.ts|private-branch|Restricted billing/);
+  });
+
+  it("skips a revoked agent in registry refresh and keeps the source pin private", async () => {
+    const {service,prisma,revoked}=createService();
+    revoked.add("22222222-2222-4222-8222-222222222222");
+    const result=await service.refresh(projectId,actor,{sourceTypes:["agent_run","github"]});
+    expect(result.counts).toMatchObject({agentRuns:0,github:3});
+    const stored=prisma.engineeringEvidenceItem.upsert.mock.calls[0][0].create;
+    expect(stored.metadataJson.__lineage.refs[0]).toMatchObject({kind:"github_evidence",hash:expect.any(String)});
+    expect(prisma.engineeringEvidenceItem.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where:expect.objectContaining({OR:expect.arrayContaining([expect.objectContaining({
+        occurredAt:stored.occurredAt,OR:expect.arrayContaining([{metadataJson:{not:stored.metadataJson}}])
+      })])})
+    }));
+    expect(JSON.stringify(prisma.engineeringEvidenceItem.upsert.mock.calls)).not.toContain("Wire billing");
+    expect((service as any).toEvidenceDto(stored).metadata).not.toHaveProperty("__lineage");
+  });
   it("normalizes GitHub and agent run records into provider-neutral engineering evidence", async () => {
     const { service, prisma, projectService, auditService } = createService();
 
@@ -239,7 +303,8 @@ describe("EngineeringEvidenceService", () => {
 
 function githubEvidence(evidenceType: string, providerId: string, overrides: Record<string, unknown>) {
   return {
-    id: `github-${providerId}`,
+    id: `github-${providerId.replaceAll(":","-")}`,
+    installationId:"i",repositoryId:"r",repository:{installationId:"i"},repositoryLink:{installationId:"i",repositoryId:"r"},
     orgId: actor.orgId,
     projectId,
     repositoryLinkId: "repo-link-1",
@@ -299,7 +364,7 @@ function evidenceItem(overrides: Record<string, unknown>) {
     summary: null,
     citationJson: {},
     openTargetJson: {},
-    metadataJson: {},
+    metadataJson: {githubEvidenceId:"raw-"+String(overrides.id??"ev")},
     createdAt: new Date("2026-05-24T00:00:00Z"),
     updatedAt: new Date("2026-05-24T00:00:00Z"),
     archivedAt: null,

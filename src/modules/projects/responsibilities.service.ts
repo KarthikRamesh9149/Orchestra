@@ -7,6 +7,10 @@ import type {
 } from "@prisma/client";
 import { AppError } from "../../app/errors.js";
 import { enqueueProjectDashboardRefreshByProjectId } from "../../lib/dashboard/refresh.js";
+import {
+  authorizeLineage, authorizeProjectLineage, readLineage, sealLineage, unavailableEvidence, type Lineage
+} from "../../lib/retrieval/lineage.js";
+import { responsibilityDigest, responsibilityIdentity as authorityFields } from "../../lib/retrieval/lineage-digest.js";
 import type { JobDispatcher } from "../../lib/jobs/types.js";
 import { AuditService } from "../audit/service.js";
 import { ProjectService } from "./service.js";
@@ -15,6 +19,9 @@ import type {
   ListResponsibilitiesQuery,
   UpdateResponsibilityInput
 } from "./responsibilities.schemas.js";
+
+type Origin = { lineage: Lineage };
+type AuthorityRow = Prisma.ProjectResponsibilityGetPayload<{ select: typeof authorityFields }>;
 
 const activeResponsibilityStatuses = new Set<ProjectResponsibilityStatus>(["open", "in_progress", "blocked"]);
 
@@ -47,16 +54,17 @@ export class ProjectResponsibilitiesService {
     const page = Math.max(query.page ?? 1, 1);
     const pageSize = Math.min(query.pageSize ?? 25, 100);
     const where = this.buildListWhere(projectId, query);
-    const [totalCount, rows] = await Promise.all([
-      this.prisma.projectResponsibility.count({ where }),
-      this.prisma.projectResponsibility.findMany({
-        where,
-        include: this.assigneeInclude(),
-        orderBy: [{ status: "asc" }, { updatedAt: "desc" }],
-        skip: (page - 1) * pageSize,
-        take: pageSize
-      })
-    ]);
+    // Count only visible rows, then hydrate the visible page. A withheld row must
+    // neither occupy a page slot nor leak through search and pagination totals.
+    const orderBy = [{ status: "asc" }, { updatedAt: "desc" }, { id: "asc" }] satisfies Prisma.ProjectResponsibilityOrderByWithRelationInput[];
+    const candidates = await this.prisma.projectResponsibility.findMany({ where, select: authorityFields, orderBy });
+    const visible = await this.visibleRows(projectId, actorUserId, candidates);
+    const totalCount = visible.length;
+    const ids = visible.slice((page - 1) * pageSize, page * pageSize).map(row => row.id);
+    const pageRows = ids.length ? await this.prisma.projectResponsibility.findMany({
+      where: { ...where, id: { in: ids } }, include: this.assigneeInclude(), orderBy, take: pageSize
+    }) : [];
+    const rows = await this.visibleRows(projectId, actorUserId, pageRows);
 
     return {
       items: rows.map((row) => this.toDto(row)),
@@ -78,15 +86,18 @@ export class ProjectResponsibilitiesService {
     if (!row) {
       throw new AppError(404, "Responsibility not found", "responsibility_not_found");
     }
+    await this.requireVisible(this.prisma, projectId, actorUserId, row);
     return this.toDto(row);
   }
 
-  async createResponsibility(projectId: string, actorUserId: string, input: CreateResponsibilityInput) {
+  async createResponsibility(projectId: string, actorUserId: string, input: CreateResponsibilityInput, origin?: Origin) {
     await this.projectService.ensureProjectMemberCanManageTeamContext(projectId, actorUserId);
     const project = await this.loadProject(projectId);
     const member = input.memberId ? await this.ensureAssignableMember(projectId, input.memberId) : null;
 
     const created = await this.withTransaction(async (tx) => {
+      if (input.source === "socrates" && !origin) throw unavailableEvidence();
+      const lineageJson = await this.pinOrigin(tx, projectId, actorUserId, origin, member?.id);
       const row = await tx.projectResponsibility.create({
         data: {
           orgId: project.orgId,
@@ -97,7 +108,8 @@ export class ProjectResponsibilitiesService {
           description: input.description ?? null,
           area: input.area,
           status: input.status,
-          source: input.source,
+          source: origin ? "socrates" : input.source,
+          lineageJson,
           createdByUserId: actorUserId,
           updatedByUserId: actorUserId
         },
@@ -111,7 +123,7 @@ export class ProjectResponsibilitiesService {
         eventType: "responsibility_created",
         entityType: "project_responsibility",
         entityId: row.id,
-        payload: {
+        payload: lineageJson ? { responsibilityId: row.id, source: row.source } : {
           responsibilityId: row.id,
           title: row.title,
           area: row.area,
@@ -125,6 +137,7 @@ export class ProjectResponsibilitiesService {
     });
     await this.enqueueDashboardRefresh(projectId, "responsibility_created");
 
+    await this.requireVisible(this.prisma, projectId, actorUserId, created);
     return this.toDto(created);
   }
 
@@ -132,7 +145,8 @@ export class ProjectResponsibilitiesService {
     projectId: string,
     responsibilityId: string,
     actorUserId: string,
-    input: UpdateResponsibilityInput
+    input: UpdateResponsibilityInput,
+    origin?: Origin
   ) {
     await this.projectService.ensureProjectMemberCanManageTeamContext(projectId, actorUserId);
     const existing = await this.prisma.projectResponsibility.findFirst({
@@ -143,6 +157,7 @@ export class ProjectResponsibilitiesService {
       throw new AppError(404, "Responsibility not found", "responsibility_not_found");
     }
 
+    await this.requireVisible(this.prisma, projectId, actorUserId, existing);
     const member = Object.prototype.hasOwnProperty.call(input, "memberId") && input.memberId
       ? await this.ensureAssignableMember(projectId, input.memberId)
       : null;
@@ -160,8 +175,13 @@ export class ProjectResponsibilitiesService {
     if (input.status !== undefined) data.status = input.status;
 
     const updated = await this.withTransaction(async (tx) => {
+      await this.requireVisible(tx, projectId, actorUserId, existing);
+      if (origin || member) {
+        const lineageJson = await this.pinOrigin(tx, projectId, actorUserId, origin, member?.id, existing);
+        if (lineageJson) data.lineageJson = lineageJson;
+      }
       const row = await tx.projectResponsibility.update({
-        where: { id: existing.id },
+        where: { id: existing.id, projectId, updatedAt: existing.updatedAt },
         data,
         include: this.assigneeInclude()
       });
@@ -173,7 +193,7 @@ export class ProjectResponsibilitiesService {
         eventType: "responsibility_updated",
         entityType: "project_responsibility",
         entityId: row.id,
-        payload: {
+        payload: row.lineageJson ? { responsibilityId: row.id } : {
           responsibilityId: row.id,
           before: this.auditSnapshot(existing),
           after: this.auditSnapshot(row)
@@ -183,6 +203,7 @@ export class ProjectResponsibilitiesService {
     });
     await this.enqueueDashboardRefresh(projectId, "responsibility_updated");
 
+    await this.requireVisible(this.prisma, projectId, actorUserId, updated);
     return this.toDto(updated);
   }
 
@@ -197,7 +218,8 @@ export class ProjectResponsibilitiesService {
     }
 
     await this.withTransaction(async (tx) => {
-      await tx.projectResponsibility.delete({ where: { id: existing.id } });
+      await this.requireVisible(tx, projectId, actorUserId, existing);
+      await tx.projectResponsibility.delete({ where: { id: existing.id, projectId, updatedAt: existing.updatedAt } });
       await this.recordAudit(tx, {
         orgId: existing.orgId,
         projectId,
@@ -205,7 +227,7 @@ export class ProjectResponsibilitiesService {
         eventType: "responsibility_deleted",
         entityType: "project_responsibility",
         entityId: existing.id,
-        payload: {
+        payload: existing.lineageJson ? { responsibilityId: existing.id } : {
           responsibilityId: existing.id,
           deleted: this.auditSnapshot(existing)
         }
@@ -216,16 +238,17 @@ export class ProjectResponsibilitiesService {
     return { ok: true, deletedId: existing.id };
   }
 
-  async buildProjectResponsibilitySummary(projectId: string) {
-    const rows = await this.prisma.projectResponsibility.findMany({
+  async buildProjectResponsibilitySummary(projectId: string, actorUserId: string | null = null, db: Prisma.TransactionClient = this.prisma) {
+    const rows = await db.projectResponsibility.findMany({
       where: { projectId },
       include: this.assigneeInclude(),
       orderBy: [{ status: "asc" }, { updatedAt: "desc" }]
     });
-    return buildResponsibilitySummary(projectId, rows.map((row) => this.toDto(row)));
+    const visible = await this.visibleRows(projectId, actorUserId, rows, db);
+    return buildResponsibilitySummary(projectId, visible.map((row) => this.toDto(row)));
   }
 
-  async getResponsibilitiesForRetrieval(projectId: string, query: string, limit = 8) {
+  async getResponsibilitiesForRetrieval(projectId: string, query: string, limit = 8, actorUserId: string | null = null) {
     const tokens = tokenize(query);
     const rows = await this.prisma.projectResponsibility.findMany({
       where: { projectId },
@@ -234,12 +257,48 @@ export class ProjectResponsibilitiesService {
       take: 100
     });
 
-    return rows
+    return (await this.visibleRows(projectId, actorUserId, rows))
       .map((row) => ({ row, score: scoreResponsibility(row, tokens) }))
       .filter((item) => item.score > 0)
       .sort((left, right) => right.score - left.score)
       .slice(0, limit)
       .map((item) => this.toDto(item.row));
+  }
+
+  private async visibleRows<T extends AuthorityRow>(projectId: string, actorUserId: string | null, rows: T[],
+    db: Prisma.TransactionClient = this.prisma): Promise<T[]> {
+    const visible: T[] = [];
+    for (let index = 0; index < rows.length; index += 256) {
+      const batch = rows.slice(index, index + 256);
+      const groups = batch.map(row => [{
+        kind: "responsibility", id: row.id, hash: responsibilityDigest(row)
+      }]);
+      const grants = actorUserId === null
+        ? await authorizeProjectLineage(db, projectId, groups)
+        : await authorizeLineage(db, projectId, actorUserId, groups);
+      visible.push(...batch.filter((_, i) => grants[i]));
+    }
+    return visible;
+  }
+
+  private async requireVisible(db: Prisma.TransactionClient, projectId: string, actorUserId: string, row: AuthorityRow) {
+    if (!(await this.visibleRows(projectId, actorUserId, [row], db)).length) throw unavailableEvidence();
+  }
+
+  private async pinOrigin(db: Prisma.TransactionClient, projectId: string, actorUserId: string,
+    origin?: Origin, memberId?: string, existing?: AuthorityRow) {
+    const inherited = existing?.lineageJson == null ? [] : readLineage(existing.lineageJson);
+    const incoming = origin ? readLineage({ __lineage: origin.lineage }) : [];
+    if (!inherited || !incoming || (origin && !incoming.length)) throw unavailableEvidence();
+    if (memberId && !(await authorizeLineage(db, projectId, actorUserId, [[{ kind: "member", id: memberId }]]))[0]) {
+      throw unavailableEvidence();
+    }
+    if (!origin) return undefined;
+    const sealed = await sealLineage(db, projectId, actorUserId, [...inherited, ...incoming]);
+    // A message grounded in the version being replaced would become circular
+    // and unreadable as soon as the update commits.
+    if (existing && sealed.refs.some(ref => ref.kind === "responsibility" && ref.id === existing.id)) throw unavailableEvidence();
+    return { __lineage: sealed };
   }
 
   private buildListWhere(projectId: string, query: ListResponsibilitiesQuery): Prisma.ProjectResponsibilityWhereInput {

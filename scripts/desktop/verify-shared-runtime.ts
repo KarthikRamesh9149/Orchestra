@@ -10,11 +10,12 @@ assert.equal(account.email,'owner@qualification.invalid','This harness accepts o
 const manifest=await inspectSharedServer(origin),passed:string[]=[];
 const make=()=>{let grant:SharedGrant|null=null;const store={read:async()=>grant,write:async(value:SharedGrant|null)=>{grant=value;}};return {client:new SharedHttp({id:randomUUID(),name:'Synthetic shared server',origin,serverId:manifest.serverId},store),store};};
 const owner=make(),developer=make();
-async function call(client:SharedHttp,path:string,method='GET',body?:unknown,expected=200){
+async function call(client:SharedHttp,path:string,method='GET',body?:unknown,expected=200,expectedCode?:string){
  const result=await client.handle(new Request('orchestra://app'+path,{method,headers:{'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)}));
  const payload=await result.json() as {data:any;error?:{code:string;message:string}};
  assert.equal(result.status,expected,`${method} ${path}: ${payload.error?.code??'unexpected status'}`);
  assert.equal(result.headers.get('set-cookie'),null);assert.equal(result.headers.get('cache-control'),'no-store');
+ if(expectedCode)assert.equal(payload.error?.code,expectedCode);
  return payload.data;
 }
 const record=(name:string)=>{passed.push(name);console.log('PASS',name);};
@@ -51,14 +52,35 @@ try{
  const [header,encoded]=before.accessToken.split('.'),claims=JSON.parse(Buffer.from(encoded!,'base64url').toString());claims.exp=Math.floor(Date.now()/1000)-10;
  const unsigned=header+'.'+Buffer.from(JSON.stringify(claims)).toString('base64url');
  await owner.store.write({...before,accessToken:unsigned+'.'+createHmac('sha256',config.JWT_ACCESS_SECRET).update(unsigned).digest('base64url')});
- await call(owner.client,'/v1/auth/bootstrap','POST',{sessionMode:'browser'});assert.notEqual((await owner.store.read())?.refreshToken,before.refreshToken);record('expired access session rotates its protected refresh grant');
+ await call(owner.client,'/v1/auth/bootstrap','POST',{sessionMode:'browser'});assert((await owner.store.read())?.refreshToken!==before.refreshToken,'The saved session did not rotate');record('expired access session rotates its protected refresh grant');
  await call(developer.client,'/v1/me/sessions/revoke-all','POST',{includeCurrent:false});assert(await developer.store.read());
  await call(developer.client,'/v1/auth/bootstrap','POST',{});record('revoke other sessions preserves the current authorized login');
  await call(developer.client,'/v1/auth/logout','POST',{});assert.equal(await developer.store.read(),null);await call(developer.client,'/v1/auth/bootstrap','POST',{sessionMode:'browser'},401);record('logout removes the isolated grant and prevents silent relogin');
  const current=await owner.store.read();assert(current);
  const [logoutHeader,logoutEncoded]=current.accessToken.split('.'),logoutClaims=JSON.parse(Buffer.from(logoutEncoded!,'base64url').toString());logoutClaims.exp=Math.floor(Date.now()/1000)-10;
  const logoutUnsigned=logoutHeader+'.'+Buffer.from(JSON.stringify(logoutClaims)).toString('base64url');
- await owner.store.write({...current,accessToken:logoutUnsigned+'.'+createHmac('sha256',config.JWT_ACCESS_SECRET).update(logoutUnsigned).digest('base64url')});
- await call(owner.client,'/v1/auth/logout','POST',{});assert.equal(await owner.store.read(),null);record('expired access logout refreshes then revokes the authoritative session');
+ // Replacing a signed token changes the saved identity. A window that saw
+ // the old identity must refuse sign-out even when the refresh token matches.
+ const replacement={...current,accessToken:logoutUnsigned+'.'+createHmac('sha256',config.JWT_ACCESS_SECRET).update(logoutUnsigned).digest('base64url')};
+ await owner.store.write(replacement);
+ await call(owner.client,'/v1/auth/logout','POST',{},409,'shared_session_changed');
+ assert((await owner.store.read())===replacement,'A stale window altered the saved session');
+ record('stale sign-out cannot revoke a replacement credential');
+ // A restarted transport first encounters this expired token at sign-out.
+ // Observe real HTTPS status transitions without logging bodies or credentials.
+ const transitions:string[]=[];
+ const restarted=new SharedHttp({id:randomUUID(),name:'Restarted sign-out',origin,serverId:manifest.serverId},owner.store,async(url,init)=>{
+  const response=await fetch(url,init);
+  const path=new URL(url).pathname;
+  if(init.method==='POST')transitions.push(path+' '+response.status);
+  return response;
+ });
+ try{
+  await call(restarted,'/v1/auth/logout','POST',{});
+  assert.deepEqual(transitions,['/v1/auth/logout 401','/v1/auth/refresh 200','/v1/auth/logout 200']);
+  assert((await owner.store.read())===null,'Sign-out retained a grant');
+  await call(restarted,'/v1/auth/bootstrap','POST',{},401,'shared_session_required');
+  record('expired access logout refreshes then revokes the authoritative session');
+ }finally{restarted.close();}
  await writeFile(resolve('.desktop/step6-shared-runtime.json'),JSON.stringify({mode:'single-machine-real-HTTPS-and-PostgreSQL',origin,serverId:manifest.serverId,projectId,passed,twoComputerGate:'pending',aiCalls:0},null,2));
 }finally{owner.client.close();developer.client.close();}

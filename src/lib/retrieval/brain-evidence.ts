@@ -1,3 +1,5 @@
+import { proposalEvidenceText } from "../../modules/changes/approval-wording.js";
+import { hasRecordedApproval, canReadCommunicationMessage, readableCommunicationSelect, readableCommunicationWhere } from "./source-access.js";
 import type { PrismaClient } from "@prisma/client";
 import type { RetrievalCandidate, RetrievalPlan } from "./types.js";
 import { defaultClientShareConfig } from "../../modules/client-view/client-view.schemas.js";
@@ -305,11 +307,11 @@ export async function loadLinkedEvidenceForCandidates(
 
   if (messageIds.size > 0 && plan.roleSafety.allowInternalMessages) {
     const messages = await prisma.communicationMessage.findMany({
-      where: { projectId, id: { in: Array.from(messageIds) }, isDeletedByProvider: false },
-      include: { thread: true },
+      where: { ...readableCommunicationWhere(projectId), id: { in: Array.from(messageIds) } },
+      include: { thread: true, connector: readableCommunicationSelect.connector },
       take: 12,
     });
-    for (const message of messages) {
+    for (const message of messages.filter(canReadCommunicationMessage)) {
       const lex = lexicalScore(query, message.bodyText);
       linked.push({
         id: message.id,
@@ -319,6 +321,7 @@ export async function loadLinkedEvidenceForCandidates(
         label: `${message.senderLabel} (${message.thread.subject ?? "thread"})`,
         containerId: message.threadId,
         messageId: message.id,
+        sourceBodyHash: message.bodyHash,
         threadId: message.threadId,
         artifactVersionId: candidates[0]?.artifactVersionId,
         sourcePrecedence: "communication_evidence",
@@ -342,11 +345,13 @@ export async function loadLinkedEvidenceForCandidates(
 
   if (proposalIds.size > 0 && plan.roleSafety.allowInternalChanges) {
     const proposals = await prisma.specChangeProposal.findMany({
-      where: { projectId, id: { in: Array.from(proposalIds) }, status: "accepted" },
+      where: { projectId, id: { in: Array.from(proposalIds) }, status: "accepted", acceptedBy: { not: null }, acceptedAt: { not: null } },
       take: 8,
     });
     for (const proposal of proposals) {
-      const content = `${proposal.title}: ${proposal.summary}`;
+      if (!hasRecordedApproval(proposal)) continue;
+      const content = proposalEvidenceText(proposal);
+      if (content === null) continue;
       const lex = lexicalScore(query, content);
       linked.push({
         id: proposal.id,
@@ -376,10 +381,11 @@ export async function loadLinkedEvidenceForCandidates(
 
   if (decisionIds.size > 0 && plan.roleSafety.allowInternalDecisions) {
     const decisions = await prisma.decisionRecord.findMany({
-      where: { projectId, id: { in: Array.from(decisionIds) }, status: "accepted" },
+      where: { projectId, id: { in: Array.from(decisionIds) }, status: "accepted", acceptedBy: { not: null }, acceptedAt: { not: null } },
       take: 8,
     });
     for (const decision of decisions) {
+      if (!hasRecordedApproval(decision)) continue;
       const content = `Decision: ${decision.title} — ${decision.statement}`;
       const lex = lexicalScore(query, content);
       linked.push({

@@ -1334,6 +1334,7 @@ model ProjectJoinCodeRedemption {
 }
 
 model ProjectResponsibility {
+  lineageJson Json? @map("lineage_json")
   id              String                      @id @default(uuid()) @db.Uuid
   orgId           String                      @map("org_id") @db.Uuid
   projectId       String                      @map("project_id") @db.Uuid
@@ -1364,6 +1365,7 @@ model ProjectResponsibility {
 }
 
 model ProjectContextEntry {
+  lineageJson Json? @map("lineage_json")
   id                String                   @id @default(uuid()) @db.Uuid
   orgId             String                   @map("org_id") @db.Uuid
   projectId         String                   @map("project_id") @db.Uuid
@@ -1464,6 +1466,7 @@ model ProjectContextAttachment {
 }
 
 model ProjectDiagram {
+  lineageJson Json? @map("lineage_json")
   id                           String               @id @default(uuid()) @db.Uuid
   orgId                        String               @map("org_id") @db.Uuid
   projectId                    String               @map("project_id") @db.Uuid
@@ -1569,6 +1572,7 @@ model Document {
 }
 
 model DocumentVersion {
+  lineageJson Json? @map("lineage_json")
   id               String                  @id @default(uuid()) @db.Uuid
   documentId       String                  @map("document_id") @db.Uuid
   projectId        String                  @map("project_id") @db.Uuid
@@ -1772,6 +1776,7 @@ model BrainSectionLink {
 }
 
 model SpecChangeProposal {
+  lineageJson Json? @map("lineage_json")
   id                           String                   @id @default(uuid()) @db.Uuid
   projectId                    String                   @map("project_id") @db.Uuid
   title                        String
@@ -2300,6 +2305,7 @@ model SocratesOpenTarget {
 }
 
 model SocratesSuggestion {
+  lineageJson Json? @map("lineage_json")
   id              String              @id @default(uuid()) @db.Uuid
   sessionId       String              @map("session_id") @db.Uuid
   pageContext     SocratesPageContext @map("page_context")
@@ -2364,6 +2370,7 @@ model DashboardSnapshot {
 }
 
 model ProjectEvent {
+  lineageJson Json? @map("lineage_json")
   id                    String              @id @default(uuid()) @db.Uuid
   orgId                 String              @map("org_id") @db.Uuid
   projectId             String              @map("project_id") @db.Uuid
@@ -2731,6 +2738,7 @@ model ProjectSubscription {
 }
 
 model LiveDocSectionDraft {
+  lineageJson Json? @map("lineage_json")
   id                      String                   @id @default(uuid()) @db.Uuid
   projectId               String                   @map("project_id") @db.Uuid
   artifactVersionId       String?                  @map("artifact_version_id") @db.Uuid
@@ -2763,6 +2771,7 @@ model LiveDocSectionDraft {
 }
 
 model LiveDocComment {
+  lineageJson Json? @map("lineage_json")
   id           String               @id @default(uuid()) @db.Uuid
   projectId    String               @map("project_id") @db.Uuid
   sectionKey   String               @map("section_key")
@@ -2783,6 +2792,7 @@ model LiveDocComment {
 }
 
 model LiveDocSectionRevision {
+  lineageJson Json? @map("lineage_json")
   id                      String                   @id @default(uuid()) @db.Uuid
   projectId               String                   @map("project_id") @db.Uuid
   sectionKey              String                   @map("section_key")

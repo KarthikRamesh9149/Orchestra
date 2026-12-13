@@ -1,7 +1,7 @@
+import { diagnosticMessage } from "../../lib/jobs/provider-diagnostics.js";
 import type { CommunicationProvider, PrismaClient } from "@prisma/client";
 import type { AppEnv } from "../../config/env.js";
 import { getProviderReadiness } from "../communications/provider-readiness.js";
-import { sanitizeCommunicationErrorMessage } from "../communications/redaction.js";
 import type { ProjectService } from "../projects/service.js";
 import type { CalendarConnectionsService } from "../project-ops/calendar-connections.service.js";
 import type { GitHubIntegrationService } from "../github/service.js";
@@ -79,7 +79,7 @@ export class IntegrationManagementService {
       degraded: Boolean(connector?.lastError),
       needsReauth: connector?.status === "error",
       lastSyncedAt: connector?.lastSyncedAt?.toISOString() ?? null,
-      lastError: sanitizeCommunicationErrorMessage(connector?.lastError ?? null),
+      lastError: diagnosticMessage("connector", connector?.lastError),
       availableActions: [
         ...(!connected && readiness.canConnect ? ["connect"] : []),
         ...(connected && readiness.canSync ? ["sync"] : []),
@@ -119,7 +119,7 @@ export class IntegrationManagementService {
       degraded: Boolean(connector?.lastError) || readiness.state === "readiness_gated",
       needsReauth: connector?.status === "error",
       lastSyncedAt: connector?.lastSyncedAt?.toISOString() ?? null,
-      lastError: sanitizeCommunicationErrorMessage(connector?.lastError ?? null),
+      lastError: diagnosticMessage("connector", connector?.lastError),
       availableActions: [
         ...(readiness.state === "enabled" && readiness.canConnect ? ["connect"] : []),
         ...(readiness.canManualImport ? ["manual_import"] : []),
@@ -183,7 +183,7 @@ export class IntegrationManagementService {
       degraded: Boolean(status.error) || status.webhookState.status === "fallback",
       needsReauth: status.connection?.status === "error",
       lastSyncedAt: status.lastSyncedAt,
-      lastError: sanitizeCommunicationErrorMessage(status.error),
+      lastError: diagnosticMessage("calendar", status.error),
       availableActions: [
         ...(releaseValidated && status.configured && !status.connected ? ["connect"] : []),
         ...(status.connected ? ["disconnect"] : []),
@@ -196,7 +196,7 @@ export class IntegrationManagementService {
       writeActionsEnabled: false,
       limitations: [
         ...(releaseValidated ? [] : [PROVIDER_RELEASE_VALIDATION_REASON]),
-        ...(status.webhookState.reason ? [status.webhookState.reason] : [])
+        ...(status.webhookState.reason ? [diagnosticMessage("calendarWatch", status.webhookState.reason)!] : [])
       ]
     };
   }
@@ -215,7 +215,7 @@ export class IntegrationManagementService {
       degraded: status.state === "error" || Boolean(status.connection?.lastError),
       needsReauth: status.state === "needs_reauth",
       lastSyncedAt: status.connection?.lastSyncedAt ?? status.latestSyncRun?.finishedAt ?? null,
-      lastError: sanitizeCommunicationErrorMessage(status.connection?.lastError ?? status.latestSyncRun?.errorMessage ?? null),
+      lastError: diagnosticMessage("drive", status.connection?.lastError ?? status.latestSyncRun?.errorMessage),
       availableActions: [
         ...(releaseValidated && status.configured && !connected ? ["connect"] : []),
         ...(connected ? ["disconnect"] : []),

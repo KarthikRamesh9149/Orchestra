@@ -81,6 +81,21 @@ describe("Deep Research citation contract", () => {
     const named = ["doc-a", "doc-b"].map(documentId => ({ ...card, openTarget: { targetRef: { documentId } } }));
     expect(buildDeepResearchSources(named, [])).toHaveLength(2);
   });
+  it("keeps each section destination while counting the two sections as one document", () => {
+    const documentId = "11111111-1111-4111-8111-111111111111";
+    const documentVersionId = "22222222-2222-4222-8222-222222222222";
+    const cards = ["launch", "delivery", "launch"].map((anchorId, i) => ({
+      ...card, evidenceId: "chunk-" + i,
+      openTarget: { targetType: "document_section", targetRef: { documentId, documentVersionId, anchorId } }
+    }));
+    const base = "/memory/docs/" + documentId + "/view?versionId=" + documentVersionId;
+    expect(buildDeepResearchSources(cards, [])).toMatchObject([
+      { ref: "E1", refs: ["E1", "E3"], href: base + "#launch" },
+      { ref: "E2", refs: ["E2"], href: base + "#delivery" }
+    ]);
+    expect(computeStats(cards, [], Date.now())).toMatchObject({ totalSources: 1, docs: 1 });
+  });
+
   it("preserves exact Slack, Brain, document-revision and GitHub destinations", () => {
     const id = "11111111-1111-4111-8111-111111111111";
     const versionId = "22222222-2222-4222-8222-222222222222";

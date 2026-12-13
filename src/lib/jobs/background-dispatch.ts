@@ -1,20 +1,9 @@
 import type { PrismaClient } from "@prisma/client";
 import type { JobDispatcher, JobName } from "./types.js";
 
-function sanitizeBackgroundDispatchError(error: unknown) {
-  if (error instanceof Error && error.message.trim()) {
-    return error.message.slice(0, 500);
-  }
-  if (typeof error === "string" && error.trim()) {
-    return error.slice(0, 500);
-  }
-  return "Background job dispatch failed";
-}
-
 async function markPendingJobDispatchFailed(
   prisma: Pick<PrismaClient, "jobRun">,
-  idempotencyKey: string,
-  error: unknown
+  idempotencyKey: string
 ) {
   try {
     await prisma.jobRun.updateMany({
@@ -25,7 +14,7 @@ async function markPendingJobDispatchFailed(
       data: {
         status: "failed",
         finishedAt: new Date(),
-        lastError: sanitizeBackgroundDispatchError(error)
+        lastError: "background_dispatch_failed"
       }
     });
   } catch {
@@ -41,13 +30,17 @@ export function enqueueJobInBackground<TPayload>(
   idempotencyKey: string,
   onFailure?: () => Promise<unknown>
 ) {
-  const failed = async (error: unknown) => {
-    await markPendingJobDispatchFailed(prisma, idempotencyKey, error);
-    await onFailure?.().catch(() => undefined);
+  const failed = async () => {
+    await markPendingJobDispatchFailed(prisma, idempotencyKey);
+    try {
+      await onFailure?.();
+    } catch {
+      // Follow-up telemetry is best effort for both throws and rejections.
+    }
   };
   try {
     void Promise.resolve(jobs.enqueue(name, payload, idempotencyKey)).catch(failed);
-  } catch (error) {
-    void failed(error);
+  } catch {
+    void failed();
   }
 }

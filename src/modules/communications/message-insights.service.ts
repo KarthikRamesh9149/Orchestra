@@ -1,8 +1,13 @@
+import { workerErrorCode } from "../../lib/jobs/worker-errors.js";
+import { withAiDispatch } from "../../lib/ai/dispatch.js";
+import { withCommittedWorkerRead } from "../../lib/jobs/committed-read.js";
+import { unavailableEvidence } from "../../lib/retrieval/lineage.js";
+import { assertCommunicationInputs, classifierInputs, insightRefs, visibleCommunicationRows } from "./insight-authority.js";
 import type { PrismaClient } from "@prisma/client";
 import { Prisma } from "@prisma/client";
 import type { AppEnv } from "../../config/env.js";
 import { buildMessageIntelligenceTelemetry, estimateAiCost, estimateTokens, getModelForTask, persistAiTelemetry, pricingFromEnv, type AiLimiter } from "../../lib/ai-ops/index.js";
-import { getAggregateCache, setAggregateCache } from "../../lib/dashboard/aggregate-cache.js";
+import { withoutLineage } from "../../lib/retrieval/lineage.js";
 import { enqueueProjectDashboardRefreshByProjectId } from "../../lib/dashboard/refresh.js";
 import { enqueueJobInBackground } from "../../lib/jobs/background-dispatch.js";
 import { jobKeys } from "../../lib/jobs/keys.js";
@@ -20,8 +25,6 @@ import { ImpactResolverService } from "./impact-resolver.service.js";
 function toNumber(value: Prisma.Decimal | number) {
   return value instanceof Prisma.Decimal ? value.toNumber() : value;
 }
-
-const COMMUNICATION_REVIEW_CACHE_TTL_MS = 60_000;
 
 function normalizeText(value: string) {
   return value.toLowerCase();
@@ -176,7 +179,7 @@ export class MessageInsightsService {
   ) {
     await ensureCommunicationReadAccess(this.projectService, projectId, actorUserId);
 
-    const items = await this.prisma.messageInsight.findMany({
+    const readBatch = (cursor?: string) => this.prisma.messageInsight.findMany({
       where: {
         projectId,
         ...(query.status ? { status: query.status as never } : {}),
@@ -193,10 +196,20 @@ export class MessageInsightsService {
         thread: true
       },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-      ...(query.cursor ? { cursor: { id: query.cursor }, skip: 1 } : {}),
+      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
       take: query.limit + 1
     });
 
+    const items: Awaited<ReturnType<typeof readBatch>> = [];
+    let cursor = query.cursor;
+    while (items.length <= query.limit) {
+      const batch = await readBatch(cursor);
+      items.push(...await visibleCommunicationRows(this.prisma, projectId, actorUserId, batch,
+        row => insightRefs("message_insight", row)));
+      const next = batch.at(-1)?.id;
+      if (batch.length <= query.limit || !next || next === cursor) break;
+      cursor = next;
+    }
     const hasMore = items.length > query.limit;
     const page = items.slice(0, query.limit);
 
@@ -224,9 +237,10 @@ export class MessageInsightsService {
       }
     });
 
+    await assertCommunicationInputs(this.prisma, projectId, actorUserId, insightRefs("message_insight", insight));
     return {
       ...this.mapInsightSummary(insight),
-      evidence: insight.evidenceJson,
+      evidence: withoutLineage(insight.evidenceJson),
       oldUnderstanding: insight.oldUnderstandingJson,
       newUnderstanding: insight.newUnderstandingJson,
       impactSummary: insight.impactSummaryJson,
@@ -240,7 +254,7 @@ export class MessageInsightsService {
             decisionRecordId: insight.generatedProposal.decisionRecordId
           }
         : null,
-      generatedDecision: insight.generatedDecision
+      generatedDecision: insight.generatedDecision && insight.generatedProposal?.decisionRecordId === insight.generatedDecision.id
         ? {
             id: insight.generatedDecision.id,
             title: insight.generatedDecision.title,
@@ -261,6 +275,7 @@ export class MessageInsightsService {
       where: { id: insightId, projectId },
       select: { id: true }
     });
+    await assertCommunicationInputs(this.prisma, projectId, actorUserId, insightRefs("message_insight", insight));
     await this.prisma.messageInsight.update({
       where: { id: insight.id },
       data: { status: "ignored" }
@@ -280,7 +295,7 @@ export class MessageInsightsService {
     return this.get(projectId, insightId, actorUserId);
   }
 
-  async classifyMessage(projectId: string, messageId: string, actorUserId: string | null) {
+  async classifyMessage(projectId: string, messageId: string, actorUserId: string | null, queuedKey?: string) {
     if (actorUserId) {
       await this.projectService.ensureProjectTruthApprover(projectId, actorUserId);
     }
@@ -296,6 +311,9 @@ export class MessageInsightsService {
     }
 
     const context = await this.impactResolver.buildMessageContext(projectId, messageId);
+    if (queuedKey !== undefined && queuedKey !== jobKeys.classifyMessageInsight(messageId, context.target.bodyHash)) {
+      throw unavailableEvidence();
+    }
     const existingInsight = await this.prisma.messageInsight.findUnique?.({
       where: {
         messageId_bodyHash: {
@@ -306,6 +324,7 @@ export class MessageInsightsService {
       include: { message: true, thread: true }
     });
     if (existingInsight) {
+      await assertCommunicationInputs(this.prisma, projectId, actorUserId, insightRefs("message_insight", existingInsight));
       if (actorUserId) {
         return this.get(projectId, existingInsight.id, actorUserId);
       }
@@ -328,15 +347,18 @@ export class MessageInsightsService {
     });
     const modelSelection = getModelForTask("message_classification", {}, this.env);
 
-    const output = await this.generationProvider.generateObject({
-      schema: communicationInsightOutputSchema,
-      systemPrompt: buildInsightClassifierSystemPrompt(),
-      prompt,
-      model: modelSelection.model,
-      timeoutMs: this.env.SOCRATES_GENERATION_TIMEOUT_MS,
-      task: "message_classification",
-      fallback: () => this.heuristicFallback(context.target.bodyText, context.candidateSections, context.candidateBrainNodes)
-    });
+    const refs = classifierInputs(context.lineage);
+    await withCommittedWorkerRead(this.prisma, fresh => assertCommunicationInputs(fresh, projectId, actorUserId, refs));
+    const output = await withAiDispatch(() => withCommittedWorkerRead(this.prisma, fresh => assertCommunicationInputs(fresh, projectId, actorUserId, refs)), () =>
+      this.generationProvider.generateObject({
+        schema: communicationInsightOutputSchema,
+        systemPrompt: buildInsightClassifierSystemPrompt(),
+        prompt,
+        model: modelSelection.model,
+        timeoutMs: this.env.SOCRATES_GENERATION_TIMEOUT_MS,
+        task: "message_classification",
+        fallback: () => this.heuristicFallback(context.target.bodyText, context.candidateSections, context.candidateBrainNodes)
+      }));
 
     const policy = evaluateCommunicationTruthPolicy(output, context.candidateSections, context.candidateBrainNodes, {
       requireBrainNodeRefs: this.env.BETA_PRODUCT_BRAIN_MUTATION_FROM_COMMUNICATIONS !== false,
@@ -369,6 +391,7 @@ export class MessageInsightsService {
       classifierFallbackUsed: this.generationProvider.constructor.name.includes("Mock")
     };
 
+    await withCommittedWorkerRead(this.prisma, fresh => assertCommunicationInputs(fresh, projectId, actorUserId, refs));
     const insight = await this.prisma.messageInsight.upsert({
       where: {
         messageId_bodyHash: {
@@ -395,6 +418,7 @@ export class MessageInsightsService {
           brainNodeIds: validatedRefs.brainNodeIds
         },
         evidenceJson: {
+          __lineage: context.lineage,
           sourceMessageIds: [context.target.id],
           threadId: context.thread.id,
           candidateSectionIds: context.candidateSections.map((item) => item.id),
@@ -429,6 +453,7 @@ export class MessageInsightsService {
           brainNodeIds: validatedRefs.brainNodeIds
         },
         evidenceJson: {
+          __lineage: context.lineage,
           sourceMessageIds: [context.target.id],
           threadId: context.thread.id,
           candidateSectionIds: context.candidateSections.map((item) => item.id),
@@ -578,6 +603,7 @@ export class MessageInsightsService {
       where: { id: insight.id, projectId },
       include: { message: true, thread: true }
     });
+    await assertCommunicationInputs(this.prisma, projectId, actorUserId, insightRefs("message_insight", stored));
     return this.mapInsightSummary(stored);
   }
 
@@ -604,7 +630,7 @@ export class MessageInsightsService {
     }
 
     try {
-      const result = await this.classifyMessage(input.projectId, input.messageId, null);
+      const result = await this.classifyMessage(input.projectId, input.messageId, null, input.idempotencyKey ?? "");
       if (input.idempotencyKey) {
         await this.prisma.jobRun.update({
           where: { idempotencyKey: input.idempotencyKey },
@@ -619,7 +645,7 @@ export class MessageInsightsService {
           data: {
             status: "failed",
             finishedAt: new Date(),
-            lastError: error instanceof Error ? error.message : "Unknown message insight classification error"
+            lastError: workerErrorCode(error)
           }
         });
       }
@@ -660,13 +686,7 @@ export class MessageInsightsService {
 
   async getReviewQueue(projectId: string, actorUserId: string) {
     await ensureCommunicationReadAccess(this.projectService, projectId, actorUserId);
-    const cacheKey = `${projectId}:review-queue`;
-    const cached = getAggregateCache<any>("communication-review", cacheKey, COMMUNICATION_REVIEW_CACHE_TTL_MS);
-    if (cached) {
-      return cached;
-    }
-
-    const [insights, proposals, decisions] = await Promise.all([
+    const [rawInsights, rawProposals, rawDecisions] = await Promise.all([
       this.prisma.messageInsight.findMany({
         where: {
           projectId,
@@ -745,13 +765,20 @@ export class MessageInsightsService {
           id: true,
           title: true,
           statement: true,
-          status: true
+          status: true,
+          proposals: { select: { id: true } }
         },
         orderBy: { createdAt: "desc" },
         take: 10
       })
     ]);
 
+    const [insights, proposals, decisions] = await Promise.all([
+      visibleCommunicationRows(this.prisma, projectId, actorUserId, rawInsights, row => insightRefs("message_insight", row)),
+      visibleCommunicationRows(this.prisma, projectId, actorUserId, rawProposals, row => [{ kind: "change_proposal", id: row.id }]),
+      visibleCommunicationRows(this.prisma, projectId, actorUserId, rawDecisions, row =>
+        row.proposals.length ? row.proposals.map(proposal => ({ kind: "change_proposal", id: proposal.id })) : null)
+    ]);
     const payload = {
       pendingInsights: insights.map((item) => this.mapInsightSummary(item)),
       generatedProposals: proposals.map((proposal) => ({
@@ -779,7 +806,6 @@ export class MessageInsightsService {
         }
       }))
     };
-    setAggregateCache("communication-review", cacheKey, payload);
     return payload;
   }
 

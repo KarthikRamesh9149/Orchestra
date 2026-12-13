@@ -1,4 +1,4 @@
-import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { Readable } from "node:stream";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import type { AppEnv } from "../../config/env.js";
@@ -27,8 +27,10 @@ export class S3StorageDriver implements StorageDriver {
       throw new Error("S3_BUCKET must be configured for s3 storage driver.");
     }
 
-    await this.client.send(
+    const exclusive = input.key.startsWith("transfers/");
+    const receipt = await this.client.send(
       new PutObjectCommand({
+        ...(exclusive ? { IfNoneMatch: "*" } : {}),
         Bucket: this.env.S3_BUCKET,
         Key: input.key,
         Body: input.body,
@@ -36,7 +38,8 @@ export class S3StorageDriver implements StorageDriver {
       })
     );
 
-    return { key: input.key, size: input.body.length };
+    const version = exclusive && receipt.VersionId && receipt.VersionId !== "null" ? receipt.VersionId : undefined;
+    return { key: input.key, size: input.body.length, ...(version ? { version } : {}) };
   }
 
   async getObject(key: string): Promise<Buffer> {
@@ -84,7 +87,24 @@ export class S3StorageDriver implements StorageDriver {
     );
   }
 
+  async isObjectCurrent(file: StoredFile) {
+    if (!this.env.S3_BUCKET || !file.key.startsWith("transfers/") || !file.version || file.version === "null") return false;
+    const head = await this.client.send(new HeadObjectCommand({ Bucket: this.env.S3_BUCKET, Key: file.key }));
+    return head.VersionId === file.version && head.ContentLength === file.size;
+  }
+
+  async deleteObjectIfCurrent(file: StoredFile, sha256: string) {
+    if (!/^[a-f0-9]{64}$/.test(sha256) || !file.key.endsWith("/" + sha256) || !await this.isObjectCurrent(file)) return false;
+    // An unversioned bucket cannot prove ownership after a read. Never
+    // issue a key-only delete or install a delete marker over another writer.
+    const receipt = await this.client.send(new DeleteObjectCommand({
+      Bucket: this.env.S3_BUCKET, Key: file.key, VersionId: file.version
+    }));
+    return receipt.VersionId === file.version;
+  }
+
   async deleteObject(key: string) {
+    if (key.startsWith("transfers/")) throw new Error("Transfer cleanup requires the original version");
     if (!this.env.S3_BUCKET) {
       throw new Error("S3_BUCKET must be configured for s3 storage driver.");
     }

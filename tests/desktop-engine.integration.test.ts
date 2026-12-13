@@ -1,3 +1,4 @@
+import { PDFDocument } from "pdf-lib";
 import { PrismaClient } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp } from 'node:fs/promises';
@@ -99,6 +100,28 @@ describe.skipIf(!enabled)('real restricted desktop engine',()=>{
    for(let n=0;n<30&&await engine.worker.runOnce();n++){}
    expect(await owner.liveDocSectionRevision.count({where:{proposalId:proposal.id}})).toBe(1);
    expect((await owner.specChangeProposal.findUniqueOrThrow({where:{id:proposal.id}})).acceptedBrainVersionId).toBeTruthy();
+   const history=await services.liveDocService.getSectionHistory(project.id,'doc:'+section.id,user.id);
+   expect(history.revisions.find(r=>r.proposal?.proposalId===proposal.id)?.eventType).toBe('proposal_accepted');
+   expect(history.section.currentContent).toContain('three reviewers');
+   const pack=await services.agentContextPackService.createPack(project.id,user.id,{
+    taskPrompt:'Review launch approval requirements',taskType:'implementation',sourceMode:'task_prompt',budgetPreset:'detailed',visibility:'internal'
+   });
+   expect(pack.sources.some(s=>s.sourceRefType==='document_section'&&s.sourceRefId===section.id)).toBe(true);
+   expect(pack.sources.some(s=>s.sourceRefType==='change_proposal'&&s.evidenceStatus==='accepted_change')).toBe(true);
+   const pdf=await PDFDocument.create();
+   pdf.addPage().drawText('Historical quota is 900 units.');
+   pdf.addPage();
+   pdf.addPage().drawText('Firwood quota is 135 units.');
+   const pageDoc=await services.documentService.uploadFile({projectId:project.id,actorUserId:user.id,kind:'reference',
+    title:'Firwood standards',visibility:'internal',fileName:'firwood.pdf',contentType:'application/pdf',buffer:Buffer.from(await pdf.save())});
+   for(let n=0;n<30&&await engine.worker.runOnce();n++){}
+   const pageAnswer=await services.socratesService.askV1ProjectMemory({projectId:project.id,actorUserId:user.id,
+    question:'What is the Firwood quota?',selectedSources:['documents']});
+   const quote=pageAnswer.citations.find(c=>c.excerpt?.includes('135 units'));
+   expect(quote?.openTargetId).toBeTruthy();
+   expect(pageAnswer.open_targets.find(t=>t.id===quote?.openTargetId)?.targetRef).toMatchObject({
+    documentId:pageDoc.documentId,documentVersionId:pageDoc.documentVersionId,pageNumber:3
+   });
    await engine.close();engine=await createLocalEngine({databaseUrl:process.env.DESKTOP_RUNTIME_DATABASE_URL!,installationRoot:root});
    expect(await engine.context.storage.getObject(version.fileKey)).toEqual(source);
    expect(JSON.stringify(await engine.context.services.documentService.searchDocument(project.id,uploaded.documentId,user.id,{q:'three reviewers'}))).toContain('three reviewers');
@@ -106,6 +129,16 @@ describe.skipIf(!enabled)('real restricted desktop engine',()=>{
    expect((await owner.socratesMessage.findUniqueOrThrow({where:{id:answer.messageId}})).content).toContain('three reviewers');
    const nextLogin=await engine.context.services.authService.login({email:user.email,password,sessionMode:'bearer'});
    expect((await engine.app.inject({url:fileUrl,headers:{'x-orchestra-local-token':engine.localToken,authorization:`Bearer ${nextLogin.accessToken}`}})).rawPayload).toEqual(source);
+   const packs=engine.context.services.agentContextPackService;
+   await expect(packs.getPack(project.id,pack.id,user.id)).resolves.toMatchObject({id:pack.id});
+   await owner.document.update({where:{id:uploaded.documentId},data:{archivedAt:new Date()}});
+   try {
+    await expect(engine.context.services.liveDocService.getSectionHistory(project.id,'doc:'+section.id,user.id))
+      .rejects.toMatchObject({code:'live_doc_section_not_found'});
+    await expect(packs.getPack(project.id,pack.id,user.id)).rejects.toMatchObject({code:'agent_context_source_refresh_required'});
+    await expect(packs.generateExport(project.id,pack.id,user.id,{format:'markdown',budgetPreset:'normal',redactionMode:'internal',
+      includeCitations:true,includeOpenTargets:true,includeLimitations:true})).rejects.toMatchObject({code:'agent_context_source_refresh_required'});
+   }finally{await owner.document.update({where:{id:uploaded.documentId},data:{archivedAt:null}});}
   }finally{for(let n=0;n<30&&await engine.worker.runOnce();n++){}await engine.close();}
  },30000);
  it('rolls back handler effects on failure and commits acknowledgement with effects',async()=>{
@@ -227,25 +260,73 @@ describe.skipIf(!enabled)('real restricted desktop engine',()=>{
    expect((await ingest([rows[1]!],{oldestMs,latestMs,complete:true,batch:{index:1,final:true}})).deletedMessageCount).toBe(1);
    const messages=await owner.communicationMessage.findMany({where:{projectId:project.id,providerMessageId:{startsWith:'CBATCHES:'}},orderBy:{providerMessageId:'asc'}});
    expect(messages.map(m=>m.isDeletedByProvider)).toEqual([false,false,true]);
-   const run=await owner.deepResearchRun.create({data:{orgId:project.orgId,projectId:project.id,
-    createdByUserId:actor.id,researchFocus:'Synthetic connector acceptance',outputFormat:'brief',privacyMode:'internal_only',
-    status:'completed',resultsJson:{
-     executiveSummary:'Test evidence summary.',findings:[],recommendedActions:[{priority:'IMMEDIATE',action:'Check the exact release evidence.',source:'E1'}],
-     marketContext:[],expansionOpportunities:[],stats:{totalSources:2,slackMessages:2,commits:0,docs:0,webSources:0,duration:'1s'},
-     sources:[0,2].map((index,i)=>({provider:'Slack',label:`Message ${i+1}`,kind:'internal',href:null,ref:`E${i+1}`,
-      target:{kind:'message',id:messages[index]!.id}}))
-    }}});
+   const {sealLineage}=await import('../src/lib/retrieval/lineage.js');
+   const report={orgId:project.orgId,projectId:project.id,createdByUserId:actor.id,
+    researchFocus:'Synthetic connector acceptance',outputFormat:'brief',privacyMode:'internal_only',status:'completed' as const};
+   const results={
+    executiveSummary:'Test evidence summary.',findings:[],recommendedActions:[{priority:'IMMEDIATE',action:'Check the exact release evidence.',source:'E1'}],
+    marketContext:[],expansionOpportunities:[],stats:{totalSources:2,slackMessages:2,commits:0,docs:0,webSources:0,duration:'1s'},
+    sources:[0,2].map((index,i)=>({provider:'Slack',label:`Message ${i+1}`,kind:'internal',href:null,ref:`E${i+1}`,
+     target:{kind:'message',id:messages[index]!.id}}))
+   };
+   const legacy=await owner.deepResearchRun.create({data:{...report,resultsJson:results}});
    const bearer=engine.app.jwt.sign({userId:actor.id,orgId:actor.orgId,typ:'access',globalRole:'owner',workspaceRoleDefault:'manager'});
-   const rootUrl=`/v1/projects/${project.id}/deep-research/${run.id}`;
-   const headers=()=>({'x-orchestra-local-token':engine.localToken,authorization:`Bearer ${bearer}`});
-   const send=(url:string,method:'GET'|'PUT'='GET',payload?:object)=>engine.app.inject({method,url:rootUrl+url,headers:headers(),payload});
+   const base=`/v1/projects/${project.id}/deep-research/`;
+   const headers=(token:string)=>({'x-orchestra-local-token':engine.localToken,authorization:`Bearer ${token}`});
+   // Neither a readable E1 pointer nor a now-deleted E2 can establish what
+   // evidence was actually consumed to create the old unsealed report.
+   for(const suffix of ['','/sources/E1','/sources/E2']){
+    const denied=await engine.app.inject({url:base+legacy.id+suffix,headers:headers(bearer)});
+    expect(denied.statusCode).toBe(409);
+    expect(denied.json().error.code).toBe('source_access_changed');
+    expect(denied.body).not.toMatch(/Preserved|Withdrawn message|Test evidence summary/);
+   }
+   const __lineage=await sealLineage(runtime,project.id,actor.id,[
+    {kind:'project',id:project.id},{kind:'message',id:messages[0]!.id}
+   ]);
+   expect(__lineage.refs).toContainEqual({kind:'message',id:messages[0]!.id,hash:messages[0]!.bodyHash});
+   const run=await owner.deepResearchRun.create({data:{...report,resultsJson:{
+    ...results,sources:results.sources.slice(0,1),stats:{...results.stats,totalSources:1,slackMessages:1},__lineage
+   }}});
+   const email=prefix+'-viewer@example.invalid';
+   const viewer=await owner.user.create({data:{orgId:project.orgId,email,normalizedEmail:email,
+    passwordHash:await hashPassword(randomUUID()+randomUUID(),4),displayName:'Synthetic colleague',
+    globalRole:'member',workspaceRoleDefault:'dev'}});
+   const membership={organizationId:project.orgId,userId:viewer.id};
+   await owner.organizationMembership.upsert({where:{organizationId_userId:membership},update:{},
+    create:{...membership,globalRole:'member',workspaceRoleDefault:'dev'}});
+   await owner.projectMember.create({data:{projectId:project.id,userId:viewer.id,projectRole:'dev'}});
+   const peer=engine.app.jwt.sign({userId:viewer.id,orgId:project.orgId,typ:'access',globalRole:'member',workspaceRoleDefault:'dev'});
+   const rootUrl=base+run.id;
+   const send=(url:string,method:'GET'|'PUT'='GET',payload?:object,token=bearer)=>
+    engine.app.inject({method,url:rootUrl+url,headers:headers(token),payload});
    expect((await send('/sources/E1')).json().data.text).toBe(rows[0]!.text);
    expect((await send('/sources/E2')).statusCode).toBe(404);
    const id=(await send('')).json().data.results.recommendedActions[0].id;
    expect((await send('/actions/'+id,'PUT',{completed:true})).statusCode).toBe(200);
    await engine.close();engine=await createLocalEngine(engineInput);
-   expect((await send('')).json().data.results.recommendedActions[0]).toMatchObject({id,completed:true});
+   const recommendation=async(token:string)=>(await send('','GET',undefined,token)).json().data.results.recommendedActions[0];
+   expect(await recommendation(bearer)).toMatchObject({id,completed:true});
+   expect(await recommendation(peer)).toMatchObject({id,completed:false});
+   expect((await send('/actions/'+id,'PUT',{completed:true},peer)).statusCode).toBe(200);
+   expect((await send('/actions/'+id,'PUT',{completed:false})).statusCode).toBe(200);
+   expect(await recommendation(bearer)).toMatchObject({id,completed:false});
+   expect(await recommendation(peer)).toMatchObject({id,completed:true});
    expect((await engine.app.inject({url:rootUrl})).statusCode).toBe(401);
+   // Reject a range even one millisecond over the limit. A newer exact
+   // thirty-day window must still reconcile the withdrawal for both users.
+   await expect(ingest([rows[1]!],{oldestMs,latestMs:latestMs+1,complete:true})).rejects.toThrow('Invalid Slack history window');
+   expect((await ingest([rows[1]!],{oldestMs:oldestMs+1,latestMs:latestMs+1,complete:true})).deletedMessageCount).toBe(1);
+   for(const token of [bearer,peer]){
+    for(const response of [await send('','GET',undefined,token),await send('/sources/E1','GET',undefined,token),
+       await send('/actions/'+id,'PUT',{completed:false},token)]){
+     expect(response.statusCode).toBe(409);
+     expect(response.json().error.code).toBe('source_access_changed');
+     expect(response.body).not.toMatch(/Preserved|Test evidence summary|Check the exact release evidence/);
+    }
+   }
+   expect(await owner.deepResearchActionCompletion.findMany({where:{runId:run.id},select:{userId:true}}))
+    .toEqual([{userId:viewer.id}]);
    const connectionId=driveIdentity(project.id,'t2-drive-test');
    const stamp='2026-11-18T00:00:00.000Z';
    await owner.projectDriveConnection.create({data:{id:connectionId,projectId:project.id,orgId:project.orgId,
@@ -253,6 +334,9 @@ describe.skipIf(!enabled)('real restricted desktop engine',()=>{
    await owner.projectDriveFile.create({data:{projectId:project.id,orgId:project.orgId,connectionId,
     driveFileId:'test_drive_revision',name:'Synthetic source',mimeType:'text/plain',metadataJson:{desktop:true},
     documentId:version.documentId,documentVersionId:version.id,modifiedTime:new Date(stamp),version:'7',contentHash:'synthetic-saved-hash'}});
+   await owner.projectDriveSyncRoot.create({data:{projectId:project.id,orgId:project.orgId,connectionId,
+    rootType:'selected_file',googleFileId:'test_drive_revision',name:'Synthetic source',includeChildren:false,
+    selected:true,mimeTypeAllowlist:['text/plain'],metadataJson:{desktop:true}}});
    const stored={operation:'desktop.drive.revision',projectId:project.id,fileId:'test_drive_revision',modifiedTime:stamp,version:'7'};
    expect(await findStoredDesktopDriveRevision(engine.context.prisma,actor,stored)).toMatchObject({documentVersionId:version.id,unchanged:true});
    expect(await findStoredDesktopDriveRevision(engine.context.prisma,actor,{...stored,version:'8'})).toBeNull();

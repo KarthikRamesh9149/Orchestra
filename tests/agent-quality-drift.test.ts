@@ -1,3 +1,7 @@
+import { activeAgentMember, currentAgentArtifacts } from "./agent-lineage.fixture.js";
+import { lineageDigest } from "../src/lib/retrieval/lineage-digest.js";
+import { authorizeLineage } from "../src/lib/retrieval/lineage.js";
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { AgentQualityDriftService } from "../src/modules/agent-context/quality-drift.service.js";
 
@@ -17,11 +21,23 @@ const reviewOptions = {
 } as const;
 
 function createHarness(env: Record<string, unknown> = {}) {
+  const parent = {id: packId, sourceCount: 0, sources: [], generatedAt: new Date(0), bodyMarkdown: "original",
+    sectionsJson: {__lineage: {v: 1, refs: []}}};
+  const binding = createHash("sha256").update(JSON.stringify([projectId, packId, parent.generatedAt, parent.bodyMarkdown, []])).digest("hex");
+  const run = {id: runId, contextPackId: packId,
+    exportRefJson: {__lineage: {v: 1, refs: [{kind: "agent_pack", id: packId, hash: lineageDigest(parent)}]}}};
+  const persisted: any[] = [];
   const prisma = {
+    $transaction: vi.fn(async <T>(work: (db: unknown) => Promise<T>): Promise<T> => {
+      const size = persisted.length;
+      try { return await work(prisma); } catch (error) { persisted.length = size; throw error; }
+    }),
+    projectMember: activeAgentMember(orgId),
     project: {
       findUnique: vi.fn(async () => ({ id: projectId, orgId }))
     },
     agentContextPack: {
+      findMany: vi.fn(async () => [parent]),
       findFirst: vi.fn(async () => ({
         id: packId,
         orgId,
@@ -97,12 +113,13 @@ function createHarness(env: Record<string, unknown> = {}) {
       ])
     },
     agentRun: {
+      findMany: vi.fn(async (): Promise<any[]> => [await prisma.agentRun.findFirst()]),
       findFirst: vi.fn(async () => ({
         id: runId,
         orgId,
         projectId,
         contextPackId: packId,
-        exportRefJson: { format: "codex_prompt" },
+        exportRefJson: { format: "codex_prompt", ...run.exportRefJson },
         exportFormat: "codex_prompt",
         provider: "codex",
         agentLabel: "Codex",
@@ -134,12 +151,13 @@ function createHarness(env: Record<string, unknown> = {}) {
       }))
     },
     artifactVersion: {
+      findMany: currentAgentArtifacts(),
       findFirst: vi.fn(async () => ({ id: "brain-version-1", projectId, kind: "product_brain", createdAt: new Date("2026-05-03T00:00:00.000Z") }))
     },
     brainNode: {
       findMany: vi.fn(async () => [
         {
-          id: "brain-node-1",
+          id: "brain-node-1", artifactVersionId: "brain-version-1", sectionLinks: [],
           title: "Project auth",
           summary: "Authenticated project members can access project data.",
           status: "accepted",
@@ -151,31 +169,113 @@ function createHarness(env: Record<string, unknown> = {}) {
       findMany: vi.fn(async () => [])
     },
     agentQualityReview: {
-      create: vi.fn(async ({ data }: any) => ({
+      create: vi.fn(async ({ data }: any) => {
+        const row = {
         id: "55555555-5555-4555-8555-555555555555",
         ...data,
         createdAt: new Date("2026-05-04T00:00:00.000Z"),
         updatedAt: new Date("2026-05-04T00:00:00.000Z"),
         archivedAt: null,
         deletedAt: null
-      })),
-      findMany: vi.fn(async () => []),
+        };
+        persisted.push(row);
+        return row;
+      }),
+      findMany: vi.fn(async () => persisted),
       findFirst: vi.fn(async () => null),
       count: vi.fn(async () => 0)
     }
   };
   const projectService = { ensureProjectAccess: vi.fn(async () => ({ projectRole: "manager", isActive: true })) };
   const auditService = { record: vi.fn(async () => undefined) };
-  const service = new AgentQualityDriftService(prisma as any, { MVP_MODE: true, MVP_ENABLED_COMMUNICATION_PROVIDERS: ["manual_import", "fireflies_ai"], ...env } as any, projectService as any, auditService as any);
-  return { service, prisma, projectService, auditService };
+  const packs = { getReviewablePack: vi.fn(async () => ({
+    ...await prisma.agentContextPack.findFirst(), reviewBinding: binding, sources: await prisma.agentContextPackSource.findMany()
+  })) };
+  const service = new AgentQualityDriftService(prisma as any, { MVP_MODE: true, MVP_ENABLED_COMMUNICATION_PROVIDERS: ["manual_import", "fireflies_ai"], ...env } as any, projectService as any, auditService as any, packs as any);
+  return { service, prisma, projectService, auditService, packs, parent, binding, persisted };
 }
 
 describe("Agent Quality and Drift Detection", () => {
-  it("scores context packs and blocks disabled MVP provider evidence from looking export-ready", async () => {
+  it("rejects a pack refresh between building and sealing a report, before writing", async () => {
+    const { service, prisma, parent, persisted } = createHarness();
+    prisma.agentContextPack.findMany.mockImplementationOnce(async () => [{ ...parent, bodyMarkdown: "replacement" }]);
+    await expect(service.createContextPackQualityReport(projectId, packId, actorUserId, reviewOptions))
+      .rejects.toMatchObject({ code: "source_access_changed" });
+    expect(prisma.agentQualityReview.create).not.toHaveBeenCalled();
+    expect(persisted).toHaveLength(0);
+  });
+
+  it("binds the full run before review, including same-clock output edits", async () => {
+    const { service, prisma } = createHarness();
+    const initial = await prisma.agentRun.findFirst();
+    prisma.agentRun.findMany.mockResolvedValue([{ ...initial, fullOutput: "replacement" }]);
+    await expect(service.createAgentRunReview(projectId, runId, actorUserId, reviewOptions))
+      .rejects.toMatchObject({ code: "source_access_changed" });
+    expect(prisma.agentQualityReview.create).not.toHaveBeenCalled();
+  });
+
+  it("rolls back an indexed report if the observed generation changes during insert", async () => {
+    const { service, prisma, parent, persisted } = createHarness();
+    const insert = prisma.agentQualityReview.create.getMockImplementation()!;
+    prisma.agentQualityReview.create.mockImplementationOnce(async args => {
+      const result = await insert(args);
+      parent.bodyMarkdown = "replacement";
+      return result;
+    });
+    await expect(service.createContextPackQualityReport(projectId, packId, actorUserId, reviewOptions))
+      .rejects.toMatchObject({ code: "source_access_changed" });
+    expect(prisma.agentQualityReview.create).toHaveBeenCalledOnce();
+    expect(persisted).toHaveLength(0);
+  });
+
+  it("does not let an independently readable parent vouch for a stale review", async () => {
+    const { service, prisma, persisted } = createHarness();
+    const report = await service.createAgentRunReview(projectId, runId, actorUserId, reviewOptions);
+    const check = () => authorizeLineage(prisma as any, projectId, actorUserId, [
+      [{ kind: "agent_pack", id: packId }], [{ kind: "agent_run", id: runId }], [{ kind: "agent_review", id: report.id }]
+    ]);
+    expect(await check()).toEqual([true, true, true]);
+    const metadata = persisted[0].fallbackMetadataJson;
+    const runBinding = metadata.runBinding;
+    delete metadata.runBinding;
+    expect(await check()).toEqual([true, true, false]);
+    metadata.runBinding = runBinding;
+    const good = metadata.reviewBinding;
+    metadata.reviewBinding = "0".repeat(64);
+    expect(await check()).toEqual([true, true, false]);
+    metadata.reviewBinding = good;
+    prisma.agentRun.findMany.mockResolvedValue([{ ...await prisma.agentRun.findFirst(), fullOutput: "replacement" }]);
+    expect(await check()).toEqual([true, true, false]);
+  });
+
+  it("checks access for new reports, linked runs and existing snapshots", async () => {
+    const { service, prisma, packs } = createHarness();
+    packs.getReviewablePack.mockRejectedValue(new Error("Pack no longer readable"));
+    const createdAt = new Date();
+    prisma.agentQualityReview.findFirst.mockResolvedValue({ contextPackId: packId, createdAt } as any);
+    await expect(service.createContextPackQualityReport(projectId, packId, actorUserId, reviewOptions)).rejects.toThrow("no longer readable");
+    await expect(service.createAgentRunReview(projectId, runId, actorUserId, reviewOptions)).rejects.toThrow("no longer readable");
+    await expect(service.getReview(projectId, "existing", actorUserId)).rejects.toThrow("no longer readable");
+    expect(packs.getReviewablePack).toHaveBeenLastCalledWith(projectId, packId, actorUserId, createdAt, undefined);
+    expect(prisma.agentQualityReview.create).not.toHaveBeenCalled();
+  });
+
+  it("withholds rendered reports after the linked pack is withdrawn during audit", async () => {
     const { service, prisma, auditService } = createHarness();
+    auditService.record.mockImplementation(async () => {
+      prisma.agentContextPack.findMany.mockResolvedValue([]);
+    });
+    await expect(service.createContextPackQualityReport(projectId, packId, actorUserId, reviewOptions))
+      .rejects.toMatchObject({ code: "source_access_changed" });
+  });
+
+  it("scores context packs and blocks disabled MVP provider evidence from looking export-ready", async () => {
+    const { service, prisma, auditService, packs, binding } = createHarness();
 
     const report = await service.createContextPackQualityReport(projectId, packId, actorUserId, reviewOptions);
 
+    expect(report.fallbackMetadata.reviewBinding).toBe(binding);
+    expect(packs.getReviewablePack).toHaveBeenLastCalledWith(projectId, packId, actorUserId, expect.any(Date), binding);
     expect(report.reviewType).toBe("context_pack_quality");
     expect(report.scoreLabel).toBe("needs_improvement");
     expect(report.readinessToExport).toBe(false);
@@ -198,7 +298,7 @@ describe("Agent Quality and Drift Detection", () => {
   });
 
   it("reviews agent runs as implementation evidence and flags drift, test gaps, docs gaps, and MVP violations", async () => {
-    const { service, prisma, auditService } = createHarness();
+    const { service, prisma, auditService, packs } = createHarness();
 
     const report = await service.createAgentRunReview(projectId, runId, actorUserId, reviewOptions);
 
@@ -235,19 +335,17 @@ describe("Agent Quality and Drift Detection", () => {
   });
 
   it("surfaces review pressure counts for MVP violations and test/docs gaps", async () => {
-    const { service, prisma } = createHarness();
+    const { service, prisma, parent } = createHarness();
     (prisma.agentQualityReview.findMany as any).mockImplementation(async (args: any) => {
-      if (args?.select?.findingsJson) {
-        return [
-          {
-            findingsJson: [
-              { type: "mvp_mode_violation", severity: "critical" },
-              { type: "test_gap", severity: "high" },
-              { type: "docs_gap", severity: "medium" }
-            ]
-          }
-        ];
-      }
+      // The content-bound lineage read now selects the exact findings too.
+      const findingsJson = [
+        { type: "mvp_mode_violation", severity: "critical" },
+        { type: "test_gap", severity: "high" },
+        { type: "docs_gap", severity: "medium" }
+      ];
+      if (args?.where?.id?.in) return [{id: "pressure", findingsJson, contextPackId: packId,
+        fallbackMetadataJson: {__lineage: {v: 1, refs: [{kind: "agent_pack", id: packId, hash: lineageDigest(parent)}]}}}];
+      if (args?.select?.findingsJson) return [{ id: "pressure", findingsJson }];
       return [];
     });
     (prisma.agentQualityReview.count as any).mockResolvedValue(0);

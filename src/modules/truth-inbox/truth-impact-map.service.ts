@@ -1,3 +1,8 @@
+import { proposalEvidenceText } from "../changes/approval-wording.js";
+import { draftRefs } from "../live-doc/access.js";
+import { visibleRows } from "../../lib/retrieval/authorized-rows.js";
+import { hasRecordedApproval } from "../../lib/retrieval/source-access.js";
+import { unavailableEvidence, type LineageRef } from "../../lib/retrieval/lineage.js";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import type { TruthInboxItem, TruthInboxOpenTarget } from "./truth-inbox.types.js";
 import type {
@@ -43,16 +48,31 @@ export class TruthImpactMapService {
 
   async buildForProposal(input: {
     projectId: string;
+    actorUserId: string;
     item: TruthInboxItem;
     proposal: TruthImpactProposal;
     directNodes: TruthImpactBrainNode[];
     directSections: TruthImpactDocumentSection[];
   }): Promise<TruthImpactMap> {
-    const { projectId, item, proposal } = input;
+    const { projectId, actorUserId, item, proposal } = input;
+    if (!actorUserId) throw unavailableEvidence();
+    const permitted = <T>(rows: T[], refs: (row: T) => LineageRef[] | null) =>
+      visibleRows(this.prisma, projectId, rows, refs, actorUserId);
+    const [directNodes, directSections, owner] = await Promise.all([
+      permitted(input.directNodes, row => [{ kind: "brain_node", id: row.id }]),
+      permitted(input.directSections, row => [{ kind: "document_section", id: row.id }]),
+      item.owner ? this.prisma.projectMember.findFirst({
+        where: { projectId, userId: item.owner.userId, isActive: true, projectRole: { in: ["manager", "dev"] },
+          user: { isActive: true } },
+        select: { user: { select: { id: true, displayName: true, email: true } } }
+      }) : null
+    ]);
+    const decision = proposal.decisionRecord?.projectId === projectId && hasRecordedApproval(proposal.decisionRecord)
+      ? proposal.decisionRecord : null;
     const buckets = new Map<TruthImpactGroupKey, Map<string, TruthImpactItem>>();
     const add = (impact: AddImpact) => addImpact(buckets, impact);
-    const nodeById = new Map(input.directNodes.map((node) => [node.id, node]));
-    const sectionById = new Map(input.directSections.map((section) => [section.id, section]));
+    const nodeById = new Map(directNodes.map((node) => [node.id, node]));
+    const sectionById = new Map(directSections.map((section) => [section.id, section]));
     const directNodeIds = [...nodeById.keys()];
     const directSectionIds = [...sectionById.keys()];
 
@@ -60,7 +80,7 @@ export class TruthImpactMapService {
     if (directNodeIds.length) graphWhere.push({ brainNodeId: { in: directNodeIds } });
     if (directSectionIds.length) graphWhere.push({ documentSectionId: { in: directSectionIds } });
 
-    const [graphLinks, liveDocDrafts] = await Promise.all([
+    const [rawGraphLinks, rawLiveDocDrafts] = await Promise.all([
       graphWhere.length ? this.prisma.brainSectionLink.findMany({
         where: { projectId, OR: graphWhere },
         select: {
@@ -103,8 +123,11 @@ export class TruthImpactMapService {
           sectionKey: true,
           sectionLabel: true,
           proposedContent: true,
+          linkedProposalId: true,
+          lineageJson: true,
           status: true,
           artifactVersionId: true,
+          sourceDocumentVersionId: true,
           documentSectionId: true
         },
         orderBy: { updatedAt: "desc" },
@@ -112,6 +135,11 @@ export class TruthImpactMapService {
       })
     ]);
 
+    const [graphLinks, liveDocDrafts] = await Promise.all([
+      permitted(rawGraphLinks, link => [{ kind: "brain_node", id: link.brainNode.id },
+        { kind: "document_section", id: link.documentSection.id }]),
+      permitted(rawLiveDocDrafts, draft => draft.linkedProposalId === proposal.id ? draftRefs(draft) : null)
+    ]);
     for (const link of graphLinks) {
       if (!nodeById.has(link.brainNode.id)) nodeById.set(link.brainNode.id, link.brainNode);
       if (!sectionById.has(link.documentSection.id)) sectionById.set(link.documentSection.id, link.documentSection);
@@ -124,14 +152,14 @@ export class TruthImpactMapService {
       { sourceRefType: "change_proposal", sourceRefId: proposal.id },
       ...(allNodeIds.length ? [{ sourceRefType: "brain_node", sourceRefId: { in: allNodeIds } }] : []),
       ...(allSectionIds.length ? [{ sourceRefType: "document_section", sourceRefId: { in: allSectionIds } }] : []),
-      ...(proposal.decisionRecordId ? [{ sourceRefType: "decision_record", sourceRefId: proposal.decisionRecordId }] : [])
+      ...(decision ? [{ sourceRefType: "decision_record", sourceRefId: decision.id }] : [])
     ];
     const sharedReferenceFilters: Prisma.SpecChangeLinkWhereInput[] = [
       ...(allNodeIds.length ? [{ linkType: "brain_node" as const, linkRefId: { in: allNodeIds } }] : []),
       ...(allSectionIds.length ? [{ linkType: "document_section" as const, linkRefId: { in: allSectionIds } }] : [])
     ];
 
-    const [liveDocSources, priorLinks, matchingPackSources] = await Promise.all([
+    const [liveDocSources, rawPriorLinks, rawPackSources] = await Promise.all([
       documentIds.length ? this.prisma.projectLiveDocSource.findMany({
         where: { projectId, documentId: { in: documentIds } },
         select: { documentId: true, sourceKind: true }
@@ -140,7 +168,7 @@ export class TruthImpactMapService {
         where: {
           projectId,
           OR: sharedReferenceFilters,
-          proposal: { is: { id: { not: proposal.id }, status: "accepted" } }
+          proposal: { is: { projectId, id: { not: proposal.id }, status: "accepted", acceptedBy: { not: null }, acceptedAt: { not: null } } }
         },
         select: {
           linkType: true,
@@ -152,8 +180,11 @@ export class TruthImpactMapService {
               title: true,
               summary: true,
               status: true,
-              updatedAt: true,
-              decisionRecord: { select: { id: true, title: true, statement: true, status: true } }
+              proposalType: true, decisionRecordId: true, newUnderstandingJson: true, impactSummaryJson: true,
+              links: { select: { linkType: true, linkRefId: true, relationship: true } },
+              updatedAt: true, acceptedBy: true, acceptedAt: true,
+              decisionRecord: { select: { id: true, title: true, statement: true, status: true,
+                projectId: true, acceptedBy: true, acceptedAt: true } }
             }
           }
         },
@@ -177,6 +208,11 @@ export class TruthImpactMapService {
       })
     ]);
 
+    const [priorLinks, matchingPackSources] = await Promise.all([
+      permitted(rawPriorLinks.filter(row => hasRecordedApproval(row.proposal)),
+        row => [{ kind: "change_proposal", id: row.proposal.id }]),
+      permitted(rawPackSources, row => [{ kind: "agent_pack", id: row.pack.id }])
+    ]);
     const liveDocDocumentIds = new Set(liveDocSources.map((source) => source.documentId));
     const directNodeSet = new Set(directNodeIds);
     const directSectionSet = new Set(directSectionIds);
@@ -255,28 +291,25 @@ export class TruthImpactMapService {
     }
 
     const previousDecisionIds = new Set<string>();
-    if (proposal.decisionRecord) {
-      if (proposal.decisionRecord.status === "accepted") previousDecisionIds.add(proposal.decisionRecord.id);
-      addDecision(add, proposal.decisionRecord, "The proposal explicitly references this decision record.", "direct_proposal_link");
+    if (decision) {
+      previousDecisionIds.add(decision.id);
+      addDecision(add, decision, "The proposal explicitly references this decision record.", "direct_proposal_link");
     }
     for (const link of priorLinks) {
       const decision = link.proposal.decisionRecord;
-      if (decision) {
-        if (decision.status === "accepted") previousDecisionIds.add(decision.id);
-        addDecision(
-          add,
-          decision,
-          decision.status === "accepted"
-            ? `This accepted decision shares the affected ${humanize(link.linkType)} reference.`
-            : `This persisted decision record belongs to an accepted proposal sharing the affected ${humanize(link.linkType)} reference.`,
-          "accepted_shared_reference"
-        );
+      if (decision?.projectId === projectId && hasRecordedApproval(decision)) {
+        previousDecisionIds.add(decision.id);
+        addDecision(add, decision,
+          "An approved decision shares this affected " + humanize(link.linkType) + " reference.",
+          "accepted_shared_reference");
       } else {
+        const approvedText = proposalEvidenceText(link.proposal);
+        if (!approvedText) continue;
         add({
           id: `accepted-proposal:${link.proposal.id}`,
           group: "previous_decisions",
           label: link.proposal.title,
-          detail: truncate(link.proposal.summary, 240),
+          detail: truncate(approvedText, 240),
           status: link.proposal.status,
           relationship: sharedRelationship(`This accepted proposal shares the affected ${humanize(link.linkType)} reference.`),
           confidence: "verified",
@@ -285,12 +318,12 @@ export class TruthImpactMapService {
       }
     }
 
-    if (item.owner) {
+    if (owner) {
       add({
-        id: `owner:${item.owner.userId}`,
+        id: `owner:${owner.user.id}`,
         group: "owners",
-        label: item.owner.displayName,
-        detail: item.owner.email,
+        label: owner.user.displayName,
+        detail: owner.user.email,
         status: "assigned",
         relationship: directRelationship(true, "This person is authoritatively assigned to the Truth Inbox item."),
         confidence: "verified",
@@ -313,7 +346,7 @@ export class TruthImpactMapService {
     }
 
     const decisionIds = unique([...previousDecisionIds]);
-    const companionSourceTypes = ["coding_requirement", "project_context"];
+    const companionSourceTypes = ["coding_requirement", "coding_requirements", "project_context"];
     const brainArtifactIds = unique([...nodeById.values()].map((node) => node.artifactVersionId));
     const liveDocArtifactIds = unique(liveDocDrafts.map((draft) => draft.artifactVersionId).filter((id): id is string => Boolean(id)));
     const agentFileWhere: Prisma.AgentMarkdownFileVersionWhereInput[] = [
@@ -322,7 +355,7 @@ export class TruthImpactMapService {
       ...packIds.slice(0, 20).map((packId) => ({ contextPackIdsJson: { array_contains: [packId] } }))
     ];
 
-    const [decisionLinks, companionSources, agentFileVersions] = await Promise.all([
+    const [rawDecisionLinks, rawCompanions, rawFileVersions] = await Promise.all([
       decisionIds.length ? this.prisma.fdeDecisionEngineeringLink.findMany({
         where: { projectId, decisionId: { in: decisionIds }, archivedAt: null },
         select: {
@@ -359,10 +392,16 @@ export class TruthImpactMapService {
       }) : Promise.resolve([])
     ]);
 
+    const [decisionLinks, companionSources, agentFileVersions] = await Promise.all([
+      permitted(rawDecisionLinks, row => [{ kind: "fde_link", id: row.id }]),
+      permitted(rawCompanions, source => [{ kind: "agent_pack", id: source.packId },
+        { kind: source.sourceRefType === "coding_requirements" ? "coding_requirement" : source.sourceRefType, id: source.sourceRefId }]),
+      permitted(rawFileVersions, version => [{ kind: "agent_file", id: version.id }])
+    ]);
     const evidenceIds = unique(decisionLinks.flatMap((link) => asStringArray(link.evidenceIdsJson)));
-    const codingRequirementIds = unique(companionSources.filter((source) => source.sourceRefType === "coding_requirement").map((source) => source.sourceRefId));
+    const codingRequirementIds = unique(companionSources.filter((source) => ["coding_requirement", "coding_requirements"].includes(source.sourceRefType)).map((source) => source.sourceRefId));
     const contextEntryIds = unique(companionSources.filter((source) => source.sourceRefType === "project_context").map((source) => source.sourceRefId));
-    const [engineeringEvidence, githubEvidence, codingRequirements, contextEntries] = await Promise.all([
+    const [rawEngineering, rawGithub, rawRequirements, rawContext] = await Promise.all([
       evidenceIds.length ? this.prisma.engineeringEvidenceItem.findMany({
         where: { projectId, id: { in: evidenceIds }, archivedAt: null },
         select: {
@@ -406,6 +445,12 @@ export class TruthImpactMapService {
       }) : Promise.resolve([])
     ]);
 
+    const [engineeringEvidence, githubEvidence, codingRequirements, contextEntries] = await Promise.all([
+      permitted(rawEngineering, row => [{ kind: "engineering_evidence", id: row.id }]),
+      permitted(rawGithub, row => [{ kind: "github_evidence", id: row.id }]),
+      permitted(rawRequirements, row => [{ kind: "coding_requirement", id: row.id }]),
+      permitted(rawContext, row => [{ kind: "project_context", id: row.id }])
+    ]);
     for (const link of decisionLinks) addDecisionLink(add, link);
     for (const evidence of engineeringEvidence) addEngineeringEvidence(add, {
       id: evidence.id,
@@ -715,8 +760,9 @@ function summarizeJson(value: unknown) {
   if (typeof value === "string") return truncate(value, 240);
   if (!value || typeof value !== "object") return "Persisted requirements artifact";
   const parts = Object.entries(value as Record<string, unknown>)
+    .filter(([key]) => !key.startsWith("__"))
     .slice(0, 4)
-    .map(([key, entry]) => `${humanize(key)}: ${typeof entry === "string" ? entry : JSON.stringify(entry)}`);
+    .map(([key, entry]) => `${humanize(key)}: ${typeof entry === "string" ? entry : JSON.stringify(entry, (key, value) => key.startsWith("__") ? undefined : value)}`);
   return truncate(parts.join(" · ") || "Persisted requirements artifact", 240);
 }
 

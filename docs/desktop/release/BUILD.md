@@ -41,9 +41,10 @@ The packager prints the output directory. Open the app inside it, then [create y
 Install desktop dependencies **before** the root build or typecheck. The root
 TypeScript gate also checks shared download and source-folder tests that import
 desktop modules, so it needs the desktop Electron and `ignore` declarations.
-An existing developer checkout can hide this ordering dependency; a fresh
-source checkout cannot. Do not skip these tests or suppress missing-module
-errors to make the build pass.
+The root build installs the locked web dependencies before compiling the
+browser journey. For a standalone root typecheck, first run
+`npm --prefix apps/beta-web ci --include=dev` so Playwright types resolve on
+a fresh checkout. Keep these checks enabled.
 
 The two exported variables select the installed command-line tools and SDK for
 this shell only. The native OpenSSL build invokes the compiler directly and
@@ -70,10 +71,32 @@ Preparation verifies the pinned Node download and assembles `.desktop`.
 The package path is written to `.desktop/latest-package.txt`. Native build
 provenance is `.desktop/native/darwin-arm64/build-provenance.json`; the runtime
 contains `native-manifest.json`. Build provenance records verified source pins,
-the recipe hashes and the fresh-input policy; it describes the native install
-before preparation relocates/signs its binaries. The runtime manifest records
-the prepared native file hashes. Hashes prove byte identity, not authorship or
-public signing. Never disable Gatekeeper or strip quarantine as a release step.
+the exact recipe hashes, the fresh-input policy and a sorted inventory of the
+native install before relocation. That inventory binds each relative path,
+regular file mode and SHA-256 digest, and each permitted link target. Build
+again if an older receipt lacks the inventory or any recipe hash has changed.
+
+Preparation checks the physical install and a new private copy against that
+inventory. It relocates and signs only the copy. It verifies the original
+again before replacing the runtime, retaining its predecessor under
+`.desktop/runtime-previous-*`. Packaging checks the original install and
+matches the receipt digest against `buildProvenanceSha256` in the runtime
+manifest. Archive both receipts independently. Matching local hashes alone
+cannot authenticate the builder or replace an independent clean build.
+
+Preparation, packaging and startup check every regular file under `native/`
+against its SHA-256 digest and reject unexpected entries. The pinned Mac
+recipe also requires an exact executable and library layout. Only the four
+relative sibling links for libecpg, libecpg_compat, libpgtypes and libpq
+are permitted. Version 2 manifests record their literal targets. Older internal
+manifests must satisfy the same link policy. Review the layout in
+`apps/desktop/src/integrity.ts` when changing the native recipe.
+
+These checks establish consistency with the bundled manifest at verification
+time. They cannot authenticate a replacement manifest or prevent later changes
+to a writable installation. Package signing and distribution verification remain
+separate release requirements. Never disable Gatekeeper or strip quarantine as
+a release step.
 
 Applicable source tests:
 

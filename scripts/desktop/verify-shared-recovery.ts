@@ -5,6 +5,7 @@ import {resolve,join} from 'node:path';
 import {randomBytes,createHash} from 'node:crypto';
 import assert from 'node:assert/strict';
 import {encryptBackup,decryptBackup} from '../../src/lib/storage/encrypted-backup.js';
+import {recoveryLimits} from '../../src/desktop/recovery-archive.js';
 import {PrivateLocalStorageDriver} from '../../src/lib/storage/private-local.js';
 
 const configRoot=resolve('.desktop/self-host-v1-qualification');
@@ -17,7 +18,7 @@ const compose=['compose','-f','infra/self-host/v1/compose.yaml'];
 async function docker(args:string[],input?:Buffer){
  return await new Promise<Buffer>((resolve,reject)=>{
   const child=spawn('docker',args,{env,stdio:['pipe','pipe','pipe']}),chunks:Buffer[]=[];let size=0,errors='';
-  child.stdout.on('data',(part:Buffer)=>{size+=part.length;if(size>128*1024*1024){child.kill();reject(new Error('Qualification snapshot exceeds bounded size'));}else chunks.push(part);});
+  child.stdout.on('data',(part:Buffer)=>{size+=part.length;if(size>recoveryLimits.helperBytes){child.kill();reject(new Error('Qualification snapshot exceeds bounded size'));}else chunks.push(part);});
   child.stderr.on('data',(part:Buffer)=>{errors=(errors+part.toString()).slice(-2048);});
   child.on('error',reject);child.stdin.on('error',()=>{});
   child.on('close',code=>code===0?resolve(Buffer.concat(chunks)):reject(new Error(`Disposable Docker operation failed (${code}): ${errors}`)));
@@ -42,11 +43,11 @@ try{
  const before=await fingerprint('orchestra_shared');
  const dump=await docker([...compose,'exec','-T','postgres','pg_dump','-U','orchestra_migrator','-Fc','orchestra_shared']);
  // The one-shot application image can read only this Compose project's private storage volume.
- const fileReader=`const fs=require('node:fs/promises'),path=require('node:path'),crypto=require('node:crypto');
- (async()=>{const root='/var/lib/orchestra/files',files=[];let total=0;
- async function walk(dir,prefix=''){for(const name of await fs.readdir(dir)){const p=path.join(dir,name),s=await fs.lstat(p),key=prefix+name;
- if(s.isSymbolicLink())throw Error('No symlinks');if(s.isDirectory())await walk(p,key+'/');else{if(!s.isFile()||(total+=s.size)>64000000||files.length>=10000)throw Error('Snapshot bounds');const b=await fs.readFile(p);files.push({key,body:b.toString('base64'),sha256:crypto.createHash('sha256').update(b).digest('hex')});}}}
- await walk(root);process.stdout.write(JSON.stringify(files));})().catch(()=>process.exit(1));`;
+ const fileReader=await readFile(new URL('./recovery-volume.cjs',import.meta.url),'utf8')+`
+ (async()=>{
+  const {files}=await recoverySnapshot({root:'/var/lib/orchestra/files',capture:true,limits:${JSON.stringify(recoveryLimits)},dumpBytes:${dump.length}});
+  process.stdout.write(JSON.stringify(files.map(({key,body,hash})=>({key,body,sha256:hash}))));
+ })().catch(()=>process.exit(1));`;
  const files=JSON.parse((await docker([...compose,'run','--rm','--no-deps','--entrypoint','node','api','-e',fileReader])).toString()) as Array<{key:string;body:string;sha256:string}>;
  assert(files.length>0,'Run shared upload qualification first');
  const passphrase=randomBytes(32).toString('hex');

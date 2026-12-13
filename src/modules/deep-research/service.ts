@@ -1,5 +1,9 @@
+import { normalizeDocumentTitle as normalizeResearchTitle, coversRequestedTitles, parseDocumentRequest, requestedTitleMatches } from "../../lib/retrieval/named-documents.js";
+import { withAiDispatch } from "../../lib/ai/dispatch.js";
+import { authorizeDocumentEvidence, canReadCommunicationChunk, canReadCommunicationMessage,
+  readableCommunicationSelect, readableCommunicationSql, readableCommunicationWhere } from "../../lib/retrieval/source-access.js";
 import { createHash, randomUUID } from "node:crypto";
-import { Prisma, type PrismaClient } from "@prisma/client";
+import { Prisma, type DeepResearchRun, type PrismaClient } from "@prisma/client";
 import { AppError } from "../../app/errors.js";
 import type { AppEnv } from "../../config/env.js";
 import type { EmbeddingProvider, GenerationProvider } from "../../lib/ai/provider.js";
@@ -8,6 +12,12 @@ import { estimateAiCost, getModelForTask, pricingFromEnv, type AiLimiter } from 
 import { classifyIntent } from "../../lib/retrieval/intent.js";
 import { buildRetrievalPlan, domainsFromPlan } from "../../lib/retrieval/planner.js";
 import { hybridRetrieveDetailed } from "../../lib/retrieval/hybrid.js";
+import { assertResearchDelivery, isWorkerFacade, researchWriter, updateResearchLease,
+  withCommittedWorkerRead } from "../../lib/jobs/committed-read.js";
+import { sealLineage, unavailableEvidence, withoutLineage, type Lineage } from "../../lib/retrieval/lineage.js";
+import { lineageDigest } from "../../lib/retrieval/lineage-digest.js";
+import { assertResearchAccess, assertResearchReader, researchInputs } from "./authority.js";
+import { evidencePrefix } from "../../lib/retrieval/evidence-window.js";
 import { estimateTokens, type EvidenceCard } from "../../lib/retrieval/evidence-pack.js";
 import { buildRecallPreservingWebsearchQuery, lexicalScore } from "../../lib/retrieval/lexical.js";
 import type { RetrievalIntent } from "../../lib/retrieval/types.js";
@@ -16,13 +26,15 @@ import { JobNames } from "../../lib/jobs/types.js";
 import type { JobDispatcher } from "../../lib/jobs/types.js";
 import { jobKeys } from "../../lib/jobs/keys.js";
 import { enqueueJobInBackground } from "../../lib/jobs/background-dispatch.js";
-import { getMvpEnabledCommunicationProviders } from "../../lib/mvp/policy.js";
+import { getMvpEnabledCommunicationProviders, isMvpEqualProjectAccessEnabled } from "../../lib/mvp/policy.js";
+import { pinTeamAccess } from "../projects/membership-authority.js";
 import type { AuditService } from "../audit/service.js";
 import type { ProjectService } from "../projects/service.js";
 import { buildDeepResearchEvidencePack } from "./evidence.js";
 import { presentResearchReport } from "./report-copy.js";
 import { renderReportMarkdown, renderReportPdf } from "./report-render.js";
-import { DEEP_RESEARCH_SYSTEM_PROMPT, buildDeepResearchUserPrompt, buildWebQueries, isAcceptedDecision } from "./prompts.js";
+import { numberedRefs, researchAssertions, type ResearchSource } from "./assertions.js";
+import { DEEP_RESEARCH_SYSTEM_PROMPT, buildDeepResearchUserPrompt, buildWebQueries, isAcceptedDecision, researchPromptExcerpt } from "./prompts.js";
 import {
   deepResearchLlmSchema,
   deepResearchStructuredSchema,
@@ -38,6 +50,7 @@ type Actor = { userId: string; orgId: string };
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const RESEARCH_LEASE_MS = 120_000;
 const RESEARCH_HEARTBEAT_MS = 20_000;
+const RESEARCH_OUTPUT_LIMIT = 4_000;
 
 function identifyActions(actions: DeepResearchResults["recommendedActions"]) {
   const occurrences = new Map<string, number>();
@@ -68,10 +81,22 @@ export class DeepResearchService {
     }
   }
 
+  private webReserve() {
+    if (this.searchProvider.kind !== "openai") return 0;
+    const price = this.env.DEEP_RESEARCH_WEB_QUERY_RESERVE_USD;
+    if (price == null || !Number.isFinite(price) || price <= 0) {
+      throw new AppError(409, "Set a web query budget estimate before using public search, or choose internal sources.",
+        "deep_research_web_cost_unconfigured");
+    }
+    return price;
+  }
+
   async getUsage(projectId: string, actor: Actor) {
     this.assertEnabled();
     await this.projectService.ensureProjectAccess(projectId, actor.userId);
-    return this.computeUsage(projectId);
+    const usage = await this.computeUsage(projectId);
+    await assertResearchReader(this.prisma, projectId, actor.userId, actor.orgId);
+    return usage;
   }
 
   private async computeUsage(projectId: string) {
@@ -101,6 +126,8 @@ export class DeepResearchService {
       throw new AppError(409, "Deep Research needs an active embedding index. Check AI and indexing in Settings, then try again. No research slot was used.", "research_embeddings_required");
     }
 
+    if (input.webSearchEnabled && input.privacyMode === "internal_plus_web" && input.sources.includes("web") &&
+        this.env.DEEP_RESEARCH_WEB_SEARCH_ENABLED) this.webReserve();
     const now = new Date();
     const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
     const nextMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
@@ -109,13 +136,14 @@ export class DeepResearchService {
       // Serialize quota allocation per project/month so concurrent requests cannot
       // both observe the same remaining slot.
       await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${`deep-research:${projectId}:${monthStart.toISOString()}`}, 0))`);
+      await assertResearchReader(tx, projectId, actor.userId, actor.orgId);
       const used = await tx.deepResearchRun.count({
         where: { projectId, NOT: { status: "failed", startedAt: null }, createdAt: { gte: monthStart, lt: nextMonth } }
       });
       if (used >= this.env.DEEP_RESEARCH_MONTHLY_LIMIT) {
         throw new AppError(429, "Monthly Deep Research limit reached", "deep_research_limit_reached", { resetLabel });
       }
-      return tx.deepResearchRun.create({
+      const created = await tx.deepResearchRun.create({
         data: {
           orgId: actor.orgId,
           projectId,
@@ -130,9 +158,13 @@ export class DeepResearchService {
           progressStage: "queued"
         }
       });
-    });
+      await this.audit("deep_research.run_started", projectId, actor.orgId, actor.userId, { runId: created.id }, tx);
+      // Both the insert and its receipt can block. Revocation during either
+      // wait must roll back the slot, receipt and run before any dispatch.
+      await pinTeamAccess(tx, projectId, actor.userId, "internal", actor.orgId);
+      return created;
+    }, { isolationLevel: "ReadCommitted" });
 
-    await this.audit("deep_research.run_started", projectId, actor.orgId, actor.userId, { runId: run.id });
     enqueueJobInBackground(
       this.prisma,
       this.jobs,
@@ -151,10 +183,10 @@ export class DeepResearchService {
   async getRun(projectId: string, runId: string, actor: Actor) {
     this.assertEnabled();
     await this.projectService.ensureProjectAccess(projectId, actor.userId);
-    let run = await this.loadRun(projectId, runId);
+    let run = await this.loadRun(projectId, runId, actor);
     if (run.status === "running" && run.leaseExpiresAt && run.leaseExpiresAt.getTime() <= Date.now()) {
       await this.failExpiredRun(projectId, runId);
-      run = await this.loadRun(projectId, runId);
+      run = await this.loadRun(projectId, runId, actor);
     }
     // Also covers an API crash between committing the run and dispatching it.
     // CAS cannot clobber a worker that already claimed the run.
@@ -162,14 +194,57 @@ export class DeepResearchService {
       await this.prisma.deepResearchRun.updateMany({ where: { id: runId, projectId, status: "queued" }, data: {
         status: "failed", progressStage: "failed", completedAt: new Date(), errorMessage: "Research did not start within five minutes. Start research again; this attempt does not use your quota."
       } });
-      run = await this.loadRun(projectId, runId);
+      run = await this.loadRun(projectId, runId, actor);
     }
+    return this.presentRun(run, actor);
+  }
+
+  async cancelRun(projectId: string, runId: string, actor: Actor) {
+    this.assertEnabled();
+    await this.projectService.ensureProjectAccess(projectId, actor.userId);
+    const run = await this.prisma.$transaction(async tx => {
+      const target = { id: runId, projectId, orgId: actor.orgId, createdByUserId: actor.userId };
+      const stopped = await tx.deepResearchRun.updateMany({
+        where: { ...target, status: { in: ["queued", "running"] } },
+        data: { status: "failed", progressStage: "cancelled", completedAt: new Date(),
+          leaseOwnerToken: null, leaseExpiresAt: null,
+          errorMessage: "Research cancelled. Requests already sent to a provider may still finish and incur charges." }
+      });
+      // A terminal winner is authoritative. Even for completed reports the
+      // stop command never grants another project member the creator's rights.
+      const current = await tx.deepResearchRun.findUnique({ where: target });
+      if (!current) throw new AppError(404, "Deep Research run not found", "deep_research_not_found");
+      if (stopped.count === 1) {
+        await this.audit("deep_research.run_cancelled", projectId, actor.orgId, actor.userId, { runId }, tx);
+        if (this.env.QUEUE_MODE === "postgres") {
+          // Do not wait on a running delivery. It holds its queue lock while
+          // awaiting the provider and will observe the cancelled domain row.
+          await tx.$executeRaw`WITH pending AS (
+            SELECT id FROM desktop_jobs WHERE name = 'deep_research_run' AND status = 'queued'
+              AND idempotency_key = ${jobKeys.deepResearchRun(projectId, runId)}
+              AND payload->>'projectId' = ${projectId} AND payload->>'runId' = ${runId}
+              AND payload->>'actorUserId' = ${actor.userId} FOR UPDATE SKIP LOCKED
+          ) UPDATE desktop_jobs SET status = 'cancelled', fence = fence + 1, updated_at = clock_timestamp()
+            FROM pending WHERE desktop_jobs.id = pending.id`;
+        }
+      }
+      await pinTeamAccess(tx, projectId, actor.userId, "internal", actor.orgId);
+      return current;
+    }, { isolationLevel: "ReadCommitted" });
+    return this.presentRun(run, actor);
+  }
+
+  private async presentRun(run: DeepResearchRun, actor: Actor) {
+    const { projectId, id: runId } = run;
+    if (run.status === "completed") await assertResearchAccess(this.prisma, run, actor.userId);
+    else await assertResearchReader(this.prisma, projectId, actor.userId, actor.orgId);
     const dto = this.toDto(run);
     if (!dto.results) return dto;
     if (!dto.results.recommendedActions.length) return { ...dto, results: presentResearchReport(dto.results) };
     const done = await this.prisma.deepResearchActionCompletion.findMany({
       where: { runId, userId: actor.userId }, select: { actionId: true }
     });
+    await assertResearchAccess(this.prisma, run, actor.userId);
     const completed = new Set(done.map(item => item.actionId));
     return { ...dto, results: presentResearchReport({ ...dto.results,
       recommendedActions: identifyActions(dto.results.recommendedActions).map(action => ({ ...action, completed: completed.has(action.id) })) }) };
@@ -178,37 +253,45 @@ export class DeepResearchService {
   private async readCompletedRun(projectId: string, runId: string, actor: Actor) {
     this.assertEnabled();
     await this.projectService.ensureProjectAccess(projectId, actor.userId);
-    const run = await this.loadRun(projectId, runId);
-    if (run.orgId !== actor.orgId) throw new AppError(404, "Deep Research run not found", "deep_research_not_found");
+    const run = await this.loadRun(projectId, runId, actor);
     if (run.status !== "completed" || !run.resultsJson) throw new AppError(409, "Deep Research run is not complete", "deep_research_not_complete");
-    return deepResearchResultsSchema.parse(run.resultsJson);
+    const refs = await assertResearchAccess(this.prisma, run, actor.userId);
+    return { run, refs, results: deepResearchResultsSchema.parse(withoutLineage(run.resultsJson)) };
   }
 
   async setActionCompletion(projectId: string, runId: string, actor: Actor, actionId: string, completed: boolean) {
-    const results = await this.readCompletedRun(projectId, runId, actor);
+    const { results, run } = await this.readCompletedRun(projectId, runId, actor);
     if (!identifyActions(results.recommendedActions).some(action => action.id === actionId)) {
       throw new AppError(404, "Recommendation is not part of this report", "deep_research_action_not_found");
     }
     const key = { runId, userId: actor.userId, actionId };
-    if (completed) await this.prisma.deepResearchActionCompletion.upsert({
-      where: { runId_userId_actionId: key }, create: key, update: {}
-    });
-    else await this.prisma.deepResearchActionCompletion.deleteMany({ where: key });
+    await this.prisma.$transaction(async tx => {
+      if (completed) await tx.deepResearchActionCompletion.upsert({
+        where: { runId_userId_actionId: key }, create: key, update: {}
+      });
+      else await tx.deepResearchActionCompletion.deleteMany({ where: key });
+      await assertResearchAccess(tx, run, actor.userId, "internal");
+    }, { isolationLevel: "ReadCommitted" });
     return { actionId, completed };
   }
 
   async getSourcePreview(projectId: string, runId: string, actor: Actor, sourceRef: string) {
-    const results = await this.readCompletedRun(projectId, runId, actor);
+    const { results, refs, run } = await this.readCompletedRun(projectId, runId, actor);
     const cited = results.sources.find(source => source.ref === sourceRef || source.refs?.includes(sourceRef));
     const target = cited?.target;
+    if (target) {
+      const kind = target.kind === "brain_version" ? "artifact" : target.kind === "github_record" ? "github_evidence" : target.kind;
+      if (!refs.some(ref => ref.kind === kind && ref.id === target.id)) throw unavailableEvidence();
+    }
     let text: string | null | undefined, detail: string | undefined;
     if (target?.kind === "message") {
       const message = await this.prisma.communicationMessage.findFirst({
-        where: { id: target.id, projectId, isDeletedByProvider: false, connector: { status: "connected" } },
-        select: { bodyText: true, senderLabel: true, sentAt: true }
+        where: { ...readableCommunicationWhere(projectId), id: target.id },
+        select: { ...readableCommunicationSelect, bodyText: true, senderLabel: true, sentAt: true }
       });
-      text = message?.bodyText;
-      if (message) detail = `${message.senderLabel} · ${message.sentAt.toISOString()}`;
+      if (!message || !canReadCommunicationMessage(message)) throw unavailableEvidence();
+      text = message.bodyText;
+      detail = `${message.senderLabel} · ${message.sentAt.toISOString()}`;
     } else if (target?.kind === "brain_node") {
       const node = await this.prisma.brainNode.findFirst({ where: { id: target.id, projectId }, select: { title: true, summary: true } });
       text = node?.summary;
@@ -237,61 +320,98 @@ export class DeepResearchService {
       detail = evidence?.sha ?? undefined;
     }
     if (!cited || !text) throw new AppError(404, "The cited source is no longer available in this workspace.", "deep_research_source_unavailable");
+    await assertResearchAccess(this.prisma, run, actor.userId);
     return { title: cited.label, detail: detail ?? null, text: text.slice(0, 6000) };
   }
 
   async runResearchJob(projectId: string, runId: string, actorUserId: string | null) {
-    let run = await this.prisma.deepResearchRun.findUnique({ where: { id: runId } });
+    const writer = researchWriter(this.prisma);
+    const deliveryLease = await assertResearchDelivery(this.prisma, projectId, runId);
+    let run = await writer.deepResearchRun.findUnique({ where: { id: runId } });
     if (!run || run.projectId !== projectId) return;
     if (run.status === "running") {
       await this.failExpiredRun(projectId, runId);
-      run = await this.prisma.deepResearchRun.findUnique({ where: { id: runId } });
+      run = await writer.deepResearchRun.findUnique({ where: { id: runId } });
       if (!run || run.projectId !== projectId) return;
       // A duplicate/retry is not successful work while another owner is active.
       // Legacy unleased runs also require explicit reconciliation, not an age reset.
       if (run.status === "running") throw new Error("Deep Research is still running under another active owner");
     }
     if (run.status !== "queued") return;
+    if (actorUserId && actorUserId !== run.createdByUserId) throw unavailableEvidence();
+    const creator = run.createdByUserId;
+    const identity = { id: runId, projectId, orgId: run.orgId, createdByUserId: creator };
     if (this.env.RUNTIME_PROFILE === "desktop-local" && this.embeddingProvider.unavailable) {
-      await this.prisma.deepResearchRun.updateMany({
-        where: { id: runId, projectId, status: "queued", startedAt: null },
+      await writer.deepResearchRun.updateMany({
+        where: { ...identity, status: "queued", startedAt: null },
         data: { status: "failed", progressStage: "failed", completedAt: new Date(),
           errorMessage: "Deep Research needs an active embedding index. Check AI and indexing in Settings, then try again. No research slot was used." }
       });
       return;
     }
 
-    const ownerToken = randomUUID();
-    const claimed = await this.prisma.deepResearchRun.updateMany({
-      where: { id: runId, projectId, status: "queued" },
+    const ownerToken = deliveryLease ?? randomUUID();
+    const claimed = await updateResearchLease(this.prisma, projectId, runId, tx => tx.deepResearchRun.updateMany({
+      where: { ...identity, status: "queued" },
       data: { status: "running", startedAt: run.startedAt ?? new Date(), progressPercent: 10, progressStage: "retrieving_evidence",
         leaseOwnerToken: ownerToken, leaseExpiresAt: new Date(Date.now() + RESEARCH_LEASE_MS) }
-    });
+    }));
     if (claimed.count !== 1) {
-      const current = await this.prisma.deepResearchRun.findUnique({ where: { id: runId } });
+      const current = await writer.deepResearchRun.findUnique({ where: { id: runId } });
       if (current?.status === "running") throw new Error("Deep Research is already running under another active owner");
       return;
     }
     const startedAtMs = (run.startedAt ?? new Date()).getTime();
     let leaseLost = false;
+    const assertOwner = async () => {
+      await assertResearchDelivery(this.prisma, projectId, runId);
+      const owner = await writer.deepResearchRun.findFirst({
+        where: { ...identity, ...this.ownedRun(runId, ownerToken) }, select: { leaseExpiresAt: true }
+      });
+      if (leaseLost || !owner?.leaseExpiresAt || owner.leaseExpiresAt.getTime() <= Date.now()) throw unavailableEvidence();
+    };
+    let reserved = 0;
+    const reserve = async (addCostUsd: number) => {
+      await assertOwner();
+      const decision = await this.aiLimiter.checkDailyCost({
+        key: `deep_research:project:${projectId}`, maxDailyCostUsd: this.env.DEEP_RESEARCH_MAX_COST_USD, addCostUsd
+      });
+      if (decision?.allowed !== true) {
+        throw new AppError(429, "Deep Research cost budget exceeded", "deep_research_cost_exceeded");
+      }
+      reserved += addCostUsd;
+    };
+    const renew = (change: { progressPercent?: number; progressStage?: string }) =>
+      updateResearchLease(this.prisma, projectId, runId, async tx => {
+        if (!await this.lockOwnedRun(tx, projectId, runId, ownerToken)) return { count: 0 };
+        return tx.deepResearchRun.updateMany({
+          where: { ...identity, ...this.ownedRun(runId, ownerToken) },
+          data: { ...change, leaseExpiresAt: new Date(Date.now() + RESEARCH_LEASE_MS) }
+        });
+      });
     let heartbeatPending: Promise<void> | null = null;
     const heartbeat = setInterval(() => {
       if (heartbeatPending || leaseLost) return;
-      heartbeatPending = this.prisma.deepResearchRun.updateMany({
-        where: this.ownedRun(runId, ownerToken),
-        data: { leaseExpiresAt: new Date(Date.now() + RESEARCH_LEASE_MS) }
-      }).then(({ count }) => { if (count !== 1) leaseLost = true; })
+      heartbeatPending = renew({}).then(({ count }) => { if (count !== 1) leaseLost = true; })
         .catch(() => { leaseLost = true; })
         .finally(() => { heartbeatPending = null; });
     }, RESEARCH_HEARTBEAT_MS);
     heartbeat.unref();
     const progress = async (percent: number, stage: string) => {
       if (leaseLost) throw new Error("Deep Research worker ownership was lost; start research again");
-      await this.updateProgress(runId, ownerToken, percent, stage);
+      const written = await renew({ progressPercent: percent, progressStage: stage });
+      if (written.count !== 1) throw unavailableEvidence();
     };
+    const stopHeartbeat = async () => {
+      clearInterval(heartbeat);
+      if (heartbeatPending) await heartbeatPending;
+    };
+    let publishing = false;
 
     try {
       const project = await this.prisma.project.findUniqueOrThrow({ where: { id: projectId } });
+      if (project.orgId !== run.orgId || !creator) throw unavailableEvidence();
+      const scope = await sealLineage(this.prisma, projectId, creator, [{ kind: "project", id: projectId }]);
       const focus = run.researchFocus;
       const sources = ((run.sourcesJson as unknown as string[]) ?? []).filter(Boolean);
       const wantWeb = run.webSearchRequested && run.privacyMode === "internal_plus_web" && sources.includes("web");
@@ -309,57 +429,79 @@ export class DeepResearchService {
         rerankTopK: this.env.SOCRATES_RERANK_TOP_K
       });
       const domains = domainsFromPlan(retrievalPlan);
-      const queryEmbedding = await this.embeddingProvider.embedText(focus);
-      const retrieval = await hybridRetrieveDetailed(this.prisma, this.embeddingProvider, project.orgId, {
-        projectId,
-        pageContext: "dashboard_general",
-        query: focus,
-        queryEmbedding,
-        intent,
-        domains,
-        topK: this.env.SOCRATES_RETRIEVAL_TOP_K,
-        minScore: this.env.RETRIEVAL_MIN_SCORE,
-        isClientContext: false,
-        acceptedTruthBoost: this.env.RETRIEVAL_ACCEPTED_TRUTH_BOOST,
-        docWeight: this.env.RETRIEVAL_DOC_WEIGHT,
-        commWeight: this.env.RETRIEVAL_COMM_WEIGHT,
-        plan: retrievalPlan
-      });
-      assertDeepResearchRetrievalAvailable(retrieval);
-      const pack = buildDeepResearchEvidencePack({
-        candidates: retrieval.candidates,
-        userQuery: focus,
-        recentHistory: [],
-        intent: intent as RetrievalIntent,
-        isClientContext: false,
-        budget: {
-          maxContextTokens: this.env.SOCRATES_MAX_CONTEXT_TOKENS,
-          maxHistoryTurns: 0,
-          rerankTopK: this.env.SOCRATES_RERANK_TOP_K,
-          maxEvidenceItems: this.env.SOCRATES_MAX_EVIDENCE_ITEMS,
-          maxEvidenceExcerptChars: this.env.SOCRATES_MAX_EVIDENCE_EXCERPT_CHARS,
-          maxSameSourceItems: this.env.SOCRATES_MAX_SAME_SOURCE_ITEMS,
-          maxOutputTokens: this.env.SOCRATES_MAX_OUTPUT_TOKENS
-        }
-      });
+      // The desktop worker reuses its original Serializable snapshot for nested
+      // transactions. A separate committed read must authorize each disclosure.
+      const recheck = async (pinned: Lineage) => {
+        await withCommittedWorkerRead(this.prisma, fresh => sealLineage(fresh, projectId, creator, pinned.refs));
+        // Check the run after slow source resolution, including every adapter
+        // retry. A stop does not recall requests the provider already received.
+        await assertOwner();
+      };
+      const model = getModelForTask("socrates_answer", { intent, hardQuery: true, artifactGeneration: true }, this.env);
+      const pricing = pricingFromEnv(this.env);
+      const webRate = wantWeb && this.env.DEEP_RESEARCH_WEB_SEARCH_ENABLED ? this.webReserve() : 0;
+      const embedding = estimateAiCost({ pricing, modelTier: model.tier, inputTokens: 0, outputTokens: 0,
+        embeddingTokens: estimateTokens(focus) });
+      // A reservation remains consumed if a later stage fails. Each request
+      // rechecks authority *after* waiting on the project-wide limiter.
+      await reserve(embedding.totalCostUsd);
+      await recheck(scope);
+      const queryEmbedding = await withAiDispatch(() => recheck(scope), () => this.embeddingProvider.embedText(focus));
+      // Read the selected excerpts and their transitive revisions from one
+      // snapshot. No provider request runs in this read transaction.
       const selectedSources = new Set(sources);
-      const explicitSourceCards = await collectExplicitDeepResearchSourceCards(
-        this.prisma,
-        this.env,
-        projectId,
-        focus,
-        selectedSources
-      );
-      const originalBaseCards = await filterDeepResearchOriginalDocumentCards(
-        this.prisma, projectId, filterCardsBySources(pack.evidenceCards, selectedSources)
-      );
-      const cards = mergeDeepResearchCards(
-        originalBaseCards,
-        explicitSourceCards,
-        Math.max(this.env.SOCRATES_MAX_EVIDENCE_ITEMS, Math.min(16, selectedSources.size * 3)),
-        focus
-      );
-      assertDeepResearchDocumentEvidence(cards, selectedSources);
+      const { cards, lineage } = await this.prisma.$transaction(async tx => {
+        const db = tx as PrismaClient;
+        const retrieval = await hybridRetrieveDetailed(db, this.embeddingProvider, project.orgId, {
+          projectId,
+          actorUserId: creator,
+          pageContext: "dashboard_general",
+          query: focus,
+          queryEmbedding,
+          intent,
+          domains,
+          topK: this.env.SOCRATES_RETRIEVAL_TOP_K,
+          minScore: this.env.RETRIEVAL_MIN_SCORE,
+          isClientContext: false,
+          acceptedTruthBoost: this.env.RETRIEVAL_ACCEPTED_TRUTH_BOOST,
+          docWeight: this.env.RETRIEVAL_DOC_WEIGHT,
+          commWeight: this.env.RETRIEVAL_COMM_WEIGHT,
+          plan: retrievalPlan
+        });
+        assertDeepResearchRetrievalAvailable(retrieval);
+        const pack = buildDeepResearchEvidencePack({
+          candidates: retrieval.candidates,
+          userQuery: focus,
+          recentHistory: [],
+          intent: intent as RetrievalIntent,
+          isClientContext: false,
+          budget: {
+            maxContextTokens: this.env.SOCRATES_MAX_CONTEXT_TOKENS,
+            maxHistoryTurns: 0,
+            rerankTopK: this.env.SOCRATES_RERANK_TOP_K,
+            maxEvidenceItems: this.env.SOCRATES_MAX_EVIDENCE_ITEMS,
+            maxEvidenceExcerptChars: this.env.SOCRATES_MAX_EVIDENCE_EXCERPT_CHARS,
+            maxSameSourceItems: this.env.SOCRATES_MAX_SAME_SOURCE_ITEMS,
+            maxOutputTokens: this.env.SOCRATES_MAX_OUTPUT_TOKENS
+          }
+        });
+        const requestedDocuments = new Set<string>();
+        const explicitSourceCards = await collectExplicitDeepResearchSourceCards(
+          db, this.env, projectId, focus, selectedSources, requestedDocuments
+        );
+        const originalBaseCards = await filterDeepResearchOriginalDocumentCards(
+          db, projectId, filterCardsBySources(pack.evidenceCards, selectedSources)
+        );
+        const cards = mergeDeepResearchCards(
+          originalBaseCards,
+          explicitSourceCards,
+          Math.max(this.env.SOCRATES_MAX_EVIDENCE_ITEMS, Math.min(16, selectedSources.size * 3)),
+          focus, requestedDocuments
+        );
+        assertDeepResearchDocumentEvidence(cards, selectedSources, requestedDocuments);
+        const lineage = await sealLineage(tx, projectId, creator, [...scope.refs, ...researchInputs(cards, retrieval.candidates)]);
+        return { cards, lineage };
+      }, { isolationLevel: "RepeatableRead", timeout: 30_000 });
       await progress(40, "evidence_ready");
 
       // 5. optional public web search (focus-derived queries only)
@@ -367,7 +509,10 @@ export class DeepResearchService {
       if (wantWeb && this.env.DEEP_RESEARCH_WEB_SEARCH_ENABLED) {
         await progress(50, "searching_public_web");
         const queries = buildWebQueries(focus, this.env.DEEP_RESEARCH_MAX_WEB_QUERIES);
-        webResults = await this.searchProvider.search(queries, this.env.DEEP_RESEARCH_MAX_WEB_QUERIES * 3);
+        if (webRate) await reserve(queries.length * webRate);
+        await recheck(lineage);
+        webResults = await this.searchProvider.search(queries, this.env.DEEP_RESEARCH_MAX_WEB_QUERIES * 3,
+          async () => { await recheck(lineage); });
       }
       await progress(65, "preparing_synthesis");
 
@@ -379,31 +524,25 @@ export class DeepResearchService {
         evidenceCards: cards,
         webResults
       });
-      const inputTokens = estimateTokens(prompt);
-      const outputTokens = 2200;
-      const model = getModelForTask("socrates_answer", { intent, hardQuery: true, artifactGeneration: true }, this.env);
-      const cost = estimateAiCost({ pricing: pricingFromEnv(this.env), modelTier: model.tier, inputTokens, outputTokens });
-      const decision = await this.aiLimiter.checkDailyCost({
-        key: `deep_research:project:${projectId}`,
-        maxDailyCostUsd: this.env.DEEP_RESEARCH_MAX_COST_USD,
-        addCostUsd: cost.totalCostUsd
-      });
-      if (decision && decision.allowed === false) {
-        throw new AppError(429, "Deep Research cost budget exceeded", "deep_research_cost_exceeded");
-      }
+      const inputTokens = estimateTokens(DEEP_RESEARCH_SYSTEM_PROMPT) + estimateTokens(prompt) +
+        estimateTokens("\n\nReturn the result as valid JSON.");
+      const cost = estimateAiCost({ pricing, modelTier: model.tier, inputTokens, outputTokens: RESEARCH_OUTPUT_LIMIT });
+      await reserve(cost.totalCostUsd);
 
       // 7. synthesis
       await progress(75, "synthesizing_report");
-      const llm = await this.generationProvider.generateObject({
-        systemPrompt: DEEP_RESEARCH_SYSTEM_PROMPT,
-        prompt,
-        schema: this.env.RUNTIME_PROFILE === 'desktop-local' ? deepResearchStructuredSchema : deepResearchLlmSchema,
-        model: model.model,
-        maxOutputTokens: 4000,
-        timeoutMs: 60_000,
-        task: "socrates_answer",
-        fallback: () => { throw new AppError(503, "Research synthesis was unavailable or returned an invalid report. Start research again; this is not evidence that your sources contain no answers.", "deep_research_synthesis_unavailable"); }
-      });
+      await recheck(lineage);
+      const llm = await withAiDispatch(() => recheck(lineage), () =>
+        this.generationProvider.generateObject({
+          systemPrompt: DEEP_RESEARCH_SYSTEM_PROMPT,
+          prompt,
+          schema: this.env.RUNTIME_PROFILE === 'desktop-local' ? deepResearchStructuredSchema : deepResearchLlmSchema,
+          model: model.model,
+          maxOutputTokens: RESEARCH_OUTPUT_LIMIT,
+          timeoutMs: 60_000,
+          task: "socrates_answer",
+          fallback: () => { throw new AppError(503, "Research synthesis was unavailable or returned an invalid report. Start research again; this is not evidence that your sources contain no answers.", "deep_research_synthesis_unavailable"); }
+        }));
 
       const stats = computeStats(cards, webResults, startedAtMs);
       const sourceItems = buildDeepResearchSources(cards, webResults);
@@ -415,85 +554,120 @@ export class DeepResearchService {
         sources: sourceItems
       });
 
-      if (leaseLost) throw new Error("Deep Research worker ownership was lost; start research again");
-      const completed = await this.prisma.deepResearchRun.updateMany({
-        where: this.ownedRun(runId, ownerToken),
-        data: {
-          status: "completed",
-          progressPercent: 100,
-          progressStage: "completed",
-          resultsJson: results as unknown as Prisma.InputJsonValue,
-          statsJson: stats as unknown as Prisma.InputJsonValue,
-          webSearchUsed: webResults.length > 0,
-          estimatedCostUsd: cost.totalCostUsd,
-          completedAt: new Date(),
-          leaseOwnerToken: null,
-          leaseExpiresAt: null
+      // Never wait on our own heartbeat while holding the terminal row lock.
+      await stopHeartbeat();
+      await writer.$transaction(async tx => {
+        const expiresAt = await this.lockOwnedRun(tx, projectId, runId, ownerToken);
+        if (!expiresAt) {
+          await this.failExpiredRun(projectId, runId, tx, ownerToken);
+          return;
         }
-      });
-      if (completed.count !== 1) throw new Error("Deep Research worker ownership expired; start research again");
-      await this.audit("deep_research.run_completed", projectId, project.orgId, actorUserId, {
-        runId,
-        findings: results.findings.length,
-        webSearchUsed: webResults.length > 0
-      });
+        await assertResearchDelivery(this.prisma, projectId, runId);
+        await sealLineage(tx, projectId, creator, lineage.refs);
+        if (leaseLost) throw unavailableEvidence();
+        const completed = await tx.deepResearchRun.updateMany({
+          where: { ...this.ownedRun(runId, ownerToken), projectId, orgId: project.orgId, createdByUserId: creator },
+          data: {
+            status: "completed",
+            progressPercent: 100,
+            progressStage: "completed",
+            resultsJson: { ...results, __lineage: lineage } as Prisma.InputJsonValue,
+            statsJson: stats as unknown as Prisma.InputJsonValue,
+            webSearchUsed: webResults.length > 0,
+            // Desktop BYOK has no configured price table. Unknown is not zero.
+            estimatedCostUsd: cost.inputCostUsd > 0 && cost.outputCostUsd > 0 && pricing.embeddingPer1M > 0
+              ? reserved : null,
+            completedAt: new Date(),
+            leaseOwnerToken: null,
+            leaseExpiresAt: null
+          }
+        });
+        if (completed.count !== 1) return;
+        publishing = true;
+        await this.audit("deep_research.run_completed", projectId, project.orgId, actorUserId, {
+          runId, findings: results.findings.length, webSearchUsed: webResults.length > 0
+        }, tx);
+        await sealLineage(tx, projectId, creator, lineage.refs);
+        if (expiresAt.getTime() <= Date.now()) throw unavailableEvidence();
+      }, { isolationLevel: "ReadCommitted" });
     } catch (error) {
-      const message = error instanceof Error ? error.message.slice(0, 500) : "Deep Research failed";
-      const failed = await this.prisma.deepResearchRun.updateMany({
-        where: { id: runId, projectId, status: "running", leaseOwnerToken: ownerToken },
-        data: { status: "failed", progressPercent: 100, progressStage: "failed", errorMessage: message, completedAt: new Date(),
-          leaseOwnerToken: null, leaseExpiresAt: null }
-      });
-      if (failed.count === 1) await this.audit("deep_research.run_failed", projectId, run.orgId, actorUserId, { runId, error: message });
+      await stopHeartbeat();
+      // On desktop the enclosing delivery owns rollback. Never swallow an
+      // error after staging a result or it could be acknowledged as complete.
+      if (publishing && isWorkerFacade(this.prisma)) throw error;
+      const message = error instanceof AppError && error.code === "deep_research_named_coverage_incomplete"
+        ? incompleteNamedCoverage
+        : error instanceof AppError && error.code === "source_access_changed"
+        ? "A source or permission changed during research. Refresh and start research again."
+        : error instanceof AppError && ["deep_research_cost_exceeded", "deep_research_web_cost_unconfigured"].includes(error.code)
+          ? error.message : "Research could not finish. Check your sources and provider settings, then try again.";
+      await writer.$transaction(async tx => {
+        if (!await this.lockOwnedRun(tx, projectId, runId, ownerToken)) {
+          await this.failExpiredRun(projectId, runId, tx, ownerToken);
+          return;
+        }
+        const failed = await tx.deepResearchRun.updateMany({
+          where: { ...identity, ...this.ownedRun(runId, ownerToken) },
+          data: { status: "failed", progressPercent: 100, progressStage: "failed", errorMessage: message, completedAt: new Date(),
+            leaseOwnerToken: null, leaseExpiresAt: null }
+        });
+        if (failed.count === 1) await this.audit("deep_research.run_failed", projectId, identity.orgId, actorUserId,
+          { runId, error: message }, tx);
+      }, { isolationLevel: "ReadCommitted" });
       // swallow: failure is terminal for this run (avoids re-running expensive LLM on retry)
     } finally {
-      clearInterval(heartbeat);
-      if (heartbeatPending) await heartbeatPending;
+      await stopHeartbeat();
     }
   }
 
   async addToMemory(projectId: string, runId: string, actor: Actor) {
     this.assertEnabled();
     await this.projectService.ensureProjectMemberCanManageTeamContext(projectId, actor.userId);
-    const run = await this.loadRun(projectId, runId);
-    if (run.status !== "completed" || !run.resultsJson) {
-      throw new AppError(409, "Deep Research run is not complete", "deep_research_not_complete");
-    }
-    const results = deepResearchResultsSchema.parse(run.resultsJson);
+    const { run, results } = await this.readCompletedRun(projectId, runId, actor);
     const markdown = renderReportMarkdown(run.researchFocus, results);
     const title = `Deep Research — ${run.researchFocus}`.slice(0, 200);
     const bodyHash = createHash("sha256").update(markdown).digest("hex");
 
-    const entry = await this.prisma.projectContextEntry.upsert({
-      where: { deepResearchRunId: runId },
-      update: {},
-      create: {
-        orgId: run.orgId,
-        projectId,
-        deepResearchRunId: runId,
-        type: "manual_note",
-        title,
-        body: markdown,
-        participantsJson: [] as Prisma.InputJsonValue,
-        tagsJson: ["deep-research"] as Prisma.InputJsonValue,
-        importance: "normal",
-        source: "generated",
-        status: "active",
-        bodyHash,
-        createdByUserId: actor.userId,
-        updatedByUserId: actor.userId
-      }
-    });
+    const entry = await this.prisma.$transaction(async tx => {
+      const __lineage = await sealLineage(tx, projectId, actor.userId, [
+        { kind: "research", id: runId, hash: lineageDigest(run.resultsJson) }
+      ]);
+      const saved = await tx.projectContextEntry.upsert({
+        where: { deepResearchRunId: runId },
+        update: {},
+        create: {
+          orgId: run.orgId,
+          projectId,
+          deepResearchRunId: runId,
+          lineageJson: { __lineage },
+          type: "manual_note",
+          title,
+          body: markdown,
+          participantsJson: [] as Prisma.InputJsonValue,
+          tagsJson: ["deep-research"] as Prisma.InputJsonValue,
+          importance: "normal",
+          source: "generated",
+          status: "active",
+          bodyHash,
+          createdByUserId: actor.userId,
+          updatedByUserId: actor.userId
+        }
+      });
+      if (saved.projectId !== projectId || saved.orgId !== actor.orgId || saved.status !== "active" ||
+          saved.deepResearchRunId !== runId || saved.deletedAt) throw unavailableEvidence();
+      await this.audit("deep_research.added_to_memory", projectId, run.orgId, actor.userId, {
+        runId, contextEntryId: saved.id
+      }, tx);
+      await sealLineage(tx, projectId, actor.userId, [{ kind: "project_context", id: saved.id, hash: saved.bodyHash }]);
+      await assertResearchAccess(tx, run, actor.userId, isMvpEqualProjectAccessEnabled(this.env) ? "internal" : "manager");
+      return saved;
+    }, { isolationLevel: "ReadCommitted" });
 
     await this.jobs.enqueue(
       JobNames.indexProjectContextEntry,
       { contextId: entry.id },
-      jobKeys.indexProjectContextEntry(entry.id, bodyHash)
+      jobKeys.indexProjectContextEntry(entry.id, entry.bodyHash)
     );
-    await this.audit("deep_research.added_to_memory", projectId, run.orgId, actor.userId, {
-      runId,
-      contextEntryId: entry.id
-    });
 
     return {
       success: true,
@@ -508,13 +682,7 @@ export class DeepResearchService {
   }
 
   async exportReport(projectId: string, runId: string, actor: Actor, format: "pdf" | "markdown") {
-    this.assertEnabled();
-    await this.projectService.ensureProjectAccess(projectId, actor.userId);
-    const run = await this.loadRun(projectId, runId);
-    if (run.status !== "completed" || !run.resultsJson) {
-      throw new AppError(409, "Deep Research run is not complete", "deep_research_not_complete");
-    }
-    const results = deepResearchResultsSchema.parse(run.resultsJson);
+    const { run, results } = await this.readCompletedRun(projectId, runId, actor);
     const safeName = run.researchFocus.replace(/[^a-z0-9]+/gi, "-").slice(0, 40).replace(/^-+|-+$/g, "") || "report";
     if (format === "markdown") {
       return {
@@ -525,6 +693,7 @@ export class DeepResearchService {
       };
     }
     const pdf = await renderReportPdf(run.researchFocus, results);
+    await assertResearchAccess(this.prisma, run, actor.userId);
     return {
       format: "pdf" as const,
       filename: `deep-research-${safeName}.pdf`,
@@ -533,9 +702,10 @@ export class DeepResearchService {
     };
   }
 
-  private async loadRun(projectId: string, runId: string) {
+  private async loadRun(projectId: string, runId: string, actor: Actor) {
     const run = await this.prisma.deepResearchRun.findUnique({ where: { id: runId } });
-    if (!run || run.projectId !== projectId) {
+    if (!run || run.projectId !== projectId || run.orgId !== actor.orgId ||
+        (run.status !== "completed" && run.createdByUserId !== actor.userId)) {
       throw new AppError(404, "Deep Research run not found", "deep_research_not_found");
     }
     return run;
@@ -569,7 +739,7 @@ export class DeepResearchService {
       webSearchRequested: run.webSearchRequested,
       webSearchUsed: run.webSearchUsed,
       progress: { percent: run.progressPercent, stage: run.progressStage },
-      results: run.status === "completed" && run.resultsJson ? deepResearchResultsSchema.parse(run.resultsJson) : null,
+      results: run.status === "completed" && run.resultsJson ? deepResearchResultsSchema.parse(withoutLineage(run.resultsJson)) : null,
       error: run.errorMessage ?? null,
       createdAt: run.createdAt.toISOString(),
       completedAt: run.completedAt ? run.completedAt.toISOString() : null
@@ -580,20 +750,22 @@ export class DeepResearchService {
     return { id: runId, status: "running" as const, leaseOwnerToken: ownerToken, leaseExpiresAt: { gt: new Date() } };
   }
 
-  private async failExpiredRun(projectId: string, runId: string) {
-    return this.prisma.deepResearchRun.updateMany({
-      where: { id: runId, projectId, status: "running", leaseExpiresAt: { lte: new Date() } },
+  private async failExpiredRun(projectId: string, runId: string,
+    tx: Prisma.TransactionClient = researchWriter(this.prisma), leaseOwnerToken?: string) {
+    return tx.deepResearchRun.updateMany({
+      where: { id: runId, projectId, status: "running", leaseOwnerToken, leaseExpiresAt: { lte: new Date() } },
       data: { status: "failed", progressStage: "failed", completedAt: new Date(), leaseOwnerToken: null, leaseExpiresAt: null,
         errorMessage: "Research was interrupted because its worker stopped renewing ownership. Start research again." }
     });
   }
 
-  private async updateProgress(runId: string, ownerToken: string, percent: number, stage: string) {
-    const updated = await this.prisma.deepResearchRun.updateMany({
-      where: this.ownedRun(runId, ownerToken),
-      data: { progressPercent: percent, progressStage: stage, leaseExpiresAt: new Date(Date.now() + RESEARCH_LEASE_MS) }
-    });
-    if (updated.count !== 1) throw new Error("Deep Research worker ownership was lost; start research again");
+  private async lockOwnedRun(tx: Pick<Prisma.TransactionClient, "$queryRaw">, projectId: string, runId: string, ownerToken: string) {
+    const [owner] = await tx.$queryRaw<{ expiresAt: Date }[]>`
+      SELECT lease_expires_at AS "expiresAt" FROM deep_research_runs
+      WHERE id=${runId}::uuid AND project_id=${projectId}::uuid AND status='running'
+        AND lease_owner_token=${ownerToken}::uuid AND lease_expires_at > clock_timestamp() FOR NO KEY UPDATE`;
+    // The row may have been unchanged but locked until after its deadline.
+    return owner?.expiresAt && owner.expiresAt.getTime() > Date.now() ? owner.expiresAt : null;
   }
 
   private async audit(
@@ -601,16 +773,19 @@ export class DeepResearchService {
     projectId: string,
     orgId: string,
     actorUserId: string | null,
-    payload: Record<string, unknown>
+    payload: Record<string, unknown>,
+    tx?: Prisma.TransactionClient
   ) {
-    await this.auditService.record({
+    const event = {
       orgId,
       projectId,
       actorUserId: actorUserId ?? null,
       eventType,
       entityType: "deep_research_run",
       payload
-    });
+    };
+    if (tx) await this.auditService.recordWithClient(tx, event);
+    else await this.auditService.record(event);
   }
 }
 
@@ -619,11 +794,12 @@ export async function collectExplicitDeepResearchSourceCards(
   env: AppEnv,
   projectId: string,
   focus: string,
-  selected: Set<string>
+  selected: Set<string>,
+  requestedDocuments = new Set<string>()
 ): Promise<EvidenceCard[]> {
   const tasks: Array<Promise<EvidenceCard[]>> = [];
   if (selected.has("docs") && typeof prisma.document?.findMany === "function" && typeof prisma.documentChunk?.findMany === "function") {
-    tasks.push(collectNamedDocumentCards(prisma, projectId, focus));
+    tasks.push(collectNamedDocumentCards(prisma, projectId, focus, requestedDocuments));
     tasks.push(collectTopicalDocumentCards(prisma, projectId, focus));
   }
 
@@ -685,8 +861,10 @@ export async function filterDeepResearchOriginalDocumentCards(prisma: PrismaClie
       document: { projectId, archivedAt: null } },
     select: { id: true, documentId: true, sourceLabel: true, document: { select: { currentVersionId: true } } }
   }) : [];
-  const originalVersions = new Map(versions.filter(version => version.id === version.document.currentVersionId
-    && version.sourceLabel !== "generated_by_socrates").map(version => [version.id, version.documentId]));
+  const permitted = await authorizeDocumentEvidence(prisma, projectId, versions.filter(version =>
+    version.id === version.document.currentVersionId && version.sourceLabel !== "generated_by_socrates")
+    .map(documentVersion => ({ documentVersionId: documentVersion.id, documentVersion })));
+  const originalVersions = new Map(permitted.map(({ documentVersion }) => [documentVersion.id, documentVersion.documentId]));
   return cards.filter(card => !isDocument(card) || originalVersions.get(String(card.openTarget?.targetRef.documentVersionId)) === sourceDocumentId(card));
 }
 
@@ -733,7 +911,8 @@ async function collectTopicalDocumentCards(prisma: PrismaClient, projectId: stri
   });
   const queryRanks = new Map(matches.map((row, index) => [row.id, index]));
   const matchedTerms = new Map(matches.map(row => [row.id, Number(row.matchedTerms)]));
-  const ranked = rows.filter(row => row.parseRevision === row.documentVersion.parseRevision
+  const permitted = await authorizeDocumentEvidence(prisma, projectId, rows);
+  const ranked = permitted.filter(row => row.parseRevision === row.documentVersion.parseRevision
       && row.documentVersion.sourceLabel !== "generated_by_socrates"
       && row.documentVersion.document.currentVersionId === row.documentVersionId)
     .map(row => ({ row, matched: matchedTerms.get(row.id) ?? 0 }))
@@ -763,19 +942,36 @@ async function collectTopicalDocumentCards(prisma: PrismaClient, projectId: stri
     }));
 }
 
-async function collectNamedDocumentCards(prisma: PrismaClient, projectId: string, focus: string): Promise<EvidenceCard[]> {
-  const normalize = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-  const normalizedFocus = normalize(focus);
+function researchTitleMatcher(focus: string) {
+  const { requested, remainder } = parseDocumentRequest(focus);
+  const query = ` ${normalizeResearchTitle(remainder)} `;
+  const quoted = new Set(Array.from(remainder.matchAll(/["“]([^"”]+)["”]/gu), match => normalizeResearchTitle(match[1]!)));
+  return (title: string) => {
+    const name = normalizeResearchTitle(title);
+    return !!name && (requested.some(value => requestedTitleMatches(value, title)) || quoted.has(name) || (name.includes(" ") && query.includes(` ${name} `)));
+  };
+}
+
+async function collectNamedDocumentCards(
+  prisma: PrismaClient, projectId: string, focus: string, requestedDocuments: Set<string>
+): Promise<EvidenceCard[]> {
   const documents = await prisma.document.findMany({
     where: { projectId, archivedAt: null, currentVersionId: { not: null } },
-    select: { id: true, title: true, currentVersionId: true }
+    select: { id: true, title: true, currentVersionId: true },
+    orderBy: { id: "asc" }
   });
-  const named = documents.filter(document => normalize(document.title).split(" ").length >= 2
-    && normalizedFocus.includes(normalize(document.title)));
+  const matches = researchTitleMatcher(focus);
+  // Keep the request separate from candidate cards. A filtered, unavailable
+  // or over-budget document must never disappear from the coverage check.
+  const named = documents.filter(document => matches(document.title));
+  if (!coversRequestedTitles(parseDocumentRequest(focus).requested, named)) {
+    throw new AppError(409, incompleteNamedCoverage, "deep_research_named_coverage_incomplete");
+  }
+  for (const document of named) requestedDocuments.add(document.id);
   if (!named.length) return [];
   // Independently bound each named document so one long document cannot fill
   // every retrieval slot before a second named source is even considered.
-  const queryWithoutTitles = named.reduce((query, document) => query.replace(normalize(document.title), " "), normalizedFocus);
+  const queryWithoutTitles = named.reduce((query, document) => query.replace(normalizeResearchTitle(document.title), " "), normalizeResearchTitle(focus));
   const groups = await Promise.all(named.slice(0, 8).map(async document => {
     const rows = await prisma.documentChunk.findMany({
       where: { projectId, documentVersionId: { in: [document.currentVersionId!] },
@@ -784,8 +980,10 @@ async function collectNamedDocumentCards(prisma: PrismaClient, projectId: string
       include: { section: true, documentVersion: { include: { document: true } } },
       orderBy: { chunkIndex: "asc" }, take: 40
     });
-    return rankExplicitRows(rows.filter(row => row.parseRevision === row.documentVersion.parseRevision
-        && row.documentVersion.sourceLabel !== "generated_by_socrates"),
+    const permitted = await authorizeDocumentEvidence(prisma, projectId, rows);
+    return rankExplicitRows(permitted.filter(row => row.parseRevision === row.documentVersion.parseRevision
+        && row.documentVersionId === document.currentVersionId && row.documentVersion.document.id === document.id
+        && row.content.trim() && row.documentVersion.sourceLabel !== "generated_by_socrates"),
       queryWithoutTitles, row => row.content).map(({ row }) => row);
   }));
   const rows = groups.flatMap((group, groupIndex) => group.map((row, index) => ({ row, index, groupIndex })))
@@ -815,8 +1013,7 @@ async function collectCommunicationCards(
     where: {
       projectId,
       provider: { in: communicationProviders },
-      message: { isDeletedByProvider: false },
-      connector: { status: { in: ["connected", "syncing", "error"] } }
+      message: readableCommunicationWhere(projectId)
     },
     include: { message: true, thread: true, connector: true },
     orderBy: [{ createdAt: "desc" }],
@@ -829,8 +1026,7 @@ async function collectCommunicationCards(
           id: { in: indexedIds },
           projectId,
           provider: { in: communicationProviders },
-          message: { isDeletedByProvider: false },
-          connector: { status: { in: ["connected", "syncing", "error"] } }
+          message: readableCommunicationWhere(projectId)
         },
         include: { message: true, thread: true, connector: true }
       })
@@ -839,7 +1035,7 @@ async function collectCommunicationCards(
   indexedRows.sort((a, b) => (indexRank.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (indexRank.get(b.id) ?? Number.MAX_SAFE_INTEGER));
   const seen = new Set<string>();
   const allowedProviders = new Set<string>(communicationProviders);
-  const rows = [...indexedRows, ...recentRows].filter((row) => allowedProviders.has(String(row.provider)) && !seen.has(row.id) && Boolean(seen.add(row.id)));
+  const rows = [...indexedRows, ...recentRows].filter((row) => allowedProviders.has(String(row.provider)) && canReadCommunicationChunk(row) && !seen.has(row.id) && Boolean(seen.add(row.id)));
 
   return rankExplicitRows(rows, focus, (row) =>
     [row.provider, row.connector.accountLabel, row.thread.subject, row.message.senderLabel, row.lexicalContent, row.content]
@@ -938,10 +1134,14 @@ function rankExplicitRows<T>(rows: T[], focus: string, textFor: (row: T) => stri
     .sort((a, b) => b.score - a.score || a.index - b.index);
 }
 
-export function mergeDeepResearchCards(base: EvidenceCard[], explicit: EvidenceCard[], limit: number, focus: string) {
+export function mergeDeepResearchCards(
+  base: EvidenceCard[], explicit: EvidenceCard[], limit: number, focus: string, requestedDocuments?: ReadonlySet<string>
+) {
+  if (limit <= 0) return [];
   const merged: EvidenceCard[] = [];
   const seen = new Set<string>();
   const ranked = [...base, ...explicit]
+    .filter(card => card.excerpt.trim() && !/^(?:\.{3}|…)$/.test(card.excerpt.trim()))
     .map((card, index) => ({
       card,
       index,
@@ -950,7 +1150,9 @@ export function mergeDeepResearchCards(base: EvidenceCard[], explicit: EvidenceC
     .sort((a, b) => b.score - a.score || b.card.confidence - a.card.confidence || a.index - b.index);
   // Reserve a slot for each explicitly requested document before filling the
   // remaining budget by relevance. Identity comes from document IDs, not titles.
-  const namedDocumentIds = new Set(explicit.map(sourceDocumentId).filter((id): id is string => id !== null));
+  const matches = researchTitleMatcher(focus);
+  const namedDocumentIds = requestedDocuments ?? new Set(explicit.filter(card => matches(card.title))
+    .map(sourceDocumentId).filter((id): id is string => id !== null));
   const reserved = new Set<string>();
   const firstPerDocument = ranked.filter(({ card }) => {
     const id = sourceDocumentId(card);
@@ -968,7 +1170,9 @@ export function mergeDeepResearchCards(base: EvidenceCard[], explicit: EvidenceC
     return null;
   };
   const reservedFamilies = new Set<string>();
-  const firstPerSource = ranked.filter(({ card }) => {
+  // The first named card also fills the document family slot, so topical
+  // matches cannot crowd it out even when the budget is exactly full.
+  const firstPerSource = [...firstPerDocument, ...ranked].filter(({ card }) => {
     const family = sourceFamily(card);
     if (!family || reservedFamilies.has(family)) return false;
     reservedFamilies.add(family);
@@ -999,10 +1203,10 @@ async function deepResearchCommunicationIds(
     FROM communication_message_chunks cmc
     JOIN communication_messages cm ON cm.id = cmc.message_id
     JOIN communication_connectors cc ON cc.id = cmc.connector_id
+    JOIN communication_threads ct ON ct.id = cmc.thread_id
     WHERE cmc.project_id = ${projectId}::uuid
       AND cmc.provider::text IN (${Prisma.join(providers)})
-      AND cm.is_deleted_by_provider = false
-      AND cc.status::text IN ('connected', 'syncing', 'error')
+      AND ${Prisma.raw(readableCommunicationSql)}
       AND to_tsvector('english', cmc.lexical_content) @@ websearch_to_tsquery('english', ${searchQuery})
     ORDER BY ts_rank_cd(to_tsvector('english', cmc.lexical_content), websearch_to_tsquery('english', ${searchQuery})) DESC,
              cmc.created_at DESC
@@ -1061,7 +1265,7 @@ function readJsonString(value: unknown, key: string) {
 }
 
 function cleanExcerpt(value: unknown, maxChars = 1600) {
-  return String(value ?? "").replace(/\s+/g, " ").trim().slice(0, maxChars);
+  return evidencePrefix(String(value ?? "").replace(/\s+/g, " ").trim(), maxChars);
 }
 
 function isGithubSource(sourceType: string) {
@@ -1072,14 +1276,14 @@ export function filterCardsBySources(cards: EvidenceCard[], selected: Set<string
   return cards.filter((card) => {
     const t = card.sourceType.toLowerCase();
     const isComm = /message|thread|comm|slack|teams|chat/.test(t);
-    const isDoc = /document|doc|section|chunk|brain|live_doc|product_brain/.test(t);
+    const isDoc = t === "document_section" || t === "document_chunk";
     const isCalendar = /calendar|meeting|event/.test(t);
     if (isGithubSource(t)) return selected.has("github");
     if (isComm) return selected.has("slack");
     if (isCalendar) return selected.has("calendar");
-    // "Uploaded docs" alone is not permission to substitute derived Brain or
-    // Live Doc summaries for the source documents the user selected.
-    if (isDoc) return selected.has("docs") && !(selected.size === 1 && /brain|live_doc/.test(t));
+    // Uploaded documents have the same scope when combined with other
+    // domains. A derived summary may contain sources the user omitted.
+    if (isDoc) return selected.has("docs");
     // Unknown source domains fail closed: selecting one source must never admit
     // an unclassified card from another domain.
     return false;
@@ -1107,7 +1311,10 @@ export function buildDeepResearchSources(cards: EvidenceCard[], webResults: Sear
     const version = card.openTarget?.targetRef.documentVersionId;
     const target = researchPreviewTarget(card);
     const href = safeInternalHref(card);
-    append(sourceIdentity(card) + (documentId && typeof version === "string" ? `:${version}` : ""), {
+    // Two sections of the same revision are distinct destinations. Only
+    // coalesce aliases that actually navigate to the same source.
+    const destination = JSON.stringify([sourceIdentity(card), documentId ? version : null, href, target ?? null]);
+    append(destination, {
       provider: providerLabel(card.sourceType),
       ref,
       refs: [ref],
@@ -1115,7 +1322,7 @@ export function buildDeepResearchSources(cards: EvidenceCard[], webResults: Sear
       kind: "internal",
       href,
       ...(target ? { target } : {}),
-      ...(!href && (!target || target.kind === "brain_version") ? { excerpt: card.excerpt.slice(0, 900) } : {})
+      ...(!href && (!target || target.kind === "brain_version") ? { excerpt: evidencePrefix(card.excerpt, 900) } : {})
     });
   }
   for (const [index, result] of webResults.entries()) {
@@ -1149,7 +1356,17 @@ export function assertDeepResearchRetrievalAvailable(retrieval: { candidates: un
   }
 }
 
-export function assertDeepResearchDocumentEvidence(cards: EvidenceCard[], selectedSources: Set<string>) {
+const incompleteNamedCoverage = "Research could not verify current text for every named document. Check access and processing, or compare fewer documents at a time.";
+
+export function assertDeepResearchDocumentEvidence(
+  cards: EvidenceCard[], selectedSources: Set<string>, requestedDocuments: ReadonlySet<string> = new Set()
+) {
+  if (selectedSources.has("docs") && requestedDocuments.size) {
+    const represented = new Set(cards.filter(card => card.excerpt.trim() && !/^(?:\.{3}|…)$/.test(card.excerpt.trim())).map(sourceDocumentId));
+    if ([...requestedDocuments].some(id => !represented.has(id))) {
+      throw new AppError(409, incompleteNamedCoverage, "deep_research_named_coverage_incomplete");
+    }
+  }
   if (selectedSources.size === 1 && selectedSources.has("docs") && !cards.some(sourceDocumentId)) {
     throw new AppError(503,
       "No matching current uploaded-document text was retrieved. Derived notes cannot establish what those documents contain. Narrow the focus or check document processing; this does not mean the documents lack the requested facts.",
@@ -1162,10 +1379,7 @@ export function groundDeepResearchOutput(
   cards: EvidenceCard[],
   webResults: SearchResult[]
 ) {
-  const allowed = new Set([
-    ...cards.map((_, index) => `E${index + 1}`),
-    ...webResults.flatMap((result, index) => safeExternalHref(result.url) ? [`W${index + 1}`] : [])
-  ]);
+  const allowed = new Map<string, ResearchSource>();
   // Older prompts allowed source titles. Resolve only exact, unambiguous aliases;
   // never fuzzy-match a title or map a duplicate title to an arbitrary excerpt.
   const aliases = new Map<string, string | null>();
@@ -1174,11 +1388,19 @@ export function groundDeepResearchOutput(
     if (!key) return;
     aliases.set(key, aliases.has(key) && aliases.get(key) !== ref ? null : ref);
   };
-  cards.forEach((card, i) => { alias(card.title, `E${i + 1}`); if (card.citationRef) alias(`${card.citationRef.type}:${card.citationRef.id}`, `E${i + 1}`); });
-  webResults.forEach((result, i) => {
-    if (safeExternalHref(result.url)) { alias(result.title, `W${i + 1}`); alias(result.url, `W${i + 1}`); }
+  cards.forEach((card, i) => {
+    const ref = `E${i + 1}`;
+    allowed.set(ref, { title: card.title, excerpt: researchPromptExcerpt(card.excerpt), accepted: isAcceptedDecision(card) });
+    alias(card.title, ref);
+    if (card.citationRef) alias(`${card.citationRef.type}:${card.citationRef.id}`, ref);
   });
-  const numberedRefs = (value: string) => (value.match(/\b[EW]\d+\b/gi) ?? []).map(ref => ref.toUpperCase());
+  webResults.forEach((result, i) => {
+    if (!safeExternalHref(result.url)) return;
+    const ref = `W${i + 1}`;
+    allowed.set(ref, { title: result.title, excerpt: researchPromptExcerpt(result.snippet), accepted: false });
+    alias(result.title, ref);
+    alias(result.url, ref);
+  });
   const refs = (value: string) => numberedRefs(value).some(ref => !allowed.has(ref)) ? [] : Array.from(new Set([
     ...numberedRefs(value),
     ...value.split(/\s*[·;\n]\s*/).flatMap(part => {
@@ -1186,44 +1408,30 @@ export function groundDeepResearchOutput(
       return resolved ? [resolved] : [];
     })
   ]));
-  const authority = new Map<string, EvidenceCard>(cards.flatMap((card, index) =>
-    isAcceptedDecision(card) ? [[`E${index + 1}`, card] as const] : []
-  ));
-  const approvalAssertion = /\b(?:recorded approval\s+(?:is|was|has been)\s+(?:only\s+)?(?:established|verified|confirmed|granted|documented)|orchestra\s+(?:has\s+)?recorded approval|(?:was|is|has been)\s+(?:approved|accepted)\s+in\s+orchestra|accepted decision reference\s+(?:is|to|for))\b/i;
-  const normalize = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-  const hasGroundedApproval = (value: string, cited = numberedRefs(value)) => !approvalAssertion.test(value) ||
-    cited.some((ref) => {
-      const record = authority.get(ref);
-      const title = record && normalize(record.title);
-      return Boolean(title && ` ${normalize(value)} `.includes(` ${title} `));
-    });
-  const executiveSummary = output.executiveSummary.split(/(?<=[.!?])\s+|\n+/)
-    .filter((part) => hasGroundedApproval(part)).join(" ");
+  const assertions = researchAssertions(allowed);
+  const executiveSummary = assertions.summary(output.executiveSummary);
   const findings = output.findings.flatMap((finding) => {
     const valid = refs(finding.sources);
-    return valid.length && hasGroundedApproval(`${finding.title} ${finding.description}`, valid)
+    return assertions.item([finding.category, finding.title, finding.description], valid)
       ? [{ ...finding, sources: valid.join(" · ") }] : [];
   });
   const recommendedActions = output.recommendedActions.flatMap((action) => {
     const valid = refs(action.source);
-    return valid.length && hasGroundedApproval(action.action, valid) ? [{ ...action, source: valid.join(" · ") }] : [];
+    return assertions.item([action.action], valid) ? [{ ...action, source: valid.join(" · ") }] : [];
   });
-  const validInlineRefs = (value: string, webOnly = false) => {
-    const cited = numberedRefs(value);
-    return cited.length > 0 && cited.every(ref => allowed.has(ref) && (!webOnly || ref.startsWith("W")));
-  };
   return {
     ...output,
     // A citation elsewhere in the report cannot substantiate this summary.
-    executiveSummary: validInlineRefs(executiveSummary)
+    executiveSummary: executiveSummary
       ? executiveSummary
       : cards.length || webResults.length
         ? "Sources were retrieved, but a citation-backed answer could not be established. Try narrowing the focus; this does not mean the sources contain no answer."
         : "No evidence-grounded findings could be established for this focus from the selected sources.",
     findings,
     recommendedActions,
-    marketContext: output.marketContext.filter(item => validInlineRefs(`${item.title} ${item.body}`, true) && hasGroundedApproval(`${item.title} ${item.body}`)),
-    expansionOpportunities: output.expansionOpportunities.filter(item => validInlineRefs(item) && hasGroundedApproval(item))
+    marketContext: output.marketContext.filter(item =>
+      assertions.field(item.body, undefined, true) && assertions.field(item.title, numberedRefs(item.body), true)),
+    expansionOpportunities: output.expansionOpportunities.filter(item => assertions.field(item))
   };
 }
 

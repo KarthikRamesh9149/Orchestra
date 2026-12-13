@@ -1,5 +1,6 @@
 import type { FastifyPluginAsync } from "fastify";
 import { z } from "zod";
+import { auditCursor } from "../audit/service.js";
 import { internalAuthGuard as authGuard, requireManager } from "../../app/auth.js";
 import { isMvpEqualProjectAccessEnabled } from "../../lib/mvp/policy.js";
 
@@ -30,7 +31,7 @@ const auditEventsQuerySchema = z.object({
   entityType: z.string().trim().min(1).max(120).optional(),
   from: z.string().datetime().optional(),
   to: z.string().datetime().optional(),
-  cursor: z.string().datetime().optional(),
+  cursor: auditCursor.optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50)
 });
 
@@ -252,10 +253,15 @@ export const registerProjectRoutes: FastifyPluginAsync = async (app) => {
         entityType: query.entityType,
         from: query.from ? new Date(query.from) : undefined,
         to: query.to ? new Date(query.to) : undefined,
-        cursor: query.cursor ? new Date(query.cursor) : undefined,
+        cursor: query.cursor,
         limit: query.limit
       });
 
+      // A revoked requester must not receive the rows fetched during the wait.
+      await request.appContext.services.projectService.ensureProjectMemberCanViewProjectAudit(
+        params.projectId,
+        request.authUser!.userId
+      );
       return { data: result.items, meta: result.meta, error: null };
     })
   );

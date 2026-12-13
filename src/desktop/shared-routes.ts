@@ -1,6 +1,7 @@
 import type {FastifyPluginAsync} from 'fastify';
 import {authGuard} from '../app/auth.js';
 import {SHARED_DESKTOP_PROTOCOL} from './shared-contract.js';
+import {verifiedExportProtocol} from './transfer-contract.js';
 import {registerTransferRoutes} from './transfer-routes.js';
 
 /** Explicitly opted-in self-hosted servers only. No change to managed exposure. */
@@ -11,7 +12,7 @@ export const registerSharedDesktopRoutes:FastifyPluginAsync=async app=>{
  app.get('/manifest',async(_request,reply)=>{
   reply.header('Cache-Control','no-store');
   return {data:{product:'orchestra',protocol:SHARED_DESKTOP_PROTOCOL,minClientProtocol:1,maxClientProtocol:1,
-   serverId:env.DESKTOP_SHARED_SERVER_ID,mode:'self-hosted',capabilities:['bearer-sessions-v1'],offlineCache:env.DESKTOP_SHARED_CACHE_ENABLED
+   serverId:env.DESKTOP_SHARED_SERVER_ID,mode:'self-hosted',capabilities:['bearer-sessions-v1',verifiedExportProtocol],offlineCache:env.DESKTOP_SHARED_CACHE_ENABLED
     ?{enabled:true,readOnly:true,ttlSeconds:env.DESKTOP_SHARED_CACHE_TTL_SECONDS,maxBytes:env.DESKTOP_SHARED_CACHE_MAX_BYTES}
     :{enabled:false}},meta:null,error:null};
  });

@@ -7,18 +7,21 @@ import {constants} from 'node:fs';
 import {commandSchema,isTrustedFrame,type StartupTiming} from './contracts.js';
 import {assetResponse} from './assets.js';
 import {loadVault} from './vault.js';
+import {AsyncCredentialProtection,CredentialAccessError} from './credential-protection.js';
 import {ProtectedSettingsStore,aiPreferencesSchema} from './protected-settings.js';
 import {AiSettingsSession,aiKeyImportSchema,desktopAiSearchStatus} from './ai-settings-session.js';
 import {resolveDesktopGenerationEndpoint,resolveDesktopEmbeddingEndpoint} from '../../../src/desktop/ai-config.js';
 import {testDesktopAiConnection} from '../../../src/desktop/ai-provider.js';
 import {HostClient} from './host-client.js';
+import {beginDesktopQuit} from './desktop-quit.js';
 import {Selections} from './selections.js';
 import {scanSourceFolder} from './source-folder.js';
 import {verifyNativeBundle} from './integrity.js';
 import {localHttp} from './local-http.js';
-import {downloadDocument,downloadPreflight} from './document-download.js';
+import {documentDownloadFailure,downloadDocument,downloadPreflight} from './document-download.js';
 import {runMcpRelay} from './mcp-relay.js';
-import {createDesktopPairing,revokeDesktopPairing,pairInputSchema,pairingSetup} from './mcp-pairing.js';
+import {createDesktopPairing,revokeDesktopPairing,pairInputSchema,inspectDesktopPairings} from './mcp-pairing.js';
+import {pendingSourceAccess,reconcileSourceAccess,saveNewGrant,updateSourceAccess,verifySourceAccess} from './source-access.js';
 import {connectSlack,refreshSlack,revokeSlack} from './slack-oauth.js';
 import {slackNativeCallback,SLACK_CALLBACK_SCHEME} from './slack-native-callback.js';
 import {listSlackChannels,readSlackChannel} from './slack-sources.js';
@@ -33,13 +36,25 @@ import {registerSharedWindows} from './shared-windows.js';
 import {registerProjectTransferUI} from './project-transfer-ui.js';
 
 app.setName('Orchestra Desktop Internal');
+const runtimeResources=()=>app.isPackaged?join(process.resourcesPath,'runtime'):join(app.getAppPath(),'../../.desktop/runtime');
 const relay=process.argv.find(arg=>arg.startsWith('--orchestra-mcp='));
-if(relay){void runMcpRelay(relay.slice('--orchestra-mcp='.length));}else{
+if(relay){
+ let exiting=false;
+ app.once('before-quit',()=>{exiting=true;});
+ // A stdio client has no renderer status channel. Leave stdout untouched and
+ // do not read pairing credentials until the same native checks have passed.
+ void (async()=>{
+  await app.whenReady();
+  await verifyNativeBundle(runtimeResources());
+  if(!exiting)await runMcpRelay(relay.slice('--orchestra-mcp='.length));
+ })().catch(()=>{process.stderr.write('Orchestra MCP runtime unavailable.\n');app.exit(1);});
+}else{
 protocol.registerSchemesAsPrivileged([{scheme:'orchestra',privileges:{standard:true,secure:true,supportFetchAPI:true}}]);
 const single=app.requestSingleInstanceLock();
 let window:BrowserWindow|undefined;
 let closing=false;
 let shutdownComplete=false;
+let bundleVerified=false;
 let slackAuthorization:AbortController|undefined;
 let githubAuthorization:AbortController|undefined;
 let driveAuthorization:AbortController|undefined;
@@ -49,29 +64,94 @@ const host=new HostClient(delta=>{if(window&&!window.isDestroyed())window.webCon
 const selections=new Selections();
 if(!single)app.quit();
 else {
- app.on('open-url',(event,url)=>{event.preventDefault();if(slackNativeCallback.accept(url)){window?.show();window?.focus();}});
- app.on('second-instance',()=>{window?.show();window?.focus();});
+ app.on('open-url',(event,url)=>{event.preventDefault();if(bundleVerified&&!closing&&slackNativeCallback.accept(url)){window?.show();window?.focus();}});
+ app.on('second-instance',()=>{
+  if(closing){quitAttempt?.retry();return;}
+  if(window&&!window.isDestroyed()){window.show();window.focus();}
+ });
  app.on('before-quit',event=>{
   if(shutdownComplete)return;
-  event.preventDefault();if(closing)return;closing=true;
-  slackAuthorization?.abort();githubAuthorization?.abort();driveAuthorization?.abort();
-  void (async()=>{
-   // Normal close lets the renderer flush pending drafts before its engine stops.
-   if(window&&!window.isDestroyed())await new Promise<void>(resolve=>{window!.once('closed',()=>resolve());window!.close();});
-   await host.close();
-  })().finally(()=>{shutdownComplete=true;app.quit();});
+  event.preventDefault();
+  if(closing){quitAttempt?.retry();return;}
+  closing=true;
+  slackAuthorization?.abort();githubAuthorization?.abort();driveAuthorization?.abort();sourceController?.abort();
+  quitAttempt=beginDesktopQuit({
+   windows:window?BrowserWindow.getAllWindows():[],host,settings:pendingAiWrite,source:pendingSourceWork,
+   restart:restartOnCleanExit,
+   async warn(detail){
+    shutdownWarning=detail;
+    try{await dialog.showMessageBox({type:'warning',message:'Orchestra could not confirm a clean shutdown',detail,buttons:['OK']});}
+    catch{
+     try{dialog.showErrorBox('Shutdown needs attention',detail);}
+     catch{console.error('Shutdown needs attention. '+detail);}
+    }
+   },
+   finish(restart){
+    if(restart){
+     try{app.relaunch();}
+     catch{dialog.showErrorBox('Automatic restart cancelled','Reopen Orchestra to check your settings.');}
+    }
+    shutdownComplete=true;
+    app.quit();
+   }
+  });
  });
  app.on('window-all-closed',()=>{if(!closing)app.quit();});
+ let quitAttempt:ReturnType<typeof beginDesktopQuit>|undefined;
+ let shutdownWarning:string|undefined;
+ let restartOnCleanExit=false;
+ let pendingAiWrite:Promise<boolean>|undefined;
+ let pendingSourceWork:Promise<unknown>|undefined;
+ let sourceController:AbortController|undefined;
+ const runSourceOperation=async<T>(operation:()=>Promise<T>)=>{
+  if(closing||pendingSourceWork)throw new Error('Source operation unavailable');
+  const controller=sourceController=new AbortController();
+  const work=pendingSourceWork=Promise.resolve().then(()=>{controller.signal.throwIfAborted();return operation();});
+  try{return await work;}finally{pendingSourceWork=undefined;sourceController=undefined;}
+ };
+ const sourceFetch:typeof fetch=(input,init)=>{
+  const signal=sourceController!.signal;
+  return fetch(input,{...init,signal:init?.signal?AbortSignal.any([signal,init.signal]):signal});
+ };
+ // Removal revokes in-memory credentials in the same turn as the protected
+ // settings write. A replacement keeps the old configuration until saved.
+ // Neither case can schedule a second engine before the first one exits.
+ const changeAiAndRestart=async(write:()=>Promise<void>,remove:boolean)=>{
+  if(closing||shutdownComplete||pendingAiWrite)return false;
+  const revocation=remove?host.revokeAi():undefined;
+  pendingAiWrite=(async()=>{try{await write();return true;}catch{return false;}})();
+  try{
+   const [saved,revoked]=await Promise.all([pendingAiWrite,revocation]);
+   if(!saved){if(remove)void host.close();return false;}
+   if(closing||shutdownComplete)return false;
+   const acknowledgement=revoked??await host.revokeAi();
+   if(!acknowledgement.ok||host.status.state!=='ready'){void host.close();return false;}
+   if(closing||shutdownComplete)return false;
+   restartOnCleanExit=true;
+   try{app.quit();}catch{restartOnCleanExit=false;void host.close();return false;}
+   return true;
+  }finally{pendingAiWrite=undefined;}
+ };
  void app.whenReady().then(async()=>{
+  if(closing)return;
   startup.mainReadyMs=elapsed();
-  const resources=app.isPackaged?join(process.resourcesPath,'runtime'):join(app.getAppPath(),'../../.desktop/runtime');
-  await protocol.handle('orchestra',request=>new URL(request.url).pathname.startsWith('/v1/')?localHttp(request,host):assetResponse(join(resources,'ui'),request.url,request.method));
+  const resources=runtimeResources();
+  const verified=verifyNativeBundle(resources).then(()=>{
+   startup.nativeBundleVerifiedMs=elapsed();
+   return true;
+  },()=>false);
+  await protocol.handle('orchestra',request=>{
+   if(!new URL(request.url).pathname.startsWith('/v1/'))return assetResponse(join(resources,'ui'),request.url,request.method);
+   if(closing||!bundleVerified)return Response.json({data:null,error:{code:'runtime_unavailable',message:closing?'Orchestra is shutting down.':'Native verification is required.'}},{status:503});
+   return localHttp(request,host);
+  });
+  if(closing)return;
   session.defaultSession.setPermissionRequestHandler((_contents,_permission,callback)=>callback(false));
   session.defaultSession.setPermissionCheckHandler(()=>false);
   window=new BrowserWindow({width:1280,height:850,show:false,webPreferences:{preload:join(__dirname,'preload.cjs'),sandbox:true,contextIsolation:true,nodeIntegration:false,webSecurity:true,devTools:!app.isPackaged}});
   let externalPrompt=false;
   const outside=async(url:string)=>{
-   if(externalPrompt)return;externalPrompt=true;
+   if(!bundleVerified||closing||externalPrompt)return;externalPrompt=true;
    try{await openConfirmedExternal(url,async destination=>(await dialog.showMessageBox(window!,{type:'question',message:'Open this source in your browser?',detail:destination,buttons:['Cancel','Open browser'],defaultId:0,cancelId:0})).response===1,destination=>shell.openExternal(destination));}
    catch{await dialog.showMessageBox(window!,{type:'error',message:'The source could not be opened in your browser.'});}
    finally{externalPrompt=false;}
@@ -79,22 +159,52 @@ else {
   window.webContents.setWindowOpenHandler(({url})=>{void outside(url);return {action:'deny'};});
   window.webContents.on('will-navigate',(event,url)=>{if(!isTrustedFrame(url,true)){event.preventDefault();void outside(url);}});
   window.webContents.on('will-attach-webview',event=>event.preventDefault());
-  const trusted=(event:Electron.IpcMainInvokeEvent)=>!!window&&event.sender===window.webContents&&event.senderFrame===window.webContents.mainFrame&&isTrustedFrame(event.senderFrame?.url??'',true);
-  registerProjectTransferUI('orchestra:local-transfer',event=>trusted(event)?{window:window!,send:request=>localHttp(request,host,true)}:undefined);
-  const settings=new ProtectedSettingsStore(join(app.getPath('userData'),'local-runtime'),safeStorage);
+  // Only status and readiness can run while verification is pending or has
+  // failed. An early privileged request is rejected, never queued for replay.
+  const trustedFrame=(event:Electron.IpcMainInvokeEvent)=>!!window&&!window.isDestroyed()&&event.sender===window.webContents&&event.senderFrame===window.webContents.mainFrame&&isTrustedFrame(event.senderFrame?.url??'',true);
+  const trusted=(event:Electron.IpcMainInvokeEvent)=>bundleVerified&&!closing&&trustedFrame(event);
+  let localTransfers=new AbortController();
+  powerMonitor.on('resume',()=>{localTransfers.abort();localTransfers=new AbortController();});
+  app.once('before-quit',()=>localTransfers.abort());
+  registerProjectTransferUI('orchestra:local-transfer',event=>trusted(event)?{
+   window:window!,
+   session:async()=>{
+    const owner=host.credentials();
+    const signal=AbortSignal.any([host.shutdownSignal,localTransfers.signal]);
+    const check=()=>{if(!owner||signal.aborted||host.credentials()!==owner||!trusted(event))throw new Error('Local transfer unavailable');};
+    check();
+    return {signal,check,verify:async()=>check()};
+   },
+   send:request=>localHttp(request,host,true)
+  }:undefined);
+  const protection=new AsyncCredentialProtection(safeStorage,process.platform);
+  app.once('before-quit',()=>{
+   // Never let a pending startup prompt provision a profile after quit.
+   // Preserve the existing drain for confirmed writes and source withdrawals.
+   if(!pendingAiWrite&&!pendingSourceWork)protection.close();
+   else void Promise.allSettled([pendingAiWrite,pendingSourceWork]).then(()=>protection.close());
+  });
+  const settings=new ProtectedSettingsStore(join(app.getPath('userData'),'local-runtime'),protection);
   const aiDraft=new AiSettingsSession();
-  const closeShared=registerSharedWindows({local:window,resources,preload:join(__dirname,'shared-preload.cjs'),store:new SharedConnectionStore(join(app.getPath('userData'),'shared-connections'),safeStorage),packaged:app.isPackaged});
-  app.on('before-quit',closeShared);
+  const closeShared=registerSharedWindows({local:window,resources,preload:join(__dirname,'shared-preload.cjs'),store:new SharedConnectionStore(join(app.getPath('userData'),'shared-connections'),protection),packaged:app.isPackaged,verified:()=>bundleVerified&&!closing});
+  app.once('before-quit',closeShared);
   let configuringAi=false;
   let syncController:AbortController|undefined;
   const runRefresh=async(target:SyncTarget)=>{
    const controller=syncController=new AbortController();const timer=setTimeout(()=>controller.abort(),60000);let ok=false;
-   try{return await refreshSelectedSource(target,settings,host,controller.signal).then(result=>{ok=true;return result;});}
-   finally{clearTimeout(timer);syncController=undefined;const state=await settings.read();await settings.write({...state,syncTargets:state.syncTargets?.map(t=>t.id===target.id?finishedTarget({...t,checkpointPaused:controller.signal.reason==='user_cancelled'?true:target.checkpointPaused},ok,Date.now()):t)});}
+   try{return await runSourceOperation(()=>refreshSelectedSource(target,settings,host,controller.signal)).then(result=>{ok=true;return result;});}
+   finally{
+    clearTimeout(timer);syncController=undefined;
+    if(!closing){
+     const state=await settings.read();
+     if(!pendingSourceAccess(state)&&state.syncTargets?.some(t=>t.id===target.id))
+      await settings.write({...state,syncTargets:state.syncTargets.map(t=>t.id===target.id?finishedTarget({...t,checkpointPaused:controller.signal.reason==='user_cancelled'?true:target.checkpointPaused},ok,Date.now()):t)});
+    }
+   }
   };
   const pumpRefresh=async(wake=false)=>{
-   if(configuringAi||closing||host.status.state!=='ready')return;configuringAi=true;
-   try{const state=await settings.read();if(wake)await settings.write({...state,syncTargets:state.syncTargets?.map(t=>t.enabled?{...t,nextAt:0}:t)});
+   if(!bundleVerified||configuringAi||closing||host.status.state!=='ready')return;configuringAi=true;
+   try{const state=await reconcileSourceAccess(settings,host);if(wake)await settings.write({...state,syncTargets:state.syncTargets?.map(t=>t.enabled?{...t,nextAt:0}:t)});
     const current=await settings.read(),target=dueTarget(current.syncTargets??[],Date.now());if(target)await runRefresh(target);
    }catch{/* The persisted target status is authoritative; no secret-bearing provider logs. */}finally{configuringAi=false;}
   };
@@ -130,7 +240,7 @@ else {
      if(consent.response!==1)throw new Error('Cancelled');
      clipboard.writeText(code);await shell.openExternal('https://github.com/login/device');
     },githubAuthorization.signal);
-    await settings.write({...await settings.read(),github:credential});
+    await saveNewGrant(settings,host,'github',credential);
     return {ok:true,data:{configured:true}};
    }catch{return {ok:false,error:{code:'github_connect_failed',message:'GitHub sign-in was not saved. It may have been cancelled, expired or rejected. Retry from Orchestra.'}};}
    finally{githubAuthorization=undefined;configuringAi=false;}
@@ -139,7 +249,16 @@ else {
    if(!trusted(event))throw new Error('Unauthorized frame');
    if(configuringAi)return {ok:false,error:{code:'settings_busy',message:'Finish the current native operation.'}};
    configuringAi=true;
-   try{const state=await settings.read();if(!state.github)throw new Error('Not configured');const credential=await refreshGitHub(state.github);await settings.write({...state,github:credential});return {ok:true,data:await listGitHubRepositories(credential)};}
+   try{
+    const data=await runSourceOperation(()=>verifySourceAccess(settings,host,'github',undefined,async access=>{
+     const credential=await refreshGitHub(access.state.github!,sourceFetch);
+     await access.save({...access.state,github:credential});
+     const rows=await listGitHubRepositories(credential,sourceFetch);
+     await access.inventory(rows);
+     return rows;
+    }));
+    return {ok:true,data};
+   }
    catch{return {ok:false,error:{code:'github_repositories_failed',message:'GitHub repositories could not be verified. Check connectivity, read-only installation permissions and account access.'}};}
    finally{configuringAi=false;}
   });
@@ -147,7 +266,7 @@ else {
    if(!trusted(event))throw new Error('Unauthorized frame');
    if(configuringAi)return {ok:false,error:{code:'settings_busy',message:'Finish the current native operation.'}};
    configuringAi=true;
-   try{const consent=await dialog.showMessageBox(window!,{type:'question',message:'Remove GitHub credentials from this Mac?',detail:'This removes local credentials only. To revoke remote access, remove Orchestra Desktop under GitHub Settings → Applications → Authorized GitHub Apps. Existing evidence is retained.',buttons:['Cancel','Remove local credentials'],defaultId:0,cancelId:0});if(consent.response!==1)return {ok:true,data:{cancelled:true}};await settings.write({...await settings.read(),github:null});return {ok:true,data:{configured:false,remoteRevocationConfirmed:false}};}
+   try{const consent=await dialog.showMessageBox(window!,{type:'question',message:'Remove GitHub credentials from this Mac?',detail:'This removes local credentials only. To revoke remote access, remove Orchestra Desktop under GitHub Settings → Applications → Authorized GitHub Apps. Existing evidence is retained.',buttons:['Cancel','Remove local credentials'],defaultId:0,cancelId:0});if(consent.response!==1)return {ok:true,data:{cancelled:true}};await runSourceOperation(()=>updateSourceAccess(settings,host,'github','retain'));return {ok:true,data:{configured:false,remoteRevocationConfirmed:false}};}
    catch{return {ok:false,error:{code:'github_disconnect_failed',message:'Local removal could not be confirmed.'}};}
    finally{configuringAi=false;}
   });
@@ -160,23 +279,34 @@ else {
    try{
     const consent=await dialog.showMessageBox(window!,{type:'question',message:'Import selected GitHub repository evidence?',detail:'Read-only import of pull-request descriptions and commit messages, in batches of up to 200 of each. Larger imports resume while Orchestra is open. Text excerpts are limited to 4,000 characters with credential-pattern redaction. No source files or provider writes. Saved evidence may be sent to your configured AI when you ask a question. It is not accepted product truth.',buttons:['Cancel','Import evidence'],defaultId:0,cancelId:0});
     if(consent.response!==1)return {ok:true,data:{cancelled:true}};
-    const state=await settings.read();if(!state.github)throw new Error('GitHub not connected');
-    const credential=await refreshGitHub(state.github);await settings.write({...state,github:credential});
-    const selection={provider:'github' as const,projectId:input.data.projectId,resourceIds:[String(input.data.repositoryId)]};
-    const previous=(await savedSyncTarget(settings,selection))?.checkpoint;
-    const {checkpoint,...snapshot}=await readGitHubSnapshot(credential,input.data.repositoryId,fetch,previous?.provider==='github'?previous.cursor:undefined);
-    const imported=await host.request({operation:'desktop.github.ingest',projectId:input.data.projectId,...snapshot});
-    if(!imported.ok)return imported;
-    await rememberSyncTarget(settings,selection,checkpoint?{provider:'github',cursor:checkpoint}:null);
-    return {ok:true,data:{...imported.data as object,inProgress:!!checkpoint}};
+    return await runSourceOperation(()=>verifySourceAccess(settings,host,'github',String(input.data.repositoryId),async access=>{
+     const credential=await refreshGitHub(access.state.github!,sourceFetch);
+     await access.save({...access.state,github:credential});
+     const selection={provider:'github' as const,projectId:input.data.projectId,resourceIds:[String(input.data.repositoryId)]};
+     const previous=(await savedSyncTarget(settings,selection))?.checkpoint;
+     const {checkpoint,...snapshot}=await readGitHubSnapshot(credential,input.data.repositoryId,sourceFetch,previous?.provider==='github'?previous.cursor:undefined,access.inventory);
+     const imported=await host.request({operation:'desktop.github.ingest',projectId:input.data.projectId,...snapshot});
+     if(!imported.ok)return imported;
+     await rememberSyncTarget(settings,selection,checkpoint?{provider:'github',cursor:checkpoint}:null);
+     return {ok:true,data:{...imported.data as object,inProgress:!!checkpoint}};
+    }));
    }catch{return {ok:false,error:{code:'github_import_failed',message:'GitHub import was not confirmed. Check workspace access, connectivity and repository permissions; previously saved batches are retained.'}};}
    finally{configuringAi=false;}
   });
-  const reconcileSlackRevocation=async()=>{const state=await settings.read();if(!state.slackRevokedTeamId)return;const result=await host.request({operation:'desktop.slack.disconnect',teamId:state.slackRevokedTeamId});if(!result.ok)throw new Error('Local revocation pending');const {slackRevokedTeamId:_,...rest}=state;await settings.write(rest);};
+
   ipcMain.handle('orchestra:slack-channels',async event=>{
    if(!trusted(event))throw new Error('Unauthorized frame');
    if(configuringAi)return {ok:false,error:{code:'settings_busy',message:'Finish the current operation.'}};
-   configuringAi=true;try{const state=await settings.read();if(!state.slack)throw new Error('Not connected');const credential=await refreshSlack(state.slack);await settings.write({...state,slack:credential});return {ok:true,data:await listSlackChannels(credential)};}
+   configuringAi=true;try{
+    const data=await runSourceOperation(()=>verifySourceAccess(settings,host,'slack',undefined,async access=>{
+     const credential=await refreshSlack(access.state.slack!,sourceFetch);
+     await access.save({...access.state,slack:credential});
+     const rows=await listSlackChannels(credential,sourceFetch);
+     await access.inventory(rows);
+     return rows;
+    }));
+    return {ok:true,data};
+   }
    catch{return {ok:false,error:{code:'slack_channels_failed',message:'Slack channels could not be listed. Check connectivity and account access, or reconnect.'}};}finally{configuringAi=false;}
   });
   ipcMain.handle('orchestra:slack-import',async(event,value:unknown)=>{
@@ -187,18 +317,23 @@ else {
    configuringAi=true;try{
     const projects=await host.request({operation:'workspace.list'});
     if(!projects.ok||!Array.isArray(projects.data)||!projects.data.some(project=>project.id===input.data.projectId))throw new Error('Project unavailable');
-    const state=await settings.read();if(!state.slack)throw new Error('Not connected');const credential=await refreshSlack(state.slack);await settings.write({...state,slack:credential});
-    const channel=(await listSlackChannels(credential)).find(item=>item.id===input.data.channelId);if(!channel)throw new Error('Channel unavailable');
-    const consent=await dialog.showMessageBox(window!,{type:'question',message:`Import #${channel.name} into the selected local project?`,detail:'Read messages and thread replies from the past 30 days, up to 200 per batch. Larger imports resume while Orchestra is open. Messages become local evidence, not accepted truth. Configured AI may process the imported evidence. No other channels or direct messages are read.',buttons:['Cancel','Import selected channel'],defaultId:0,cancelId:0});
-    if(consent.response!==1)return {ok:true,data:{cancelled:true}};
-    const selection={provider:'slack' as const,projectId:input.data.projectId,resourceIds:[channel.id],teamId:credential.teamId};
-    const previous=(await savedSyncTarget(settings,selection))?.checkpoint;
-    const {checkpoint,...snapshot}=await readSlackChannel(credential,channel,fetch,previous?.provider==='slack'?previous.cursor:undefined);
-    const imported=await host.request({operation:'desktop.slack.ingest',projectId:input.data.projectId,teamId:credential.teamId,teamName:credential.teamName,channel,...snapshot});
-    if(!imported.ok)return imported;
-    const historyLimited=!checkpoint&&!snapshot.snapshot.complete;
-    await rememberSyncTarget(settings,selection,checkpoint?{provider:'slack',cursor:checkpoint}:null,historyLimited);
-    return {ok:true,data:{...imported.data as object,inProgress:!!checkpoint,historyLimited}};
+    return await runSourceOperation(()=>verifySourceAccess(settings,host,'slack',input.data.channelId,async access=>{
+     const credential=await refreshSlack(access.state.slack!,sourceFetch);
+     await access.save({...access.state,slack:credential});
+     const channels=await listSlackChannels(credential,sourceFetch);
+     await access.inventory(channels);
+     const channel=channels.find(item=>item.id===input.data.channelId);if(!channel)throw new Error('Channel unavailable');
+     const consent=await dialog.showMessageBox(window!,{type:'question',message:`Import #${channel.name} into the selected local project?`,detail:'Read messages and thread replies from the past 30 days, up to 200 per batch. Larger imports resume while Orchestra is open. Messages become local evidence, not accepted truth. Configured AI may process the imported evidence. No other channels or direct messages are read.',buttons:['Cancel','Import selected channel'],defaultId:0,cancelId:0});
+     if(consent.response!==1)return {ok:true,data:{cancelled:true}};
+     const selection={provider:'slack' as const,projectId:input.data.projectId,resourceIds:[channel.id],teamId:credential.teamId};
+     const previous=(await savedSyncTarget(settings,selection))?.checkpoint;
+     const {checkpoint,...snapshot}=await readSlackChannel(credential,channel,sourceFetch,previous?.provider==='slack'?previous.cursor:undefined);
+     const imported=await host.request({operation:'desktop.slack.ingest',projectId:input.data.projectId,teamId:credential.teamId,teamName:credential.teamName,channel,...snapshot});
+     if(!imported.ok)return imported;
+     const historyLimited=!checkpoint&&!snapshot.snapshot.complete;
+     await rememberSyncTarget(settings,selection,checkpoint?{provider:'slack',cursor:checkpoint}:null,historyLimited);
+     return {ok:true,data:{...imported.data as object,inProgress:!!checkpoint,historyLimited}};
+    }));
    }catch{return {ok:false,error:{code:'slack_import_failed',message:'Slack import was not confirmed. Check Memory before retrying. Previously saved batches are retained; rate limits and unavailable channels are reported as failures.'}};}finally{configuringAi=false;}
   });
   ipcMain.handle('orchestra:slack-inspect',async event=>{
@@ -212,13 +347,13 @@ else {
    if(configuringAi)return {ok:false,error:{code:'settings_busy',message:'Finish the current native settings operation.'}};
    configuringAi=true;slackAuthorization=new AbortController();
    try{
-    await reconcileSlackRevocation();
+    await reconcileSourceAccess(settings,host);
     if((await settings.read()).slack)return {ok:false,error:{code:'slack_already_connected',message:'Disconnect this installation before linking another Slack account.'}};
     const consent=await dialog.showMessageBox(window!,{type:'question',message:'Connect Slack to this Mac?',detail:'Slack will request read-only access to public channels. Tokens are encrypted with macOS protection, outside the web interface. No messages are imported until you explicitly select channels. This does not connect hosted Orchestra.',buttons:['Cancel','Continue to Slack'],defaultId:0,cancelId:0});
     if(consent.response!==1)return {ok:true,data:{cancelled:true}};
     if(!app.isPackaged||!app.setAsDefaultProtocolClient(SLACK_CALLBACK_SCHEME))throw new Error('Native Slack callback registration unavailable');
     const credential=await connectSlack(url=>shell.openExternal(url),slackAuthorization.signal);
-    await settings.write({...await settings.read(),slack:credential});
+    await saveNewGrant(settings,host,'slack',credential);
     return {ok:true,data:{connected:true,teamName:credential.teamName,teamId:credential.teamId}};
    }catch{return {ok:false,error:{code:'slack_connect_failed',message:'Slack connection was not saved. Open the packaged desktop app and retry; authorization may have expired, been declined, or the browser could not return to Orchestra.'}};}
    finally{slackAuthorization=undefined;configuringAi=false;}
@@ -228,13 +363,14 @@ else {
    if(configuringAi)return {ok:false,error:{code:'settings_busy',message:'Finish the current native settings operation.'}};
    configuringAi=true;
    try{
-    await reconcileSlackRevocation();
-    const stored=await settings.read();if(!stored.slack)return {ok:true,data:{connected:false}};
+    const stored=await reconcileSourceAccess(settings,host);if(!stored.slack)return {ok:true,data:{connected:false}};
     const consent=await dialog.showMessageBox(window!,{type:'question',message:'Disconnect desktop Slack?',detail:'Revoke this installation’s Slack token. Existing imported evidence is retained. Other Orchestra apps are not changed.',buttons:['Cancel','Disconnect'],defaultId:0,cancelId:0});
     if(consent.response!==1)return {ok:true,data:{cancelled:true}};
     const credential=stored.slack;
-    await revokeSlack(credential);
-    await settings.write({...await settings.read(),slack:null,slackRevokedTeamId:credential.teamId});await reconcileSlackRevocation();return {ok:true,data:{connected:false}};
+    await runSourceOperation(async()=>{
+     await revokeSlack(credential,sourceFetch);
+     await updateSourceAccess(settings,host,'slack','retain',undefined,stored);
+    });return {ok:true,data:{connected:false}};
    }catch{return {ok:false,error:{code:'slack_revoke_failed',message:'Slack revocation is not confirmed. Check your connection or revoke Orchestra Desktop in Slack, then retry.'}};}
    finally{configuringAi=false;}
   });
@@ -267,7 +403,7 @@ else {
     if(consent.response!==1)return {ok:true,data:{cancelled:true}};
     const client=(await settings.read()).driveClient;if(!client)throw new DriveAuthorizationError('configuration');
     const credential=await connectDrive(url=>shell.openExternal(url),driveAuthorization.signal,fetch,client);
-    await settings.write({...await settings.read(),drive:credential});return {ok:true,data:{connected:true,selectedFileCount:credential.fileIds.length}};
+    await saveNewGrant(settings,host,'drive',credential);return {ok:true,data:{connected:true,selectedFileCount:credential.fileIds.length}};
    }catch(error){return {ok:false,error:{code:error instanceof DriveAuthorizationError?`drive_${error.reason}_failed`:'drive_authorization_failed',message:error instanceof DriveAuthorizationError?error.message:'Google Drive authorization was not confirmed. Check the browser, selected files and desktop OAuth configuration, then retry.'}};}
    finally{driveAuthorization=undefined;configuringAi=false;}
   });
@@ -277,7 +413,11 @@ else {
    try{
     const consent=await dialog.showMessageBox(window!,{type:'question',message:'Revoke Orchestra Desktop’s Google Drive access?',detail:'This revokes the desktop Google grant and removes this Mac’s saved token. Existing imported evidence is retained. Other installations using this desktop grant may need to reconnect.',buttons:['Cancel','Revoke Drive access'],defaultId:0,cancelId:0});
     if(consent.response!==1)return {ok:true,data:{cancelled:true}};
-    const state=await settings.read();if(state.drive)await revokeDrive(state.drive);await settings.write({...state,drive:null});return {ok:true,data:{connected:false,selectedFileCount:0}};
+    await runSourceOperation(async()=>{
+     const state=await reconcileSourceAccess(settings,host);
+     if(state.drive)await revokeDrive(state.drive,sourceFetch);
+     await updateSourceAccess(settings,host,'drive','retain',undefined,state);
+    });return {ok:true,data:{connected:false,selectedFileCount:0}};
    }catch{return {ok:false,error:{code:'drive_revoke_failed',message:'Google Drive revocation was not confirmed. Reconnect to the network and retry.'}};}
    finally{configuringAi=false;}
   });
@@ -291,21 +431,24 @@ else {
     if(!workspaces.ok||!Array.isArray(workspaces.data)||!workspaces.data.some(p=>p.id===project.data))throw new Error('Unauthorized workspace');
     const consent=await dialog.showMessageBox(window!,{type:'question',message:'Import selected Drive files into this workspace?',detail:'Reads only files explicitly selected in Google Picker. Supported documents are limited to 10 MB each. Files are saved privately on this Mac and processed into Memory, not approved product truth. Their content may be sent to your configured AI provider for indexing and answers. Cancelling stops remaining downloads; already saved files are retained.',buttons:['Cancel','Import selected files'],defaultId:0,cancelId:0});
     if(consent.response!==1)return {ok:true,data:{cancelled:true}};
-    let state=await settings.read();if(!state.drive)throw new Error('Drive not connected');
+    let state=await reconcileSourceAccess(settings,host);if(!state.drive)throw new Error('Drive not connected');
     const files=[];
     for(const fileId of state.drive.fileIds){
-     driveAuthorization.signal.throwIfAborted();
-     const credential=await refreshDrive(state.drive!);state={...state,drive:credential};await settings.write(state);
-     files.push(await importSelectedDriveRevision(project.data,credential,fileId,host,driveAuthorization.signal));saved++;
+     const signal=driveAuthorization.signal;
+     files.push(await runSourceOperation(()=>verifySourceAccess(settings,host,'drive',fileId,async access=>{
+      signal.throwIfAborted();
+      const credential=await refreshDrive(state.drive!,sourceFetch);state={...state,drive:credential};await access.save(state);
+      return importSelectedDriveRevision(project.data,credential,fileId,host,signal,sourceFetch);
+     },state)));saved++;
     }
     await rememberSyncTarget(settings,{provider:'drive',projectId:project.data,resourceIds:state.drive!.fileIds});return {ok:true,data:{saved,files}};
    }catch{return {ok:false,error:{code:'drive_import_failed',message:`Drive import stopped; ${saved} file(s) were confirmed saved. Check connectivity, selected-file access and supported file types, then retry. Already saved files are retained and retries do not create duplicate documents.`}};}
    finally{driveAuthorization=undefined;configuringAi=false;}
   });
-  ipcMain.handle('orchestra:mcp-inspect',async event=>{
+  ipcMain.handle('orchestra:mcp-inspect',async(event,input:unknown)=>{
    if(!trusted(event))throw new Error('Unauthorized frame');
-   try{const value=await settings.read();return {ok:true,data:(value.mcp??[]).map(({token:_,tokenId:__,...pairing})=>({...pairing,setup:pairingSetup(pairing.id,pairing.client,process.execPath,app.getPath('userData'))}))};}
-   catch{return {ok:false,error:{code:'mcp_pairings_unavailable',message:'Protected MCP pairings could not be read.'}};}
+   try{return {ok:true,data:await inspectDesktopPairings(input,host,settings,process.execPath,app.getPath('userData'))};}
+   catch{return {ok:false,error:{code:'mcp_pairings_unavailable',message:'Project pairings could not be checked. Reopen your workspace and retry.'}};}
   });
   ipcMain.handle('orchestra:mcp-pair',async(event,input:unknown)=>{
    if(!trusted(event))throw new Error('Unauthorized frame');
@@ -316,7 +459,7 @@ else {
    try{
     const consent=await dialog.showMessageBox(window!,{type:'question',message:`Pair ${parsed.data.client} with this Preflight?`,detail:'This grants seven-day access to the selected project context pack and permits recording linked Postflight evidence. It cannot approve product changes. Client settings are not modified by this button.',buttons:['Cancel','Create scoped pairing'],defaultId:0,cancelId:0});
     if(consent.response!==1)return {ok:true,data:{cancelled:true}};
-    const pairing=await createDesktopPairing(parsed.data,host,settings);return {ok:true,data:{...pairing,setup:pairingSetup(pairing.id,pairing.client,process.execPath,app.getPath('userData'))}};
+    const pairing=await createDesktopPairing(parsed.data,host,settings);return {ok:true,data:pairing};
    }catch{return {ok:false,error:{code:'mcp_pairing_failed',message:'MCP pairing was not confirmed. Check the Preflight and local runtime.'}};}
    finally{configuringAi=false;}
   });
@@ -387,8 +530,11 @@ else {
     const state=await settings.read(),ai=aiDraft.confirmed(parsed.data,state.ai);
     const consent=await dialog.showMessageBox(window!,{type:'question',message:'Save AI settings and restart Orchestra?',detail:`Generation: ${resolveDesktopGenerationEndpoint(parsed.data)}\nEmbeddings: ${resolveDesktopEmbeddingEndpoint(ai)??'Disabled; lexical evidence search only'}\n\nRelevant project evidence will be sent to these destinations using your API accounts. Keys are encrypted on this Mac. Usage limits are request ceilings, not dollar spending caps. An embedding identity change safely disables incompatible existing vectors until reindexing.`,buttons:['Cancel','Save and restart'],defaultId:0,cancelId:0});
     if(consent.response!==1)return {ok:true,data:{cancelled:true}};
-    await settings.write({...state,ai:aiDraft.confirmed(parsed.data,state.ai)});aiDraft.clear();
-    app.relaunch();app.quit();return {ok:true,data:{restarting:true}};
+    const restarting=await changeAiAndRestart(async()=>{
+     await settings.write({...state,ai:aiDraft.confirmed(parsed.data,state.ai)});aiDraft.clear();
+    },false);
+    if(!restarting)return {ok:false,error:{code:'ai_configuration_failed',message:'The AI settings change or safe restart could not be confirmed. Check the saved settings before retrying.'}};
+    return {ok:true,data:{restarting:true}};
    }catch{return {ok:false,error:{code:'ai_configuration_failed',message:'AI settings were not saved. Test the current settings again, then save within 15 minutes. Check OS credential protection if the problem continues.'}};}
    finally{configuringAi=false;}
   });
@@ -399,11 +545,15 @@ else {
    try{
     const consent=await dialog.showMessageBox(window!,{type:'question',message:'Remove AI access from this installation?',detail:'Orchestra will remove its saved generation and embedding keys, stop active AI work and restart offline. This does not delete your project evidence or revoke the keys in your provider accounts.',buttons:['Cancel','Remove and restart'],defaultId:0,cancelId:0});
     if(consent.response!==1)return {ok:true,data:{cancelled:true}};
-    await settings.write({...await settings.read(),ai:null});aiDraft.clear();app.relaunch();app.quit();return {ok:true,data:{restarting:true}};
+    aiDraft.clear();
+    const restarting=await changeAiAndRestart(async()=>settings.write({...await settings.read(),ai:null}),true);
+    if(!restarting)return {ok:false,error:{code:'ai_revoke_failed',message:'AI removal or safe restart could not be confirmed. Automatic restart was cancelled. Check your saved AI settings before reopening.'}};
+    return {ok:true,data:{restarting:true}};
    }catch{return {ok:false,error:{code:'ai_revoke_failed',message:'AI access removal could not be confirmed.'}};}
    finally{configuringAi=false;}
   });
-  ipcMain.handle('orchestra:status',event=>{if(!trusted(event))throw new Error('Unauthorized frame');return host.status;});
+  ipcMain.handle('orchestra:status',event=>{if(!trustedFrame(event))throw new Error('Unauthorized frame');return host.status;});
+  ipcMain.handle('orchestra:wait-ready',event=>{if(!trustedFrame(event))throw new Error('Unauthorized frame');return host.waitForRuntime();});
   ipcMain.handle('orchestra:copy-text',(event,input:unknown)=>{
    if(!trusted(event))throw new Error('Unauthorized frame');
    try{return {ok:true,data:copyPlainText(input,text=>clipboard.writeText(text))};}
@@ -423,7 +573,7 @@ else {
    if(downloading)return {ok:false,error:{code:'download_busy',message:'Finish the current download first.'}};
    downloading=true;
    try{const data=await downloadDocument(input,host,async name=>{const selection=await dialog.showSaveDialog(window!,{defaultPath:name,title:'Save original document'});return selection.canceled?undefined:selection.filePath;});return {ok:true,data};}
-   catch{return {ok:false,error:{code:'download_failed',message:'The original could not be saved. Check the destination and try again.'}};}
+   catch(error){return documentDownloadFailure(error);}
    finally{downloading=false;}
   });
   ipcMain.handle('orchestra:command',async(event,input:unknown)=>{
@@ -457,7 +607,7 @@ else {
    try{return {ok:true,data:await selections.add(result.filePaths[0]!) };}catch{return {ok:false,error:{code:'selection_invalid',message:'Select a supported regular file smaller than 50 MiB'}};}
   });
   Menu.setApplicationMenu(Menu.buildFromTemplate([
-   {label:'Orchestra',submenu:[{label:'Runtime status',click:()=>{void dialog.showMessageBox(window!,{message:host.status.message});}},{label:'Create local workspace',click:async()=>{const result=await host.request({operation:'workspace.create',name:'Local workspace'});await dialog.showMessageBox(window!,{message:result.ok?'Workspace saved locally':result.error.message});}},{role:'quit'}]},
+   {label:'Orchestra',submenu:[{label:'Runtime status',click:()=>{void dialog.showMessageBox({message:shutdownWarning??host.status.message});}},{label:'Create local workspace',click:async()=>{if(!bundleVerified||closing)return;const result=await host.request({operation:'workspace.create',name:'Local workspace'});await dialog.showMessageBox(window!,{message:result.ok?'Workspace saved locally':result.error.message});}},{role:'quit'}]},
    {label:'Edit',submenu:[{role:'undo'},{role:'redo'},{type:'separator'},{role:'cut'},{role:'copy'},{role:'paste'},{role:'selectAll'}]},
    {label:'View',submenu:[{role:'resetZoom'},{role:'zoomIn'},{role:'zoomOut'}]}
   ]));
@@ -467,15 +617,25 @@ else {
   });
   const nativeStarted=(async()=>{
   try{
-   await verifyNativeBundle(resources);
-   startup.nativeBundleVerifiedMs=elapsed();
-   const root=join(app.getPath('userData'),'local-runtime');
-   const [vault,providers]=await Promise.all([loadVault(root,safeStorage),settings.read()]);
+   if(!await verified)throw new Error('Native bundle unavailable');
    if(closing)return;
-   host.start(join(resources,'native/node',process.platform==='win32'?'node.exe':'bin/node'),join(resources,'backend/dist/src/desktop/native-host.js'),{root,bundle:resources,vault,ai:providers.ai??undefined});
-  }catch{host.status={state:'failed',message:'Local runtime could not start. OS credential protection and bundled runtime are required.'};}
+   const root=join(app.getPath('userData'),'local-runtime');
+   host.status={state:'starting',message:process.platform==='darwin'?'Waiting for macOS Keychain. Check for an Orchestra access request.':'Checking system credential protection.',startup};
+   const [vault,providers]=await Promise.all([loadVault(root,protection),settings.read()]);
+   if(closing)return;
+   host.status={state:'starting',message:'Starting private local runtime',startup};
+   host.start(join(resources,'native/node',process.platform==='win32'?'node.exe':'bin/node'),join(resources,'backend/dist/src/desktop/native-host.js'),{root,bundle:resources,vault,pendingSourceAccess:pendingSourceAccess(providers),ai:providers.ai??undefined});
+   bundleVerified=true;
+  }catch(error){
+   protection.close();
+   if(!closing)host.status={state:'failed',
+    recovery:error instanceof CredentialAccessError?(process.platform==='darwin'?'mac-keychain':'system-credentials'):undefined,
+    message:error instanceof CredentialAccessError
+    ? (process.platform==='darwin'?'Orchestra could not unlock its credentials. Check macOS Keychain access for this app, then quit and reopen it using the original Mac account.':error.message)
+    :'Local runtime could not start. Check the bundled runtime and protected profile. Keep the original credentials and database together.',startup};
+  }
   })();
   await Promise.all([rendererLoaded,nativeStarted]);
- }).catch(()=>{app.exit(1);});
+ }).catch(()=>{if(!closing)app.exit(1);});
 }
 }

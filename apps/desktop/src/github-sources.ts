@@ -1,3 +1,4 @@
+import {ProviderAccessDenied} from './source-access.js';
 import {z} from 'zod';
 import {githubRead,listGitHubRepositories,type GitHubCredential} from './github-oauth.js';
 import {desktopGitHubRepositorySchema,type DesktopGitHubItem} from '../../../src/desktop/github-contract.js';
@@ -11,10 +12,14 @@ export const githubCheckpointSchema=z.object({pulls:page.nullable(),commits:page
 export type GitHubCheckpoint=z.infer<typeof githubCheckpointSchema>;
 
 /** User-selected bounded snapshot. No secret, arbitrary URL or accepted truth crosses IPC. */
-export async function readGitHubSnapshot(credential:GitHubCredential,repositoryId:number,fetcher:typeof fetch=fetch,resume?:GitHubCheckpoint){
+export async function readGitHubSnapshot(credential:GitHubCredential,repositoryId:number,fetcher:typeof fetch=fetch,resume?:GitHubCheckpoint,
+  inventory?:(rows:readonly {id:number}[])=>Promise<void>){
  z.number().int().positive().parse(repositoryId);
- const selected=(await listGitHubRepositories(credential,fetcher)).find(repo=>repo.id===repositoryId);
- if(!selected)throw new Error('Repository is not authorized for this desktop installation');
+ const repositories=await listGitHubRepositories(credential,fetcher);
+ await inventory?.(repositories);
+ const selected=repositories.find(repo=>repo.id===repositoryId);
+ if(!selected&&inventory)throw new Error('Repository is no longer available');
+ if(!selected)throw new ProviderAccessDenied('resource','Repository is not authorized for this desktop installation');
  const repository=desktopGitHubRepositorySchema.parse(selected);
  const state:GitHubCheckpoint=resume?githubCheckpointSchema.parse(resume):{pulls:{next:1},commits:{next:1}};
  // New pull requests append after this ascending cursor; updates cannot

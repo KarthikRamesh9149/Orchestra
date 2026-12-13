@@ -5,6 +5,9 @@ import type { JobDispatcher } from "../../lib/jobs/types.js";
 import { AuditService } from "../audit/service.js";
 import { ProjectService } from "../projects/service.js";
 import { assertProjectOpsReadable } from "./authz.js";
+import { eventParents, visibleEvents } from "./event-access.js";
+import { readCalendarBinding } from "../../lib/retrieval/calendar-binding.js";
+import { sealLineage, unavailableEvidence, type Lineage } from "../../lib/retrieval/lineage.js";
 import {
   calculateDaysLeft,
   decimalToNumber,
@@ -90,7 +93,7 @@ export class ProjectOpsService {
       take: query.limit ?? 50
     });
 
-    return meetings.map((meeting) => this.toMeetingListItem(meeting));
+    return (await visibleEvents(this.prisma, actorUserId, meetings)).map(meeting => this.toMeetingListItem(meeting));
   }
 
   async getMeeting(projectId: string, meetingId: string, actorUserId: string) {
@@ -101,7 +104,7 @@ export class ProjectOpsService {
         project: { select: { id: true, name: true } }
       }
     });
-    if (!meeting) {
+    if (!meeting || !(await visibleEvents(this.prisma, actorUserId, [meeting])).length) {
       throw new AppError(404, "Meeting not found", "project_event_not_found");
     }
     return this.toMeetingListItem(meeting);
@@ -132,8 +135,12 @@ export class ProjectOpsService {
     const endsAt = input.endsAt ? new Date(input.endsAt) : null;
     this.assertMeetingBounds(startsAt, endsAt);
 
+    if (input.source && input.source !== "manual") throw unavailableEvidence();
+    const refs = eventParents(input.linkedRefType,input.linkedRefId);
+    const lineageJson = refs.length ? {__lineage:await sealLineage(this.prisma,projectId,actorUserId,refs)} : undefined;
     const meeting = await this.prisma.projectEvent.create({
       data: {
+        lineageJson,
         orgId: project.orgId,
         projectId,
         title: input.title,
@@ -161,7 +168,6 @@ export class ProjectOpsService {
       entityType: "project_event",
       entityId: meeting.id,
       payload: {
-        title: meeting.title,
         eventType: meeting.eventType
       }
     });
@@ -184,7 +190,8 @@ export class ProjectOpsService {
       linkedRefId?: string | null;
       isAllDay?: boolean;
       source?: ProjectEventSource;
-    }
+    },
+    origin?: {lineage:Lineage}
   ) {
     await this.projectService.ensureProjectMemberCanManageTeamContext(projectId, actorUserId);
     const project = await this.prisma.project.findUniqueOrThrow({
@@ -195,8 +202,12 @@ export class ProjectOpsService {
     const endsAt = input.endsAt ? new Date(input.endsAt) : null;
     this.assertMeetingBounds(startsAt, endsAt);
 
+    const refs = eventParents(input.linkedRefType,input.linkedRefId,origin ? {__lineage:origin.lineage} : null);
+    if (input.source === "generated" && !refs.length) throw unavailableEvidence();
+    const lineageJson = refs.length ? {__lineage:await sealLineage(this.prisma,projectId,actorUserId,refs)} : undefined;
     const meeting = await this.prisma.projectEvent.create({
       data: {
+        lineageJson,
         orgId: project.orgId,
         projectId,
         title: input.title,
@@ -224,7 +235,6 @@ export class ProjectOpsService {
       entityType: "project_event",
       entityId: meeting.id,
       payload: {
-        title: meeting.title,
         eventType: meeting.eventType,
         sourceLabel: "socrates_action"
       }
@@ -257,7 +267,7 @@ export class ProjectOpsService {
         project: { select: { id: true, name: true, orgId: true } }
       }
     });
-    if (!existing) {
+    if (!existing || !(await visibleEvents(this.prisma, actorUserId, [existing])).length) {
       throw new AppError(404, "Meeting not found", "project_event_not_found");
     }
 
@@ -266,9 +276,18 @@ export class ProjectOpsService {
       input.endsAt !== undefined ? (input.endsAt ? new Date(input.endsAt) : null) : existing.endsAt;
     this.assertMeetingBounds(nextStartsAt, nextEndsAt);
 
+    const refs = [
+      ...eventParents(existing.linkedRefType,existing.linkedRefId,existing.lineageJson),
+      ...eventParents(input.linkedRefType === undefined ? existing.linkedRefType : input.linkedRefType,
+        input.linkedRefId === undefined ? existing.linkedRefId : input.linkedRefId, existing.lineageJson)
+    ];
+    const calendarBinding = readCalendarBinding(existing.lineageJson);
+    const lineageJson = refs.length ? {__lineage:await sealLineage(this.prisma,projectId,actorUserId,refs),
+      ...(calendarBinding?{calendarBinding}:{})} : undefined;
     const meeting = await this.prisma.projectEvent.update({
-      where: { id: meetingId },
+      where: { id: meetingId, projectId, updatedAt: existing.updatedAt },
       data: {
+        lineageJson,
         ...(input.title !== undefined ? { title: input.title } : {}),
         ...(input.description !== undefined ? { description: input.description ?? null } : {}),
         ...(input.eventType !== undefined ? { eventType: input.eventType } : {}),
@@ -292,7 +311,6 @@ export class ProjectOpsService {
       entityType: "project_event",
       entityId: meeting.id,
       payload: {
-        title: meeting.title,
         eventType: meeting.eventType
       }
     });
@@ -309,12 +327,12 @@ export class ProjectOpsService {
         project: { select: { orgId: true } }
       }
     });
-    if (!existing) {
+    if (!existing || !(await visibleEvents(this.prisma, actorUserId, [existing])).length) {
       throw new AppError(404, "Meeting not found", "project_event_not_found");
     }
 
     await this.prisma.projectEvent.delete({
-      where: { id: meetingId }
+      where: { id: meetingId, projectId, updatedAt: existing.updatedAt }
     });
 
     await this.auditService.record({
@@ -324,7 +342,7 @@ export class ProjectOpsService {
       eventType: "project_event_deleted",
       entityType: "project_event",
       entityId: meetingId,
-      payload: { title: existing.title, eventType: existing.eventType }
+      payload: { eventType: existing.eventType }
     });
 
     await this.refreshDashboards(projectId, "project_event_deleted");
@@ -768,13 +786,17 @@ export class ProjectOpsService {
       await this.ensureReadableProject(input.projectId, input.actorUserId);
     }
 
+    const project = { orgId: input.orgId, members: { some: {
+      userId: input.actorUserId, isActive: true, projectRole: { in: ["manager","dev"] as ProjectRole[] },
+      user: { isActive: true, organizationMemberships: { some: { organizationId: input.orgId, isActive: true } } }
+    } } };
     const meetingWhere = input.projectId
       ? {
           projectId: input.projectId,
           startsAt: { gte: range.from, lte: range.to }
         }
       : {
-          orgId: input.orgId,
+          orgId: input.orgId, project,
           startsAt: { gte: range.from, lte: range.to }
         };
 
@@ -784,7 +806,7 @@ export class ProjectOpsService {
           dueAt: { gte: range.from, lte: range.to }
         }
       : {
-          orgId: input.orgId,
+          orgId: input.orgId, project,
           dueAt: { gte: range.from, lte: range.to }
         };
 
@@ -813,7 +835,7 @@ export class ProjectOpsService {
       return dayMap.get(date)!;
     };
 
-    for (const meeting of meetings) {
+    for (const meeting of await visibleEvents(this.prisma,input.actorUserId,meetings)) {
       pushDay(meeting.startsAt.toISOString().slice(0, 10)).meetings.push(this.toMeetingListItem(meeting));
     }
     for (const deadline of deadlines) {
@@ -827,14 +849,14 @@ export class ProjectOpsService {
     };
   }
 
-  async buildProjectSummary(projectId: string): Promise<ProjectOpsProjectSummary> {
+  async buildProjectSummary(projectId: string, actor: string | null = null, db: Prisma.TransactionClient = this.prisma): Promise<ProjectOpsProjectSummary> {
     const now = new Date();
     const upcomingTo = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
     const weekTo = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
     const deadlineWindowStart = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000);
 
-    const [meetings, deadlines, financialSummary, subscriptions] = await Promise.all([
-      this.prisma.projectEvent.findMany({
+    const [rawMeetings, deadlines, financialSummary, subscriptions] = await Promise.all([
+      db.projectEvent.findMany({
         where: {
           projectId,
           startsAt: { gte: now, lte: upcomingTo }
@@ -844,7 +866,7 @@ export class ProjectOpsService {
         },
         orderBy: [{ startsAt: "asc" }]
       }),
-      this.prisma.projectDeadline.findMany({
+      db.projectDeadline.findMany({
         where: {
           projectId,
           dueAt: { gte: deadlineWindowStart, lte: upcomingTo }
@@ -854,16 +876,17 @@ export class ProjectOpsService {
         },
         orderBy: [{ dueAt: "asc" }]
       }),
-      this.prisma.projectFinancialSummary.findUnique({
+      db.projectFinancialSummary.findUnique({
         where: { projectId }
       }),
-      this.prisma.projectSubscription.findMany({
+      db.projectSubscription.findMany({
         where: { projectId },
         orderBy: [{ status: "asc" }, { renewsAt: "asc" }, { name: "asc" }],
         take: 6
       })
     ]);
 
+    const meetings = await visibleEvents(db, actor, rawMeetings);
     const meetingItems = meetings.map((meeting) => this.toMeetingListItem(meeting));
     const deadlineItems = deadlines.map((deadline) => this.toDeadlineItem(deadline, now));
     const openDeadlineItems = deadlineItems.filter((deadline) => deadline.status !== "completed");
@@ -904,28 +927,30 @@ export class ProjectOpsService {
     };
   }
 
-  async buildGeneralSummary(orgId: string): Promise<ProjectOpsGeneralSummary> {
+  async buildGeneralSummary(orgId: string, actor: string | null = null, db: Prisma.TransactionClient = this.prisma): Promise<ProjectOpsGeneralSummary> {
+    const project: Prisma.ProjectWhereInput = { orgId, status: "active",
+      ...(actor && { members: { some: { userId: actor, isActive: true, projectRole: { not: "client" } } } }) };
     const now = new Date();
     const upcomingTo = new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000);
     const weekTo = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
     const deadlineWindowStart = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000);
-    const [meetings, deadlines] = await Promise.all([
-      this.prisma.projectEvent.findMany({
+    const [rawMeetings, deadlines] = await Promise.all([
+      db.projectEvent.findMany({
         where: {
           orgId,
           startsAt: { gte: now, lte: upcomingTo },
-          project: { status: "active" }
+          project
         },
         include: {
           project: { select: { id: true, name: true } }
         },
         orderBy: [{ startsAt: "asc" }]
       }),
-      this.prisma.projectDeadline.findMany({
+      db.projectDeadline.findMany({
         where: {
           orgId,
           dueAt: { gte: deadlineWindowStart, lte: upcomingTo },
-          project: { status: "active" }
+          project
         },
         include: {
           project: { select: { id: true, name: true } }
@@ -934,6 +959,7 @@ export class ProjectOpsService {
       })
     ]);
 
+    const meetings = await visibleEvents(db, actor, rawMeetings);
     const deadlineItems = deadlines.map((deadline) => this.toDeadlineItem(deadline, now));
     const openDeadlineItems = deadlineItems.filter((deadline) => deadline.status !== "completed");
     return {

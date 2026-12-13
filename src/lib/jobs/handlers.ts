@@ -1,8 +1,10 @@
 import type { AppContext } from "../../types/index.js";
 import { AppError } from "../../app/errors.js";
 import type { NormalizedCommunicationBatch } from "../communications/provider-normalized-types.js";
-import type { JobHandler } from "./queue.js";
-import { JobNames, type JobName } from "./types.js";
+import type { JobHandler, WorkerJobDescriptor } from "./queue.js";
+import { sourceRefreshRequest } from "./source-refresh.js";
+import { jobKeys } from "./keys.js";
+import { JobNames, type BrainRefresh, type JobName } from "./types.js";
 import { z, type ZodTypeAny } from "zod";
 
 type HandlerContext = Pick<AppContext, "services">;
@@ -18,6 +20,20 @@ const documentVersionPayloadSchema = z.object({
   parseRevision: z.number().int().nonnegative()
 });
 
+export function sharedDocumentJob(job: WorkerJobDescriptor) {
+  const { name } = job;
+  if (name !== JobNames.parseDocument && name !== JobNames.chunkDocument && name !== JobNames.embedDocumentChunks) {
+    if (/^(parse|chunk|embed)\|/.test(job.id ?? "")) {
+      throw new AppError(409, "Document job identity mismatch", "job_payload_invalid");
+    }
+    return;
+  }
+  const payload = parseJobPayload(name, documentVersionPayloadSchema.strict(), job.data);
+  const key = name === JobNames.parseDocument ? jobKeys.parseDocument :
+    name === JobNames.chunkDocument ? jobKeys.chunkDocument : jobKeys.embedDocumentChunks;
+  return { name, payload, idempotencyKey: key(payload.documentVersionId, payload.parseRevision) };
+}
+
 const projectPayloadSchema = z.object({
   projectId: uuidSchema
 });
@@ -32,6 +48,69 @@ const acceptedChangePayloadSchema = z.object({
   projectId: uuidSchema,
   proposalId: uuidSchema
 });
+
+const decisionLiveDocPayloadSchema = acceptedChangePayloadSchema.extend({
+  actorUserId: uuidSchema,
+  reason: z.literal("accepted_change_applied")
+}).strict();
+
+// The Redis id is untrusted. Rebuild the canonical key from the exact typed
+// payload and the pinned Brain version, then check it against the SQL ledger.
+export function sharedDecisionProjection(job: WorkerJobDescriptor) {
+  const id = job.id ?? "";
+  const reservedApply = id.startsWith("apply-change|");
+  const reservedLiveDoc = id.startsWith("live-doc|") && id.endsWith("|accepted_change_applied");
+  if (job.name === JobNames.applyAcceptedChange) {
+    const payload = parseJobPayload(job.name, acceptedChangePayloadSchema.strict(), job.data);
+    return { name: job.name, payload, idempotencyKey: jobKeys.applyAcceptedChange(payload.proposalId) } as const;
+  }
+  if (job.name === JobNames.generateLiveDoc) {
+    const body = parseJobPayload(job.name, liveDocPayloadSchema, job.data);
+    if (reservedLiveDoc || body.proposalId != null || body.reason === "accepted_change_applied") {
+      const payload = parseJobPayload(job.name, decisionLiveDocPayloadSchema, job.data);
+      const versionId = parseJobPayload(job.name, uuidSchema, id.split("|")[2]);
+      return {
+        name: job.name, payload, versionId,
+        idempotencyKey: jobKeys.generateLiveDoc(payload.projectId, `${versionId}:${payload.proposalId}:accepted_change_applied`)
+      } as const;
+    }
+  }
+  if (reservedApply || reservedLiveDoc) {
+    throw new AppError(409, "Projection identity mismatch", "proposal_projection_mismatch");
+  }
+}
+
+// The producer signature reflects the source set at enqueue time, which
+// need not equal the set available after a delay or redelivery.
+export function sharedSourceRefresh(job: WorkerJobDescriptor): BrainRefresh | undefined {
+  const id = job.id ?? "";
+  if (job.name === JobNames.generateSourcePackage) {
+    const { projectId } = parseJobPayload(job.name, projectPayloadSchema.strict(), job.data);
+    const signature = parseJobPayload(job.name, z.string().regex(/^[0-9a-f]{16}$/), id.split("|")[2]);
+    return sourceRefreshRequest(projectId, signature);
+  }
+  const part = id.split("|")[2];
+  if (job.name === JobNames.generateClarifiedBrief || job.name === JobNames.generateBrainGraph ||
+      job.name === JobNames.generateProductBrain) {
+    const payload = parseJobPayload(job.name, projectPayloadSchema.strict(), job.data);
+    const token = parseJobPayload(job.name, job.name === JobNames.generateProductBrain
+      ? z.string().regex(/^[0-9a-f]{16}$/) : uuidSchema, part);
+    const key = job.name === JobNames.generateClarifiedBrief ? jobKeys.generateClarifiedBrief
+      : job.name === JobNames.generateBrainGraph ? jobKeys.generateBrainGraph : jobKeys.generateProductBrain;
+    return { name: job.name, payload, idempotencyKey: key(payload.projectId, token) };
+  }
+  if (job.name === JobNames.generateLiveDoc) {
+    const payload = parseJobPayload(job.name, projectPayloadSchema.extend({
+      actorUserId: uuidSchema.nullable(), reason: z.literal("product_brain_accepted")
+    }).strict(), job.data);
+    const version = parseJobPayload(job.name, uuidSchema, part);
+    return { name: job.name, payload,
+      idempotencyKey: jobKeys.generateLiveDoc(payload.projectId, version + ":product_brain_accepted") };
+  }
+  if (/^(?:source-package|clarified-brief|brain-graph|product-brain|live-doc)\|/.test(id)) {
+    throw new AppError(409, "Source refresh identity mismatch", "source_refresh_mismatch");
+  }
+}
 
 const deepResearchPayloadSchema = z.object({
   projectId: uuidSchema,
@@ -67,6 +146,21 @@ const dashboardPayloadSchema = optionalIdempotencySchema
       });
     }
   });
+
+export function sharedDashboardJob(job: WorkerJobDescriptor) {
+  const mismatch = () => new AppError(409, "Dashboard refresh identity mismatch", "job_payload_invalid");
+  if (job.name !== JobNames.refreshDashboardSnapshot) {
+    if (job.id?.startsWith("dashboard|")) throw mismatch();
+    return;
+  }
+  const payload = parseJobPayload(job.name, dashboardPayloadSchema.strict(), job.data);
+  const { idempotencyKey, reason, scope, projectId, orgId } = payload;
+  if (!idempotencyKey || !reason) throw mismatch();
+  const prefix = jobKeys.refreshDashboardSnapshot(scope, projectId ?? orgId, reason + ":");
+  if (!idempotencyKey.startsWith(prefix) ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::g\d{8})?$/u.test(idempotencyKey.slice(prefix.length))) throw mismatch();
+  return { idempotencyKey, payload };
+}
 
 const connectorSyncPayloadSchema = optionalIdempotencySchema.extend({
   connectorId: uuidSchema,
@@ -141,6 +235,10 @@ const messagePayloadSchema = optionalIdempotencySchema.extend({
   messageId: uuidSchema
 });
 
+const indexMessagePayloadSchema = messagePayloadSchema.extend({
+  sourceBodyHash: z.string().regex(/^[0-9a-f]{64}$/).optional()
+});
+
 const projectContextPayloadSchema = optionalIdempotencySchema.extend({
   contextId: uuidSchema
 });
@@ -189,62 +287,94 @@ function parseJobPayload<TSchema extends ZodTypeAny>(jobName: JobName, schema: T
   return result.data;
 }
 
+// Offline desktop publication uses exactly these validators and service
+// calls, without constructing the AI, authentication or connector services.
+export const publicationJobs = [
+  JobNames.generateSourcePackage, JobNames.generateClarifiedBrief, JobNames.generateBrainGraph,
+  JobNames.generateProductBrain, JobNames.generateLiveDoc
+] as const;
+export function createPublicationHandlers(context: {
+  services: Pick<AppContext["services"], "brainService" | "liveDocService">
+}): Record<typeof publicationJobs[number], JobHandler> {
+  return {
+    [JobNames.generateSourcePackage]: async (payload, issued) => {
+      const { projectId } = parseJobPayload(JobNames.generateSourcePackage, projectPayloadSchema.strict(), payload);
+      if (issued?.name === JobNames.generateSourcePackage) await context.services.brainService.generateSourcePackage(projectId, null, issued);
+      else await context.services.brainService.generateSourcePackage(projectId);
+    },
+    [JobNames.generateClarifiedBrief]: async (payload, issued) => {
+      const { projectId } = parseJobPayload(JobNames.generateClarifiedBrief, projectPayloadSchema, payload);
+      if (issued) await context.services.brainService.generateClarifiedBrief(projectId, null, issued);
+      else await context.services.brainService.generateClarifiedBrief(projectId);
+    },
+    [JobNames.generateBrainGraph]: async (payload, issued) => {
+      const { projectId } = parseJobPayload(JobNames.generateBrainGraph, projectPayloadSchema, payload);
+      if (issued) await context.services.brainService.generateBrainGraph(projectId, null, issued);
+      else await context.services.brainService.generateBrainGraph(projectId);
+    },
+    [JobNames.generateProductBrain]: async (payload, issued) => {
+      const { projectId } = parseJobPayload(JobNames.generateProductBrain, projectPayloadSchema, payload);
+      if (issued) await context.services.brainService.generateProductBrain(projectId, null, undefined, issued);
+      else await context.services.brainService.generateProductBrain(projectId);
+    },
+    [JobNames.generateLiveDoc]: async (payload, issued, _tx, _delivery, decision) => {
+      if (decision && (decision.name !== JobNames.generateLiveDoc || issued)) {
+        throw new AppError(409, "Projection identity mismatch", "proposal_projection_mismatch");
+      }
+      const typed = parseJobPayload(JobNames.generateLiveDoc, liveDocPayloadSchema, payload);
+      // Historical payloads may carry the approver. The shared worker uses
+      // current project evidence and never impersonates that former actor.
+      await context.services.liveDocService.refreshCurrentArtifact(typed.projectId, null, {
+        ...(issued && { issued }),
+        ...(decision && { decision }),
+        proposalId: typed.proposalId ?? null,
+        reason: typed.reason ?? null
+      });
+    },
+  };
+}
+
 export function createJobHandlers(context: HandlerContext): Record<JobName, JobHandler> {
   return {
-    [JobNames.parseDocument]: async (payload) => {
+    [JobNames.parseDocument]: async (payload, _issued, _tx, delivery) => {
       const { documentVersionId, parseRevision } = parseJobPayload(
         JobNames.parseDocument,
         documentVersionPayloadSchema,
         payload
       );
-      await context.services.documentService.processDocumentVersion(documentVersionId, parseRevision);
+      if (delivery) await context.services.documentService.processDocumentVersion(documentVersionId, parseRevision, delivery);
+      else await context.services.documentService.processDocumentVersion(documentVersionId, parseRevision);
     },
-    [JobNames.chunkDocument]: async (payload) => {
+    [JobNames.chunkDocument]: async (payload, _issued, _tx, delivery) => {
       const { documentVersionId, parseRevision } = parseJobPayload(
         JobNames.chunkDocument,
         documentVersionPayloadSchema,
         payload
       );
-      await context.services.documentService.chunkDocumentVersion(documentVersionId, parseRevision);
+      if (delivery) await context.services.documentService.chunkDocumentVersion(documentVersionId, parseRevision, delivery);
+      else await context.services.documentService.chunkDocumentVersion(documentVersionId, parseRevision);
     },
-    [JobNames.embedDocumentChunks]: async (payload) => {
+    [JobNames.embedDocumentChunks]: async (payload, _issued, _tx, delivery) => {
       const { documentVersionId, parseRevision } = parseJobPayload(
         JobNames.embedDocumentChunks,
         documentVersionPayloadSchema,
         payload
       );
-      await context.services.documentService.embedDocumentChunks(documentVersionId, parseRevision);
+      if (delivery) await context.services.documentService.embedDocumentChunks(documentVersionId, parseRevision, delivery);
+      else await context.services.documentService.embedDocumentChunks(documentVersionId, parseRevision);
     },
-    [JobNames.generateSourcePackage]: async (payload) => {
-      const { projectId } = parseJobPayload(JobNames.generateSourcePackage, projectPayloadSchema, payload);
-      await context.services.brainService.generateSourcePackage(projectId);
-    },
-    [JobNames.generateClarifiedBrief]: async (payload) => {
-      const { projectId } = parseJobPayload(JobNames.generateClarifiedBrief, projectPayloadSchema, payload);
-      await context.services.brainService.generateClarifiedBrief(projectId);
-    },
-    [JobNames.generateBrainGraph]: async (payload) => {
-      const { projectId } = parseJobPayload(JobNames.generateBrainGraph, projectPayloadSchema, payload);
-      await context.services.brainService.generateBrainGraph(projectId);
-    },
-    [JobNames.generateProductBrain]: async (payload) => {
-      const { projectId } = parseJobPayload(JobNames.generateProductBrain, projectPayloadSchema, payload);
-      await context.services.brainService.generateProductBrain(projectId);
-    },
-    [JobNames.generateLiveDoc]: async (payload) => {
-      const typed = parseJobPayload(JobNames.generateLiveDoc, liveDocPayloadSchema, payload);
-      await context.services.liveDocService.refreshCurrentArtifact(typed.projectId, typed.actorUserId ?? null, {
-        proposalId: typed.proposalId ?? null,
-        reason: typed.reason ?? null
-      });
-    },
-    [JobNames.applyAcceptedChange]: async (payload) => {
+    ...createPublicationHandlers(context),
+    [JobNames.applyAcceptedChange]: async (payload, _issued, _tx, _delivery, decision) => {
+      if (decision && decision.name !== JobNames.applyAcceptedChange) {
+        throw new AppError(409, "Projection identity mismatch", "proposal_projection_mismatch");
+      }
       const { projectId, proposalId } = parseJobPayload(
         JobNames.applyAcceptedChange,
         acceptedChangePayloadSchema,
         payload
       );
-      await context.services.changeProposalService.applyAcceptedProposal(projectId, proposalId);
+      if (decision) await context.services.changeProposalService.applyAcceptedProposal(projectId, proposalId, decision);
+      else await context.services.changeProposalService.applyAcceptedProposal(projectId, proposalId);
     },
     [JobNames.precomputeSocratesSuggestions]: async (payload) => {
       const { projectId, sessionId } = parseJobPayload(
@@ -254,10 +384,10 @@ export function createJobHandlers(context: HandlerContext): Record<JobName, JobH
       );
       await context.services.socratesService.precomputeSuggestions(projectId, sessionId);
     },
-    [JobNames.refreshDashboardSnapshot]: async (payload) => {
-      await context.services.dashboardService.refreshSnapshotJob(
-        parseJobPayload(JobNames.refreshDashboardSnapshot, dashboardPayloadSchema, payload)
-      );
+    [JobNames.refreshDashboardSnapshot]: async (payload, _issued, dashboardTx) => {
+      const input = parseJobPayload(JobNames.refreshDashboardSnapshot, dashboardPayloadSchema, payload);
+      if (dashboardTx) await context.services.dashboardService.publishSharedSnapshot(dashboardTx, input);
+      else await context.services.dashboardService.refreshSnapshotJob(input);
     },
     [JobNames.syncCommunicationConnector]: async (payload) => {
       await context.services.communicationsService.sync.runSyncJob(
@@ -271,7 +401,7 @@ export function createJobHandlers(context: HandlerContext): Record<JobName, JobH
     },
     [JobNames.indexCommunicationMessage]: async (payload) => {
       await context.services.communicationsService.indexing.runIndexJob(
-        parseJobPayload(JobNames.indexCommunicationMessage, messagePayloadSchema, payload)
+        parseJobPayload(JobNames.indexCommunicationMessage, indexMessagePayloadSchema, payload)
       );
     },
     [JobNames.indexProjectContextEntry]: async (payload) => {

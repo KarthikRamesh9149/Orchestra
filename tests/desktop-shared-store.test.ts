@@ -26,3 +26,23 @@ describe('separate protected shared registry',()=>{
  it('never falls back to plaintext or permissive storage',async()=>{const {root,store}=await setup();await expect(new SharedConnectionStore(root,{...protection,isEncryptionAvailable:()=>false}).list()).rejects.toThrow('OS credential');await chmod(root,0o755);await expect(store.add(a)).rejects.toThrow('Private');});
  it('rejects symlink envelopes and preserves the target',async()=>{const {root,store}=await setup();const target=join(root,'target');await writeFile(target,'unchanged',{mode:0o600});await symlink(target,join(root,'connections.enc'));await expect(store.add(a)).rejects.toThrow();expect(await readFile(target,'utf8')).toBe('unchanged');});
 });
+
+it('updates only the same live grant and detects retirement while encrypting its replacement',async()=>{
+ const {store,root}=await setup();
+ await store.add(a);
+ const old={accessToken:'old-access',refreshToken:'old-refresh'};
+ const newer={accessToken:'new-access',refreshToken:'new-refresh'};
+ const grants=store.grants(id);
+ await grants.write(old);
+ const before=grants.revision();
+ await grants.replace(old,newer,()=>true);
+ expect(grants.revision()).toBeGreaterThan(before);
+ await expect(grants.replace(old,null,()=>true)).rejects.toThrow(/changed/);
+ expect(await grants.read()).toEqual(newer);
+ let valid=true;
+ const delayed=new SharedConnectionStore(root,{...protection,encryptString(text:string){
+  const envelope=protection.encryptString(text);valid=false;return envelope;
+ }});
+ await expect(delayed.grants(id).replace(newer,old,()=>valid)).rejects.toThrow(/changed/);
+ expect(await grants.read()).toEqual(newer);
+});

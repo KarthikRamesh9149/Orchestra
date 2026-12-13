@@ -1,3 +1,10 @@
+import { authorizeLineage, readLineage, sealLineage, unavailableEvidence } from "../../lib/retrieval/lineage.js";
+import { claimsApproval, provenRunApprovals, runApprovalDigest } from "./run-approval.js";
+import { observeAgentRead, publicAgentMetadata } from "./replay.js";
+import { agentMessageProviders } from "./source-selection.js";
+import type { AppEnv } from "../../config/env.js";
+import { lineageDigest, runIdentity, selectedDigest } from "../../lib/retrieval/lineage-digest.js";
+import { lockDecisionAuthority, lockInternalProjectActor } from "../changes/decision-authority.js";
 import { createHash } from "node:crypto";
 import type { AgentRun, AgentRunReviewResult, AgentRunStatus, Prisma, PrismaClient } from "@prisma/client";
 import { AppError } from "../../app/errors.js";
@@ -11,6 +18,17 @@ import type {
   UpdateAgentRunInput,
   UpdateAgentRunStatusInput
 } from "./schemas.js";
+
+type RunCommand =
+  | { kind: "edit"; input: UpdateAgentRunInput }
+  | { kind: "status"; input: UpdateAgentRunStatusInput }
+  | { kind: "review"; input: ReviewAgentRunInput }
+  | { kind: "archive" }
+  | { kind: "delete" };
+
+function changedRun() {
+  return new AppError(409, "The run changed. Reopen it and verify the current evidence.", "agent_run_changed");
+}
 
 const terminalReviewStatusByResult: Record<Exclude<AgentRunReviewResult, "unreviewed">, AgentRunStatus> = {
   accepted: "accepted",
@@ -41,21 +59,39 @@ export class AgentRunMemoryService {
   constructor(
     private readonly prisma: PrismaClient,
     private readonly projectService: ProjectService,
-    private readonly auditService: AuditService
+    private readonly auditService: AuditService,
+    private readonly env?: Pick<AppEnv, "MVP_ENABLED_COMMUNICATION_PROVIDERS">
   ) {}
 
-  async createRun(projectId: string, actorUserId: string, input: CreateAgentRunInput) {
-    await this.ensureAccess(projectId, actorUserId);
-    const project = await this.loadProject(projectId);
-    const contextPack = input.contextPackId ? await this.loadContextPack(projectId, input.contextPackId) : null;
+  async createRun(projectId: string, actorUserId: string, input: CreateAgentRunInput, tx?: Prisma.TransactionClient) {
+    if (tx) {
+      // MCP owns the transaction and its token validation at commit.
+      if (!(await authorizeLineage(tx, projectId, actorUserId, [[{ kind: "project", id: projectId }]]))[0]) throw unavailableEvidence();
+      const run = await this.insertRun(projectId, actorUserId, input, tx);
+      await this.assertReadableRun(projectId, actorUserId, run, tx);
+      return this.toDto(run);
+    }
+    const member = await this.ensureAccess(projectId, actorUserId);
+    return this.prisma.$transaction(async db => {
+      const run = await this.insertRun(projectId, actorUserId, input, db);
+      const grant = await lockInternalProjectActor(db, projectId, run.orgId, actorUserId);
+      if (grant.id !== member.id || grant.projectRole !== member.projectRole) throw unavailableEvidence();
+      await this.assertReadableRun(projectId, actorUserId, run, db);
+      return this.toDto(run);
+    }, { isolationLevel: "ReadCommitted" });
+  }
+
+  private async insertRun(projectId: string, actorUserId: string, input: CreateAgentRunInput, db: Prisma.TransactionClient) {
+    const project = await this.loadProject(projectId, db);
+    const contextPack = input.contextPackId ? await this.loadContextPack(projectId, input.contextPackId, actorUserId, db) : null;
     const normalized = this.normalizeInput(input, contextPack?.generatedAt ?? null);
-    const run = await this.prisma.agentRun.create({
+    const run = await db.agentRun.create({
       data: {
         orgId: project.orgId,
         projectId,
         contextPackId: input.contextPackId ?? null,
         contextPackGeneratedAt: contextPack?.generatedAt ?? null,
-        exportRefJson: input.exportReference ? (input.exportReference as Prisma.InputJsonValue) : undefined,
+        exportRefJson: contextPack ? { ...input.exportReference, __lineage: contextPack.lineage } : input.exportReference,
         exportFormat: input.exportFormat ?? input.exportReference?.format ?? null,
         createdByUserId: actorUserId,
         updatedByUserId: actorUserId,
@@ -94,7 +130,7 @@ export class AgentRunMemoryService {
         openTargetJson: { targetType: "agent_run", targetRef: { agentRunId: "pending" } }
       }
     });
-    const updated = await this.prisma.agentRun.update({
+    const updated = await db.agentRun.update({
       where: { id: run.id },
       data: {
         citationJson: { type: "agent_run", id: run.id, label: run.taskTitle },
@@ -105,17 +141,18 @@ export class AgentRunMemoryService {
       contextPackId: updated.contextPackId,
       status: updated.status,
       warningCount: toStringArray(updated.warningsJson).length
-    });
-    return this.toDto(updated);
+    }, db);
+    return updated;
   }
 
-  async listRuns(projectId: string, actorUserId: string, query: ListAgentRunsQuery) {
-    await this.ensureAccess(projectId, actorUserId);
+  async listRuns(projectId: string, actorUserId: string, query: ListAgentRunsQuery, mode: "inspect" | "current" = "inspect") {
+    const { project: { orgId } } = await this.ensureAccess(projectId, actorUserId);
     const page = query.page;
     const pageSize = query.pageSize;
     const where: Prisma.AgentRunWhereInput = {
-      projectId,
-      ...(query.status ? { status: query.status as AgentRunStatus } : { status: { not: "deleted" } }),
+      projectId, orgId, deletedAt: null, NOT: { status: "deleted" },
+      ...(mode === "current" ? { archivedAt: null, visibility: "internal", AND: { status: { not: "archived" } } } as const : {}),
+      ...(query.status ? { status: query.status as AgentRunStatus } : {}),
       ...(query.provider ? { provider: query.provider } : {}),
       ...(query.taskType ? { taskType: query.taskType } : {}),
       ...(query.contextPackId ? { contextPackId: query.contextPackId } : {}),
@@ -127,50 +164,175 @@ export class AgentRunMemoryService {
       ...(query.hasPrUrl === false ? { prUrl: null } : {}),
       ...(query.from || query.to ? { createdAt: { ...(query.from ? { gte: query.from } : {}), ...(query.to ? { lte: query.to } : {}) } } : {})
     };
-    const [totalCount, rows] = await Promise.all([
-      this.prisma.agentRun.count({ where }),
-      this.prisma.agentRun.findMany({
-        where,
-        orderBy: { updatedAt: "desc" },
-        skip: (page - 1) * pageSize,
-        take: pageSize
-      })
-    ]);
-    return {
-      items: rows.map((run) => this.toListDto(run)),
+    const orderBy = [{ updatedAt: "desc" }, { id: "asc" }] satisfies Prisma.AgentRunOrderByWithRelationInput[];
+    const candidates = await this.prisma.agentRun.findMany({
+      where, select: { id: true, contextPackId: true, exportRefJson: true, status: true, humanReviewResult: true, unverifiedClaims: true }, orderBy
+    });
+    const readable = await this.readableRuns(projectId, actorUserId, candidates);
+    const onlyVerified = mode === "current" || query.status === "accepted" || query.reviewState === "accepted";
+    const visible = onlyVerified ? await this.currentRuns(orgId, projectId, readable) : readable;
+    const totalCount = visible.length;
+    const ids = visible.slice((page - 1) * pageSize, page * pageSize).map(row => row.id);
+    const rows = ids.length ? await this.prisma.agentRun.findMany({
+      where: { ...where, id: { in: ids } }, orderBy, take: pageSize
+    }) : [];
+    const hydrated = await this.readableRuns(projectId, actorUserId, rows);
+    const verified = new Set(await provenRunApprovals(this.prisma, orgId, projectId, hydrated));
+    if (hydrated.length !== ids.length || hydrated.some((row, i) => row.id !== ids[i] ||
+        (onlyVerified && claimsApproval(row) && !verified.has(row)))) {
+      throw unavailableEvidence();
+    }
+    return observeAgentRead({
+      items: hydrated.map((run) => this.toListDto(run, verified.has(run))),
       meta: { page, pageSize, totalCount, totalPages: Math.max(1, Math.ceil(totalCount / pageSize)) }
-    };
+    }, "agent_run", hydrated, visible);
   }
 
   async getRun(projectId: string, runId: string, actorUserId: string) {
-    await this.ensureAccess(projectId, actorUserId);
-    return this.toDto(await this.loadRun(projectId, runId));
+    const { project: { orgId } } = await this.ensureAccess(projectId, actorUserId);
+    const run = await this.loadRun(projectId, runId, actorUserId, orgId);
+    const approved = await provenRunApprovals(this.prisma, orgId, projectId, [run]);
+    return observeAgentRead(this.toDto(run, approved.length === 1), "agent_run", [run]);
   }
 
   async updateRun(projectId: string, runId: string, actorUserId: string, input: UpdateAgentRunInput) {
-    await this.ensureAccess(projectId, actorUserId);
-    const project = await this.loadProject(projectId);
-    const existing = await this.loadRun(projectId, runId);
-    if (existing.createdByUserId !== actorUserId) {
+    return this.toDto(await this.mutateRun(projectId, runId, actorUserId, { kind: "edit", input }));
+  }
+
+  async updateStatus(projectId: string, runId: string, actorUserId: string, input: UpdateAgentRunStatusInput) {
+    return this.toDto(await this.mutateRun(projectId, runId, actorUserId, { kind: "status", input }));
+  }
+
+  async reviewRun(projectId: string, runId: string, actorUserId: string, input: ReviewAgentRunInput) {
+    // An accepted transition and its digest receipt commit together.
+    return this.toDto(await this.mutateRun(projectId, runId, actorUserId, { kind: "review", input }), input.reviewResult === "accepted");
+  }
+
+  async archiveRun(projectId: string, runId: string, actorUserId: string) {
+    return this.toDto(await this.mutateRun(projectId, runId, actorUserId, { kind: "archive" }));
+  }
+
+  async deleteRun(projectId: string, runId: string, actorUserId: string) {
+    const updated = await this.mutateRun(projectId, runId, actorUserId, { kind: "delete" });
+    return { ok: true, deletedId: updated.id, status: updated.status, deletedAt: updated.deletedAt?.toISOString() ?? null };
+  }
+
+  private async mutateRun(projectId: string, runId: string, actorUserId: string, command: RunCommand) {
+    const member = command.kind === "review"
+      ? (await this.projectService.ensureProjectTruthApprover(projectId, actorUserId)).member
+      : await this.ensureAccess(projectId, actorUserId);
+    const before = await this.loadRun(projectId, runId, actorUserId, member.project.orgId);
+    const owner = before.createdByUserId === actorUserId;
+    if (command.kind === "review" && owner) {
+      throw new AppError(409, "Agent-run authors cannot approve their own evidence", "agent_run_self_review_forbidden");
+    }
+    if (!owner && command.kind !== "review" &&
+        !((command.kind === "archive" || command.kind === "delete") && member.projectRole === "manager")) {
       throw new AppError(403, "Only the run owner can edit implementation evidence", "agent_run_owner_required");
     }
-    if (existing.humanReviewResult !== "unreviewed" || existing.reviewedAt) {
+
+    // The digest covers the entire row, including redacted fields, the exact
+    // pack and raw test output. A timestamp cannot distinguish same-clock edits.
+    const originalDigest = lineageDigest(before);
+    if (command.kind === "review" && command.input.reviewedDigest !== originalDigest) throw changedRun();
+    const { orgId } = before;
+    return this.prisma.$transaction(async tx => {
+      const [locked] = await tx.$queryRaw<{ id: string }[]>`
+        SELECT id FROM agent_runs WHERE id = ${runId}::uuid AND project_id = ${projectId}::uuid
+          AND org_id = ${orgId}::uuid AND deleted_at IS NULL FOR UPDATE`;
+      if (!locked) throw changedRun();
+      // A fresh statement sees the winner of every preceding row lock wait.
+      const current = await tx.agentRun.findFirst({ where: { id: runId, projectId, orgId, deletedAt: null } });
+      if (!current || current.status === "deleted" || lineageDigest(current) !== originalDigest ||
+          (command.kind !== "delete" && (current.archivedAt || current.status === "archived"))) throw changedRun();
+      await this.assertReadableRun(projectId, actorUserId, current, tx);
+      const { data, eventType } = await this.commandData(tx, current, actorUserId, command);
+      const updated = await tx.agentRun.update({ where: { id: runId }, data: { ...data, updatedByUserId: actorUserId } });
+      await this.audit(orgId, projectId, actorUserId, eventType, updated, {
+        previousStatus: current.status,
+        newStatus: updated.status,
+        resultDigest: selectedDigest(updated, runIdentity),
+        ...(command.kind === "review" ? { reviewResult: command.input.reviewResult, reviewedDigest: originalDigest,
+          ...(command.input.reviewResult === "accepted" ? { approvalDigest: runApprovalDigest(originalDigest, updated) } : {})
+        } : {}),
+        ...(command.kind === "status" ? { reviewResult: null } : {}),
+        ...(command.kind === "archive" || command.kind === "delete" ? { runId } : {}),
+        ...(command.kind === "delete" ? { softDeleted: true } : {})
+      }, tx);
+
+      // Only local, reversible writes precede this check. A logout, loss of
+      // delegation or replacement grant during a slow audit must win. Pin the
+      // matching actor until commit, then re-read the transitive source graph.
+      const grant = command.kind === "review"
+        ? (await lockDecisionAuthority(tx, projectId, orgId, actorUserId)).authorization
+        : await lockInternalProjectActor(tx, projectId, orgId, actorUserId);
+      if (grant.id !== member.id || grant.projectRole !== member.projectRole) throw unavailableEvidence();
+      await this.assertReadableRun(projectId, actorUserId, updated, tx);
+      return updated;
+    }, { isolationLevel: "ReadCommitted" });
+  }
+
+  private async commandData(tx: Prisma.TransactionClient, current: AgentRun, actorUserId: string, command: RunCommand):
+    Promise<{ eventType: string; data: Prisma.AgentRunUpdateInput }> {
+    if (command.kind === "delete") return { eventType: "agent_run_deleted", data: { status: "deleted", deletedAt: new Date() } };
+    if (command.kind === "archive") return { eventType: "agent_run_archived", data: { status: "archived", archivedAt: new Date() } };
+    if (current.humanReviewResult !== "unreviewed" || current.reviewedAt || current.reviewedByUserId ||
+        !current.requiresHumanReview || !current.unverifiedClaims ||
+        ["accepted", "rejected", "human_reviewed", "needs_follow_up"].includes(current.status)) {
+      if (command.kind === "review") throw new AppError(409, "Agent run has already been reviewed", "agent_run_already_reviewed");
       throw new AppError(409, "Reviewed agent-run evidence is immutable", "agent_run_reviewed_immutable");
     }
-    const nextContextPack = input.contextPackId !== undefined ? await this.loadContextPack(projectId, input.contextPackId) : null;
+    if (command.kind === "edit") {
+      return { eventType: "agent_run_updated", data: await this.editData(tx, current, actorUserId, command.input) };
+    }
+    if (command.kind === "status") {
+      const { status, note } = command.input;
+      return { eventType: "agent_run_status_changed", data: {
+        status,
+        ...(note ? { warningsJson: mergeWarnings(current.warningsJson, [`Status note: ${redactAgentContextText(note)}`]) } : {})
+      } };
+    }
+    const { reviewResult, humanReviewNotes, possibleProductBrainImplications, productBrainImplications } = command.input;
+    if (reviewResult === "accepted" && current.status !== "completed") {
+      throw new AppError(409, "Complete the run before accepting it.", "agent_run_not_completed");
+    }
+    return { eventType: `agent_run_${reviewResult}`, data: {
+      status: terminalReviewStatusByResult[reviewResult],
+      humanReviewResult: reviewResult,
+      humanReviewNotes: humanReviewNotes ? redactAgentContextText(humanReviewNotes) : null,
+      possibleProductBrainImplications: possibleProductBrainImplications ?? current.possibleProductBrainImplications,
+      ...(productBrainImplications ? { productBrainImplicationsJson: sanitizeStringArray(productBrainImplications).values } : {}),
+      reviewedByUserId: actorUserId,
+      reviewedAt: new Date(),
+      requiresHumanReview: false,
+      unverifiedClaims: reviewResult !== "accepted"
+    } };
+  }
+
+  private async editData(tx: Prisma.TransactionClient, existing: AgentRun, actorUserId: string,
+    input: UpdateAgentRunInput): Promise<Prisma.AgentRunUpdateInput> {
+    if (input.contextPackId && existing.contextPackId && input.contextPackId !== existing.contextPackId) {
+      throw new AppError(409, "Create a separate run for a different source pack.", "agent_run_pack_immutable");
+    }
+    const nextContextPack = input.contextPackId && !existing.contextPackId
+      ? await this.loadContextPack(existing.projectId, input.contextPackId, actorUserId, tx) : null;
+    const existingMetadata = publicAgentMetadata(existing.exportRefJson);
+    const exportFields = input.exportReference ?? (existingMetadata && typeof existingMetadata === "object" ? existingMetadata : {});
+    const lineage = nextContextPack?.lineage ?? (existing.contextPackId ? {v: 1, refs: readLineage(existing.exportRefJson)} : null);
     const normalized = this.normalizeInput(
       { ...dtoToInput(existing), ...input } as CreateAgentRunInput,
       nextContextPack?.generatedAt ?? existing.contextPackGeneratedAt
     );
-    const data: Prisma.AgentRunUpdateInput = {
-      updatedByUserId: actorUserId,
-      ...(input.contextPackId !== undefined ? { contextPackId: input.contextPackId, contextPackGeneratedAt: nextContextPack?.generatedAt ?? null } : {}),
-      ...(input.exportReference !== undefined ? { exportRefJson: input.exportReference as Prisma.InputJsonValue } : {}),
+    return {
+      ...(nextContextPack ? { contextPackId: nextContextPack.id, contextPackGeneratedAt: nextContextPack.generatedAt } : {}),
+      ...(nextContextPack || input.exportReference !== undefined
+        ? { exportRefJson: { ...exportFields, ...(lineage ? { __lineage: lineage } : {}) } as Prisma.InputJsonValue } : {}),
       ...(input.exportFormat !== undefined ? { exportFormat: input.exportFormat } : {}),
       ...(input.targetAgent !== undefined ? { targetAgentJson: input.targetAgent as Prisma.InputJsonValue } : {}),
       ...(input.provider !== undefined ? { provider: input.provider } : {}),
       ...(input.agentLabel !== undefined ? { agentLabel: input.agentLabel } : {}),
-      ...(input.taskTitle !== undefined ? { taskTitle: input.taskTitle } : {}),
+      ...(input.taskTitle !== undefined ? { taskTitle: input.taskTitle,
+        citationJson: { type: "agent_run", id: existing.id, label: input.taskTitle } } : {}),
       ...(input.taskType !== undefined ? { taskType: input.taskType } : {}),
       ...(input.taskDescription !== undefined ? { taskDescription: normalized.text.taskDescription } : {}),
       ...(input.promptSource !== undefined ? { promptSource: input.promptSource } : {}),
@@ -195,120 +357,43 @@ export class AgentRunMemoryService {
       ...(input.visibility !== undefined ? { visibility: input.visibility } : {}),
       retrievalSummary: buildRetrievalSummary({ ...dtoToInput(existing), ...input } as CreateAgentRunInput, normalized)
     };
-    const updated = await this.prisma.agentRun.update({ where: { id: runId }, data });
-    await this.audit(project.orgId, projectId, actorUserId, "agent_run_updated", updated, {
-      previousStatus: existing.status,
-      newStatus: updated.status
-    });
-    return this.toDto(updated);
   }
 
-  async updateStatus(projectId: string, runId: string, actorUserId: string, input: UpdateAgentRunStatusInput) {
-    await this.ensureAccess(projectId, actorUserId);
-    const project = await this.loadProject(projectId);
-    const existing = await this.loadRun(projectId, runId);
-    if (existing.createdByUserId !== actorUserId) {
-      throw new AppError(403, "Only the run owner can update execution status", "agent_run_owner_required");
+  // Full records include private output. Read them only in bounded batches
+  // for the rows that actually claim approval, never in a list response.
+  private async currentRuns<T extends Pick<AgentRun, "id" | "status" | "humanReviewResult" | "unverifiedClaims">>(
+    orgId: string, projectId: string, rows: T[]
+  ) {
+    const ids = rows.filter(claimsApproval).map(row => row.id);
+    const approved = new Set<string>();
+    for (let i = 0; i < ids.length; i += 64) {
+      const runs = await this.prisma.agentRun.findMany({ where: { orgId, projectId, id: { in: ids.slice(i, i + 64) } } });
+      for (const run of await provenRunApprovals(this.prisma, orgId, projectId, runs)) approved.add(run.id);
     }
-    if (existing.humanReviewResult !== "unreviewed" || existing.reviewedAt) {
-      throw new AppError(409, "Reviewed agent-run evidence is immutable", "agent_run_reviewed_immutable");
-    }
-    const statusNote = input.note ? redactAgentContextText(input.note) : null;
-    const data: Prisma.AgentRunUpdateInput = {
-      status: input.status,
-      updatedByUserId: actorUserId,
-      warningsJson: statusNote
-        ? mergeWarnings(existing.warningsJson, [`Status note: ${statusNote}`])
-        : (existing.warningsJson as Prisma.InputJsonValue)
-    };
-    if (input.status === "completed" || input.status === "failed") {
-      data.requiresHumanReview = true;
-      data.unverifiedClaims = true;
-    }
-    const updated = await this.prisma.agentRun.update({
-      where: { id: runId },
-      data
-    });
-    await this.audit(project.orgId, projectId, actorUserId, "agent_run_status_changed", updated, {
-      previousStatus: existing.status,
-      newStatus: updated.status,
-      reviewResult: null
-    });
-    return this.toDto(updated);
+    return rows.filter(row => !claimsApproval(row) || approved.has(row.id));
   }
 
-  async reviewRun(projectId: string, runId: string, actorUserId: string, input: ReviewAgentRunInput) {
-    await this.projectService.ensureProjectTruthApprover(projectId, actorUserId);
-    const project = await this.loadProject(projectId);
-    const existing = await this.loadRun(projectId, runId);
-    if (existing.createdByUserId === actorUserId) {
-      throw new AppError(409, "Agent-run authors cannot approve their own evidence", "agent_run_self_review_forbidden");
-    }
-    if (existing.humanReviewResult !== "unreviewed" || existing.reviewedAt) {
-      throw new AppError(409, "Agent run has already been reviewed", "agent_run_already_reviewed");
-    }
-    const reviewResult = input.reviewResult as Exclude<AgentRunReviewResult, "unreviewed">;
-    const updated = await this.prisma.agentRun.update({
-      where: { id: runId },
-      data: {
-        status: terminalReviewStatusByResult[reviewResult],
-        humanReviewResult: reviewResult,
-        humanReviewNotes: input.humanReviewNotes ? redactAgentContextText(input.humanReviewNotes) : null,
-        possibleProductBrainImplications: input.possibleProductBrainImplications ?? existing.possibleProductBrainImplications,
-        ...(input.productBrainImplications
-          ? { productBrainImplicationsJson: sanitizeStringArray(input.productBrainImplications).values as Prisma.InputJsonValue }
-          : {}),
-        reviewedByUserId: actorUserId,
-        reviewedAt: new Date(),
-        updatedByUserId: actorUserId,
-        requiresHumanReview: false,
-        unverifiedClaims: reviewResult !== "accepted"
-      }
+  async getProjectAgentRunSummary(projectId: string, actorUserId: string) {
+    const { project: { orgId } } = await this.ensureAccess(projectId, actorUserId);
+    const rows = await this.prisma.agentRun.findMany({
+      where: { projectId, orgId, deletedAt: null, archivedAt: null, status: { notIn: ["deleted", "archived"] } },
+      select: { id: true, contextPackId: true, exportRefJson: true, status: true, requiresHumanReview: true, humanReviewResult: true, unverifiedClaims: true },
+      orderBy: [{ updatedAt: "desc" }, { id: "asc" }]
     });
-    await this.audit(project.orgId, projectId, actorUserId, `agent_run_${reviewResult}`, updated, {
-      previousStatus: existing.status,
-      newStatus: updated.status,
-      reviewResult
+    const visible = await this.currentRuns(orgId, projectId, await this.readableRuns(projectId, actorUserId, rows));
+    const needingReview = visible.filter(row => row.requiresHumanReview &&
+      ["completed", "human_reviewed", "needs_follow_up"].includes(row.status)).length;
+    const needingFollowUp = visible.filter(row => row.status === "needs_follow_up").length;
+    const acceptedCount = visible.filter(row => row.status === "accepted").length;
+    const rejectedCount = visible.filter(row => row.status === "rejected").length;
+    const candidates = await this.prisma.agentRun.findMany({
+      where: { projectId, orgId, deletedAt: null, archivedAt: null, id: { in: visible.slice(0, 5).map(row => row.id) }, status: { notIn: ["deleted", "archived"] } },
+      orderBy: [{ updatedAt: "desc" }, { id: "asc" }], take: 5
     });
-    return this.toDto(updated);
-  }
-
-  async archiveRun(projectId: string, runId: string, actorUserId: string) {
-    await this.ensureAccess(projectId, actorUserId);
-    const project = await this.loadProject(projectId);
-    const updated = await this.prisma.agentRun.update({
-      where: { id: (await this.loadRun(projectId, runId)).id },
-      data: { status: "archived", archivedAt: new Date(), updatedByUserId: actorUserId }
-    });
-    await this.audit(project.orgId, projectId, actorUserId, "agent_run_archived", updated, { runId });
-    return this.toDto(updated);
-  }
-
-  async deleteRun(projectId: string, runId: string, actorUserId: string) {
-    await this.ensureAccess(projectId, actorUserId);
-    const project = await this.loadProject(projectId);
-    const updated = await this.prisma.agentRun.update({
-      where: { id: (await this.loadRun(projectId, runId)).id },
-      data: { status: "deleted", deletedAt: new Date(), updatedByUserId: actorUserId }
-    });
-    await this.audit(project.orgId, projectId, actorUserId, "agent_run_deleted", updated, { runId, softDeleted: true });
-    return { ok: true, deletedId: updated.id, status: updated.status, deletedAt: updated.deletedAt?.toISOString() ?? null };
-  }
-
-  async getProjectAgentRunSummary(projectId: string) {
-    const [recent, needingReview, needingFollowUp, acceptedCount, rejectedCount] = await Promise.all([
-      this.prisma.agentRun.findMany({
-        where: { projectId, status: { notIn: ["deleted", "archived"] } },
-        orderBy: { updatedAt: "desc" },
-        take: 5
-      }),
-      this.prisma.agentRun.count({ where: { projectId, requiresHumanReview: true, status: { in: ["completed", "human_reviewed", "needs_follow_up"] } } }),
-      this.prisma.agentRun.count({ where: { projectId, status: "needs_follow_up" } }),
-      this.prisma.agentRun.count({ where: { projectId, status: "accepted" } }),
-      this.prisma.agentRun.count({ where: { projectId, status: "rejected" } })
-    ]);
+    const recent = await this.readableRuns(projectId, actorUserId, candidates);
+    const approved = new Set(await provenRunApprovals(this.prisma, orgId, projectId, recent));
     return {
-      recent: recent.map((run) => this.toListDto(run)),
+      recent: recent.map((run) => this.toListDto(run, approved.has(run))),
       needingReview,
       needingFollowUp,
       acceptedCount,
@@ -316,7 +401,7 @@ export class AgentRunMemoryService {
       latestByProvider: Object.values(
         recent.reduce<Record<string, ReturnType<AgentRunMemoryService["toListDto"]>>>((accumulator, run) => {
           const provider = run.provider ?? "unknown";
-          accumulator[provider] ??= this.toListDto(run);
+          accumulator[provider] ??= this.toListDto(run, approved.has(run));
           return accumulator;
         }, {})
       ),
@@ -332,24 +417,40 @@ export class AgentRunMemoryService {
     return member;
   }
 
-  private async loadProject(projectId: string) {
-    const project = await this.prisma.project.findUnique({ where: { id: projectId }, select: { id: true, orgId: true } });
+  private async loadProject(projectId: string, db: Prisma.TransactionClient = this.prisma) {
+    const project = await db.project.findUnique({ where: { id: projectId }, select: { id: true, orgId: true } });
     if (!project) throw new AppError(404, "Project not found", "project_not_found");
     return project;
   }
 
-  private async loadContextPack(projectId: string, contextPackId: string) {
-    const pack = await this.prisma.agentContextPack.findFirst({
-      where: { id: contextPackId, projectId, status: { not: "deleted" } },
+  private async loadContextPack(projectId: string, contextPackId: string, actor: string, db: Prisma.TransactionClient = this.prisma) {
+    const pack = await db.agentContextPack.findFirst({
+      where: { id: contextPackId, projectId, status: "active", visibility: "internal", deletedAt: null },
       select: { id: true, generatedAt: true, title: true }
     });
     if (!pack) throw new AppError(404, "Agent Context Pack not found for this project", "agent_run_context_pack_not_found");
-    return pack;
+    const lineage = await sealLineage(db, projectId, actor, [{kind: "agent_pack", id: pack.id}],
+      agentMessageProviders(this.env?.MVP_ENABLED_COMMUNICATION_PROVIDERS));
+    return { ...pack, lineage };
   }
 
-  private async loadRun(projectId: string, runId: string) {
-    const run = await this.prisma.agentRun.findFirst({ where: { id: runId, projectId, status: { not: "deleted" } } });
+  private async readableRuns<T extends Pick<AgentRun, "contextPackId" | "exportRefJson">>(projectId: string, actor: string, rows: T[], db: Prisma.TransactionClient = this.prisma) {
+    const permitted = await authorizeLineage(db, projectId, actor, rows.map(run => {
+      if (!run.contextPackId) return [];
+      const refs = readLineage(run.exportRefJson);
+      return refs?.some(ref => ref.kind === "agent_pack" && ref.id === run.contextPackId && ref.hash) ? refs : null;
+    }), agentMessageProviders(this.env?.MVP_ENABLED_COMMUNICATION_PROVIDERS));
+    return rows.filter((_, index) => permitted[index]);
+  }
+
+  private async assertReadableRun(projectId: string, actor: string, run: AgentRun, db: Prisma.TransactionClient = this.prisma) {
+    if (!(await this.readableRuns(projectId, actor, [run], db)).length) throw unavailableEvidence();
+  }
+
+  private async loadRun(projectId: string, runId: string, actor: string, orgId: string) {
+    const run = await this.prisma.agentRun.findFirst({ where: { id: runId, projectId, orgId, deletedAt: null, status: { not: "deleted" } } });
     if (!run) throw new AppError(404, "Agent run not found", "agent_run_not_found");
+    await this.assertReadableRun(projectId, actor, run);
     return run;
   }
 
@@ -386,14 +487,15 @@ export class AgentRunMemoryService {
     };
   }
 
-  private toDto(run: AgentRun) {
+  private toDto(run: AgentRun, approved = false) {
     return {
       id: run.id,
+      reviewDigest: lineageDigest(run),
       projectId: run.projectId,
       orgId: run.orgId,
       contextPackId: run.contextPackId,
       contextPackGeneratedAt: run.contextPackGeneratedAt?.toISOString() ?? null,
-      exportReference: run.exportRefJson,
+      exportReference: publicAgentMetadata(run.exportRefJson),
       exportFormat: run.exportFormat,
       targetAgent: run.targetAgentJson,
       provider: run.provider,
@@ -402,9 +504,10 @@ export class AgentRunMemoryService {
       taskType: run.taskType,
       taskDescription: run.taskDescription,
       promptSource: run.promptSource,
+      visibility: run.visibility,
       promptSent: run.visibility === "redacted" ? null : run.promptSent,
-      promptHash: run.promptHash,
-      status: run.status,
+      promptHash: run.visibility === "redacted" ? null : run.promptHash,
+      ...runReviewDisplay(run, approved),
       outputSummary: run.outputSummary,
       fullOutput: run.visibility === "redacted" ? null : run.fullOutput,
       implementationNotes: run.implementationNotes,
@@ -420,10 +523,7 @@ export class AgentRunMemoryService {
       followUpQuestions: run.followUpQuestionsJson,
       possibleProductBrainImplications: run.possibleProductBrainImplications,
       productBrainImplications: run.productBrainImplicationsJson,
-      humanReviewResult: run.humanReviewResult,
       humanReviewNotes: run.humanReviewNotes,
-      unverifiedClaims: run.unverifiedClaims,
-      requiresHumanReview: run.requiresHumanReview,
       limitations: run.limitationsJson,
       warnings: run.warningsJson,
       indexedForSocrates: run.indexedForSocrates,
@@ -442,7 +542,7 @@ export class AgentRunMemoryService {
     };
   }
 
-  private toListDto(run: AgentRun) {
+  private toListDto(run: AgentRun, approved: boolean) {
     return {
       id: run.id,
       contextPackId: run.contextPackId,
@@ -450,13 +550,11 @@ export class AgentRunMemoryService {
       agentLabel: run.agentLabel,
       taskTitle: run.taskTitle,
       taskType: run.taskType,
-      status: run.status,
-      humanReviewResult: run.humanReviewResult,
+      ...runReviewDisplay(run, approved),
       branchName: run.branchName,
       commitSha: run.commitSha,
       prUrl: run.prUrl,
       testStatus: run.testStatus,
-      requiresHumanReview: run.requiresHumanReview,
       needsFollowUp: run.status === "needs_follow_up",
       possibleProductBrainImplications: run.possibleProductBrainImplications,
       outputSummary: run.outputSummary,
@@ -470,8 +568,8 @@ export class AgentRunMemoryService {
     };
   }
 
-  private async audit(orgId: string, projectId: string, actorUserId: string, eventType: string, run: AgentRun, payload: Record<string, unknown>) {
-    await this.auditService.record({
+  private async audit(orgId: string, projectId: string, actorUserId: string, eventType: string, run: AgentRun, payload: Record<string, unknown>, tx: Prisma.TransactionClient) {
+    const event = {
       orgId,
       projectId,
       actorUserId,
@@ -479,7 +577,8 @@ export class AgentRunMemoryService {
       entityType: "agent_run",
       entityId: run.id,
       payload: { agentRunId: run.id, ...payload }
-    });
+    };
+    await this.auditService.recordWithClient(tx, event);
   }
 }
 
@@ -570,5 +669,17 @@ function dtoToInput(run: AgentRun): Partial<CreateAgentRunInput> {
     limitations: toStringArray(run.limitationsJson),
     warnings: toStringArray(run.warningsJson),
     visibility: run.visibility
+  };
+}
+
+// Keep the original digest for mutation preconditions. An archived or
+// imported record can still be inspected without granting its review credit.
+function runReviewDisplay(run: AgentRun, approved: boolean) {
+  const unproven = !approved && claimsApproval(run);
+  return {
+    status: unproven && run.status === "accepted" ? "unverified_review" as const : run.status,
+    humanReviewResult: unproven && run.humanReviewResult === "accepted" ? "unreviewed" as const : run.humanReviewResult,
+    unverifiedClaims: !approved,
+    requiresHumanReview: unproven || run.requiresHumanReview
   };
 }

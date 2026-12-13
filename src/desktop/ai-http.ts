@@ -1,3 +1,5 @@
+import { verifyAiDispatch } from "../lib/ai/dispatch.js";
+import { AppError } from "../app/errors.js";
 import {lookup} from 'node:dns/promises';
 import type {LookupAddress} from 'node:dns';
 import type {LookupFunction} from 'node:net';
@@ -192,6 +194,10 @@ export async function postDesktopAi(url: string, headers: Record<string, string>
     outgoing['accept-encoding'] = 'identity';
     const address = await resolvePublicAddress(target, signal);
     checkAbort(signal);
+    // DNS can outlast a source grant or a job lease. No asynchronous work
+    // separates this check from passing the bytes to the pinned transport.
+    await verifyAiDispatch();
+    checkAbort(signal);
     // DNS is never consulted again for this connection. Disable shared pooling
     // and automatic family selection so the checked address is the actual peer.
     const pinnedLookup: LookupFunction = (_host, options, callback) => {
@@ -240,5 +246,8 @@ export async function postDesktopAi(url: string, headers: Record<string, string>
         req.end(payload);
       } catch { fail(); }
     });
-  } catch { throw signal.aborted ? cancelled() : failure(); }
+  } catch (error) {
+    if (error instanceof AppError && error.code === "source_access_changed") throw error;
+    throw signal.aborted ? cancelled() : failure();
+  }
 }

@@ -2,6 +2,7 @@ import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import {
   BookOpen,
   Clock3,
+  History,
   LayoutGrid,
   MessageCircle,
   MonitorSmartphone,
@@ -14,7 +15,8 @@ import {
   Trash2,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import { create } from "zustand";
 import Avatar from "../ui/Avatar";
@@ -132,11 +134,19 @@ export function NavRail() {
   const setActiveId = useChatStore((state) => state.setActiveId);
   const removeConversation = useChatStore((state) => state.removeConversation);
   const prefersReducedMotion = useReducedMotion();
-  const [deleteTarget, setDeleteTarget] = useState<(typeof conversations)[number] | null>(null);
+  const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
+  const deleteTarget = conversations.find(row => row.id === deleteTargetId);
+  const [showHistory, setShowHistory] = useState(false);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const isChat = pathname === "/chat" || pathname.startsWith("/chat/");
+  const historyVisible = showHistory && !isExpanded && isChat && personalScope && conversations.length > 0;
+  const historyDialogRef = useAccessibleDialog<HTMLDivElement>(() => setShowHistory(false), false, historyVisible);
+  useLayoutEffect(() => {
+    if (!historyVisible) setShowHistory(false);
+    if (!deleteTarget) setDeleteTargetId(null);
+  }, [historyVisible, deleteTarget]);
 
   useEffect(() => {
     if (isChat && window.matchMedia("(min-width: 768px)").matches) setExpanded(true);
@@ -150,9 +160,9 @@ export function NavRail() {
   const displayName = user?.displayName ?? "Account";
   const chatDestination = personalScope && activeChatId ? `/chat/${activeChatId}` : "/chat";
 
-  useEffect(() => {
-    if (activeProject?.id) setChatProject(activeProject.id);
-  }, [activeProject?.id, setChatProject]);
+  useLayoutEffect(() => {
+    if (activeProject?.id) setChatProject(activeProject.id, activeProject.projectRole);
+  }, [activeProject?.id, activeProject?.projectRole, setChatProject]);
 
   useEffect(() => {
     if (!user) return;
@@ -177,30 +187,6 @@ export function NavRail() {
     }
   };
 
-  const LabelIn = ({
-    children,
-    delay = 0,
-  }: {
-    children: React.ReactNode;
-    delay?: number;
-  }) => (
-    <AnimatePresence>
-      {isExpanded && (
-        <motion.span
-          initial={{ opacity: 0, x: -6 }}
-          animate={{ opacity: 1, x: 0 }}
-          exit={{ opacity: 0, x: -6 }}
-          transition={
-            prefersReducedMotion ? { duration: 0 } : { duration: 0.14, delay }
-          }
-          className="min-w-0 overflow-hidden"
-        >
-          {children}
-        </motion.span>
-      )}
-    </AnimatePresence>
-  );
-
   const handleNewChat = () => {
     setActiveId(null);
     navigate("/chat");
@@ -208,7 +194,7 @@ export function NavRail() {
 
   const closeDeleteDialog = () => {
     if (deleteBusy) return;
-    setDeleteTarget(null);
+    setDeleteTargetId(null);
     setDeleteError(null);
   };
   const deleteDialogRef = useAccessibleDialog<HTMLDivElement>(closeDeleteDialog, deleteBusy, Boolean(deleteTarget));
@@ -216,16 +202,20 @@ export function NavRail() {
   const confirmDeleteChat = async () => {
     if (!activeProject?.id || !deleteTarget || deleteBusy) return;
     const targetId = deleteTarget.id;
+    const generation = useChatStore.getState().generation;
+    const current = () => useChatStore.getState().projectId === activeProject.id &&
+      useChatStore.getState().generation === generation;
     const wasCurrent = pathname === `/chat/${targetId}` || activeChatId === targetId;
     const finishLocalDelete = () => {
       removeConversation(activeProject.id, targetId);
-      setDeleteTarget(null);
+      setDeleteTargetId(null);
       if (wasCurrent) navigate("/chat");
     };
     setDeleteBusy(true);
     setDeleteError(null);
     try {
       const result = await deleteSocratesSession(activeProject.id, targetId);
+      if (!current()) return;
       if (!result.deleted || result.sessionId !== targetId) throw new Error("Socrates did not confirm that the chat was deleted.");
       finishLocalDelete();
       showToast("Chat deleted.", "success");
@@ -233,9 +223,15 @@ export function NavRail() {
       // A prior request may have completed on the server even if its browser
       // response was interrupted. Treat an already-absent session as an
       // idempotent success so stale render-cache entries cannot become zombies.
+      if (!current()) return;
       if (caught instanceof ApiError && caught.status === 404 && caught.code === "session_not_found") {
         finishLocalDelete();
         showToast("Chat deleted.", "success");
+        return;
+      }
+      if (caught instanceof ApiError && [401,403,404].includes(caught.status)) {
+        setDeleteTargetId(null);
+        useChatStore.getState().revokeProjectAccess(activeProject.id);
         return;
       }
       setDeleteError(caught instanceof Error ? caught.message : "This chat could not be deleted.");
@@ -255,8 +251,11 @@ export function NavRail() {
         borderRight: "1px solid var(--border-soft)",
       }}
     >
-      <div className="desk-brand" aria-label="Orchestra">
-        <img src={orchestraMark} alt="" width="36" height="36" />
+      {/* Keep the expand toggle outside the scroll area so its edge stays
+          visible. At high zoom the whole rail can scroll to every control. */}
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+      <div className="desk-brand">
+        <img src={orchestraMark} alt={isExpanded ? "" : "Orchestra"} width="36" height="36" />
         {isExpanded && <strong>Orchestra</strong>}
       </div>
       {isExpanded && activeProject && <div className="desk-project">
@@ -273,7 +272,7 @@ export function NavRail() {
               {active && (
                 <motion.span
                   layoutId="rail-active-bar"
-                  transition={INDICATOR_SPRING}
+                  transition={prefersReducedMotion ? { duration: 0 } : INDICATOR_SPRING}
                   className="pointer-events-none absolute left-0 top-1/2 h-6 w-[2px] -translate-y-1/2 rounded-r-full"
                   style={{ background: "var(--terracotta)" }}
                 />
@@ -306,7 +305,14 @@ export function NavRail() {
                     flexShrink: 0,
                   }}
                 />
-                <LabelIn delay={0.08 + index * 0.025}>
+                <AnimatePresence initial={false}>
+                  {isExpanded && <motion.span
+                    initial={prefersReducedMotion ? false : { opacity: 0, x: -6 }}
+                    animate={{ opacity: 1, x: 0 }}
+                    exit={{ opacity: 0, x: -6 }}
+                    transition={prefersReducedMotion ? { duration: 0 } : { duration: 0.14, delay: 0.08 + index * 0.025 }}
+                    className="min-w-0 overflow-hidden"
+                  >
                   <span
                     className="whitespace-nowrap font-sans text-[13px]"
                     style={{
@@ -316,7 +322,8 @@ export function NavRail() {
                   >
                     {item.label}
                   </span>
-                </LabelIn>
+                  </motion.span>}
+                </AnimatePresence>
               </button>
             </div>
           );
@@ -324,15 +331,19 @@ export function NavRail() {
       </div>
 
       {/* Render cached titles only for the authenticated person and selected project. */}
-      <AnimatePresence>
+      <AnimatePresence initial={false}>
         {(isChat || isExpanded) && (
           <motion.div
-            initial={{ opacity: 0 }}
+            initial={prefersReducedMotion ? false : { opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={prefersReducedMotion ? { duration: 0 } : { duration: 0.15 }}
             className="flex flex-col overflow-hidden px-1.5 pt-1"
-            style={{ maxHeight: "calc(100vh - 280px)" }}
+            style={{
+              maxHeight: "max(140px, calc(100dvh - 280px))",
+              minHeight: isExpanded && conversations.length ? 140 : undefined,
+              flexShrink: isExpanded && conversations.length ? 1 : 0,
+            }}
           >
             {isExpanded && <p className="desk-rail-sub">Your conversations</p>}
             {/* New chat button */}
@@ -341,7 +352,7 @@ export function NavRail() {
               aria-label="New chat"
               onClick={handleNewChat}
               className={[
-                "mb-1 flex h-7 w-full items-center rounded-md transition-colors hover:bg-[var(--bg-hover)]",
+                "mb-1 flex h-7 w-full shrink-0 items-center rounded-md transition-colors hover:bg-[var(--bg-hover)]",
                 isExpanded ? "gap-2 px-2" : "justify-center",
               ].join(" ")}
             >
@@ -350,10 +361,10 @@ export function NavRail() {
                 strokeWidth={1.8}
                 style={{ color: "var(--text-muted)", flexShrink: 0 }}
               />
-              <AnimatePresence>
+              <AnimatePresence initial={false}>
                 {isExpanded && (
                   <motion.span
-                    initial={{ opacity: 0 }}
+                    initial={prefersReducedMotion ? false : { opacity: 0 }}
                     animate={{ opacity: 1 }}
                     exit={{ opacity: 0 }}
                     className="whitespace-nowrap font-sans text-[11px] text-[var(--text-muted)]"
@@ -365,8 +376,12 @@ export function NavRail() {
             </button>
 
             {/* Conversation list */}
-            <div className="flex-1 overflow-y-auto">
-              {conversations.slice(0, 20).map((conv) => (
+            {!isExpanded && conversations.length > 0 && <button type="button" title="Conversation history"
+              aria-label="Conversation history" aria-haspopup="dialog" aria-expanded={historyVisible}
+              className="grid min-h-9 w-full place-items-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+              onClick={() => setShowHistory(true)}><History size={16} aria-hidden="true"/></button>}
+            {isExpanded && <div className="flex-1 overflow-y-auto">
+              {conversations.map((conv) => (
                 <div key={conv.id} className="group relative">
                   <NavLink
                     to={`/chat/${conv.id}`}
@@ -375,43 +390,32 @@ export function NavRail() {
                     className={({ isActive }) =>
                       [
                         "block rounded-md transition-colors",
-                        isExpanded ? "px-2 py-1.5 pr-8" : "p-1.5",
+                        "px-2 py-1.5 pr-8",
                         isActive
                           ? "bg-[var(--bg-inset)]"
                           : "hover:bg-[var(--bg-hover)]",
                       ].join(" ")
                     }
                   >
-                    {isExpanded ? (
-                      <>
                         <span className="block truncate font-sans text-[11px] text-[var(--text-default)]">
                           {conv.title}
                         </span>
                         <span className="font-mono text-[10px] text-[var(--text-muted)]">
                           {formatDistanceToNow(conv.timestamp)}
                         </span>
-                      </>
-                    ) : (
-                      <span
-                        className="block h-1.5 w-1.5 rounded-full"
-                        style={{ background: "var(--border-stronger)" }}
-                      />
-                    )}
                   </NavLink>
-                  {isExpanded ? (
                     <button
                       type="button"
                       aria-label={`Delete chat ${conv.title}`}
                       title="Delete chat"
-                      onClick={() => { setDeleteError(null); setDeleteTarget(conv); }}
+                      onClick={() => { setDeleteError(null); setDeleteTargetId(conv.id); }}
                       className="absolute right-1 top-1/2 -translate-y-1/2 rounded-md p-1.5 text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-hover)] hover:text-[#C84A4A] focus:opacity-100 group-hover:opacity-100"
                     >
                       <Trash2 size={12} strokeWidth={1.8} aria-hidden="true" />
                     </button>
-                  ) : null}
                 </div>
               ))}
-            </div>
+            </div>}
           </motion.div>
         )}
       </AnimatePresence>
@@ -441,10 +445,10 @@ export function NavRail() {
             strokeWidth={1.6}
             style={{ color: "var(--text-muted)", flexShrink: 0 }}
           />
-          <AnimatePresence>
+          <AnimatePresence initial={false}>
             {isExpanded && (
               <motion.span
-                initial={{ opacity: 0 }}
+                initial={prefersReducedMotion ? false : { opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
                 className="whitespace-nowrap font-sans text-[13px] text-[var(--text-default)]"
@@ -481,10 +485,10 @@ export function NavRail() {
           >
             <Avatar seed={displayName} size={22} name={displayName} />
           </div>
-          <AnimatePresence>
+          <AnimatePresence initial={false}>
             {isExpanded && (
               <motion.p
-                initial={{ opacity: 0 }}
+                initial={prefersReducedMotion ? false : { opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
                 className="min-w-0 truncate whitespace-nowrap font-sans text-[12px] font-medium text-[var(--text-default)]"
@@ -494,6 +498,8 @@ export function NavRail() {
             )}
           </AnimatePresence>
         </button>
+      </div>
+
       </div>
 
       {/* ── Expand/collapse toggle ── */}
@@ -509,8 +515,30 @@ export function NavRail() {
         {isExpanded ? "‹" : "›"}
       </button>
 
-      <AnimatePresence>
-        {deleteTarget ? (
+      {historyVisible && createPortal(
+        <div className="fixed inset-0 z-[500] flex items-center justify-center bg-[#1A1714]/40 px-4" onClick={() => setShowHistory(false)}>
+          <div ref={historyDialogRef} role="dialog" aria-modal="true" aria-labelledby="history-heading" tabIndex={-1}
+            onClick={event => event.stopPropagation()}
+            className="max-h-[80dvh] w-full max-w-md overflow-y-auto rounded-xl bg-[var(--bg-card)] p-5 text-[var(--text-default)] shadow-lg">
+            <div className="mb-3 flex items-center justify-between gap-3">
+              <h2 id="history-heading" className="text-lg font-medium">Conversation history</h2>
+              <button type="button" className="desk-secondary" data-dialog-initial-focus onClick={() => setShowHistory(false)}>Close</button>
+            </div>
+            {conversations.map(conv => <div key={conv.id} className="flex items-center gap-2 border-t border-[var(--desk-rule)]">
+              <NavLink to={`/chat/${conv.id}`} className="min-w-0 flex-1 py-3 text-sm [overflow-wrap:anywhere] aria-[current=page]:font-semibold"
+                onClick={() => {setActiveId(conv.id); setShowHistory(false);}}>
+                {conv.title || "Untitled chat"}
+              </NavLink>
+              <button type="button" className="grid h-10 w-10 place-items-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+                aria-label={`Delete chat ${conv.title || "Untitled chat"}`}
+                onClick={() => {setShowHistory(false); setDeleteError(null); setDeleteTargetId(conv.id);}}>
+                <Trash2 size={16} aria-hidden="true"/>
+              </button>
+            </div>)}
+          </div>
+        </div>, document.body)}
+
+        {deleteTarget && createPortal(
           <div className="fixed inset-0 z-[500] flex items-center justify-center px-4">
             <div className="absolute inset-0 bg-[#1A1714]/40" onClick={closeDeleteDialog} />
             <motion.div
@@ -520,10 +548,10 @@ export function NavRail() {
               aria-labelledby="delete-chat-title"
               aria-describedby="delete-chat-description"
               tabIndex={-1}
-              initial={{ opacity: 0, scale: 0.97 }}
+              initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.97 }}
               animate={{ opacity: 1, scale: 1 }}
               exit={{ opacity: 0, scale: 0.97 }}
-              className="relative z-10 w-full max-w-[400px] rounded-2xl bg-[var(--bg-card)] p-8 shadow-[0_24px_64px_rgba(0,0,0,0.12)]"
+              className="relative z-10 max-h-[90dvh] w-full max-w-[400px] overflow-y-auto [overflow-wrap:anywhere] rounded-2xl bg-[var(--bg-card)] p-8 shadow-[0_24px_64px_rgba(0,0,0,0.12)]"
             >
               <h2 id="delete-chat-title" className="font-mono text-[11px] uppercase tracking-[0.18em] text-[var(--terracotta-text)]">Delete chat</h2>
               <p id="delete-chat-description" className="mt-3 font-sans text-[14px] leading-relaxed text-[var(--text-default)]">
@@ -538,8 +566,7 @@ export function NavRail() {
               </div>
             </motion.div>
           </div>
-        ) : null}
-      </AnimatePresence>
+        , document.body)}
     </motion.nav>
   );
 }

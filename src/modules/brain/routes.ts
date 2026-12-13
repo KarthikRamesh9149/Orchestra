@@ -1,3 +1,4 @@
+import { internalProjectRead } from "../dashboard/internal-project-read.js";
 import type { FastifyPluginAsync } from "fastify";
 import { z } from "zod";
 import { internalAuthGuard as authGuard, requireManager } from "../../app/auth.js";
@@ -26,7 +27,7 @@ export const registerBrainRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/brain/current",
-    authGuard(async (request) => {
+    internalProjectRead(async (request) => {
       const params = projectParamsSchema.parse(request.params);
       const result = await request.appContext.services.brainService.getCurrentBrain(
         params.projectId,
@@ -38,7 +39,7 @@ export const registerBrainRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/brain/versions",
-    authGuard(async (request) => {
+    internalProjectRead(async (request) => {
       if (!shouldShowVersionHistory(request.appContext.env)) {
         throw new AppError(403, "Version history is disabled in MVP mode", "feature_disabled");
       }
@@ -53,7 +54,7 @@ export const registerBrainRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/brain/graph/current",
-    authGuard(async (request) => {
+    internalProjectRead(async (request) => {
       const params = projectParamsSchema.parse(request.params);
       const result = await request.appContext.services.brainService.getCurrentGraph(
         params.projectId,

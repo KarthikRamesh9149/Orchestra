@@ -171,7 +171,7 @@ async function verifyNative(bundle, fixtures, ai) {
       affectedDocumentSectionIds: [affected.documentSectionId], affectedBrainNodeIds: [affected.brainNodeId],
       externalEvidenceRefs: ['synthetic-human-release-review'],
     } });
-    const accepted = await api('/change-proposals/' + proposal.id + '/accept', { method: 'POST', body: {} });
+    const accepted = await api('/change-proposals/' + proposal.id + '/accept', { method: 'POST', body: { reviewedDigest: proposal.reviewDigest } });
     assert.equal(accepted.status, 'accepted');
     assert(accepted.decisionRecordId, 'Acceptance must produce a persisted decision record');
     const actual = await api('/deep-research', { method: 'POST', body: {
@@ -212,7 +212,8 @@ if (process.argv[2] === '--native-worker') {
     process.disconnect();
   }
 } else {
-  const [appPath, fixtures, sourceSettings] = process.argv.slice(2);
+  const [appPath, fixtures, sourceSettings, mode] = process.argv.slice(2);
+  assert(mode === undefined || mode === "--synthetic-mini");
   assert(appPath?.endsWith('/Orchestra Desktop Internal.app'));
   assert(fixtures && sourceSettings);
   const info = await lstat(sourceSettings);
@@ -222,6 +223,7 @@ if (process.argv[2] === '--native-worker') {
   const app = await _electron.launch({
     executablePath: join(appPath, 'Contents/MacOS/Orchestra Desktop Internal'),
     args: ['--user-data-dir=' + profile], timeout: 45000,
+    env: { PATH: '', HOME: process.env.HOME, TMPDIR: '/private/tmp' },
   });
   try {
     const result = await app.evaluate(async ({ app, safeStorage }, args) => {
@@ -241,14 +243,14 @@ if (process.argv[2] === '--native-worker') {
         worker.on('message', message => {
           if (message.observation) { observations.push(message.observation); return; }
           if (message.readyForSettings !== true) { result = message; return; }
-          worker.send({ apiKey: settings.ai.apiKey, preferences: { provider: 'openai', generationModel: settings.ai.preferences.generationModel,
+          worker.send({ apiKey: settings.ai.apiKey, preferences: { provider: 'openai', generationModel: args.mini ? 'gpt-5.4-mini' : settings.ai.preferences.generationModel,
             embeddingProvider: 'openai', embeddingModel: 'text-embedding-3-small', embeddingDimensions: 1536,
             maxRequestsPerDay: 24, maxOutputTokens: 1536 } });
         });
         worker.once('error', error => { clearTimeout(timer); reject(error); });
         worker.once('exit', () => { clearTimeout(timer); resolve({ ...(result ?? { passed: false, error: 'Missing worker result' }), observations }); });
       });
-    }, { profile, sourceSettings, entry: fileURLToPath(import.meta.url), node: process.execPath, fixtures,
+    }, { profile, sourceSettings, mini: mode === "--synthetic-mini", entry: fileURLToPath(import.meta.url), node: process.execPath, fixtures,
       bundle: join(appPath, 'Contents/Resources/runtime') });
     console.log(JSON.stringify(result));
     if (!result.passed) process.exitCode = 1;

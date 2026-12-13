@@ -258,7 +258,7 @@ describe("CalendarConnectionsService credential handling", () => {
       makeJobs(),
       { putCredential: vi.fn(), getCredential: vi.fn(), revokeCredential: vi.fn() } as any
     );
-    (svc as any).exchangeCode = vi.fn().mockRejectedValue(new Error("Bearer calendar.secret.token failed"));
+    (svc as any).exchangeCode = vi.fn().mockRejectedValue(new Error("private.fixture/calendar Bearer calendar.secret.token failed"));
 
     await expect(svc.handleOAuthCallback("google_calendar", "code-1", rawState)).rejects.toMatchObject({
       statusCode: 502,
@@ -266,7 +266,7 @@ describe("CalendarConnectionsService credential handling", () => {
     });
     expect(prisma.projectCalendarConnection.update).toHaveBeenCalledWith({
       where: { id: connectionId },
-      data: { status: "error", lastError: "Token exchange failed: Bearer [redacted] failed" }
+      data: { status: "error", lastError: "calendar_oauth_exchange_failed" }
     });
   });
 
@@ -464,6 +464,7 @@ describe("CalendarConnectionsService credential handling", () => {
         orgId: "org-1",
         provider: "google_calendar",
         credentialsRef: "vault:google_calendar:calendar-1",
+        createdBy:"manager-1",accountLabel:"Synthetic calendar",
         configJson: { selectedCalendarIds: ["primary", "team"] },
         providerCursorJson: { cursors: { primary: "old-primary" } }
       },
@@ -484,6 +485,47 @@ describe("CalendarConnectionsService credential handling", () => {
     );
     expect(createdEvents.map((event) => event.providerCalendarId)).toEqual(["primary", "team"]);
     expect(createdEvents.map((event) => event.source)).toEqual(["imported", "imported"]);
+    expect(createdEvents.map(event=>event.lineageJson.calendarBinding.calendarId)).toEqual(["primary","team"]);
+    expect(createdEvents[0].lineageJson.calendarBinding.connectionId).toBe("calendar-1");
+    expect(JSON.stringify(createdEvents)).not.toContain("Synthetic calendar");
+  });
+
+  it("withdraws an existing event when the provider sends a cancellation without a start date", async () => {
+    const prisma = {projectEvent:{findFirst:vi.fn().mockResolvedValue({id:"event",updatedAt:new Date()}),
+      update:vi.fn(),create:vi.fn()}} as any;
+    const service = new CalendarConnectionsService(prisma,makeCalendarEnv(),makeProjectService("manager"),
+      makeAuditService(),makeJobs(),{} as any);
+    const cancelled = (service as any).normalizeGoogleEvent({
+      id:"row",summary:"Restricted event",visibility:"private",status:"cancelled"
+    },"team");
+    expect(JSON.stringify(cancelled)).not.toContain("Restricted event");
+    const privateOutlook = (service as any).normalizeOutlookEvent({
+      id:"outlook",subject:"Restricted event",bodyPreview:"Confidential body",sensitivity:"confidential"
+    });
+    expect(JSON.stringify(privateOutlook)).not.toMatch(/Restricted event|Confidential body/);
+    await (service as any).upsertImportedEvent(cancelled,{
+      id:"calendar",projectId:"proj-1",orgId:"org-1",createdBy:"actor",accountLabel:"Test",
+      provider:"google_calendar",configJson:{selectedCalendarIds:["team"]}
+    });
+    expect(prisma.projectEvent.findFirst).toHaveBeenCalledWith(expect.objectContaining({where:expect.objectContaining({
+      source:"imported",providerCalendarId:"team",externalCalendarRef:"team:row",
+      lineageJson:expect.objectContaining({path:["calendarBinding","hash"]})
+    })}));
+    expect(prisma.projectEvent.update).toHaveBeenCalledWith(expect.objectContaining({
+      data:expect.objectContaining({description:null,lineageJson:{withdrawn:true}})
+    }));
+    expect(prisma.projectEvent.create).not.toHaveBeenCalled();
+  });
+
+  it("does not run a sync job against a connection owned by another project",async()=>{
+    const prisma = {projectCalendarConnection:{findUnique:vi.fn().mockResolvedValue({
+      id:"calendar",projectId:"other",credentialsRef:"fixture",status:"connected"
+    }),update:vi.fn()}} as any;
+    const service = new CalendarConnectionsService(prisma,makeCalendarEnv(),makeProjectService("manager"),
+      makeAuditService(),makeJobs(),{} as any);
+    await expect(service.runSyncJob({connectionId:"calendar",projectId:"one",syncType:"manual"}))
+      .rejects.toMatchObject({statusCode:404});
+    expect(prisma.projectCalendarConnection.update).not.toHaveBeenCalled();
   });
 
   it("refreshes a stale Google access token once and retries selected-calendar sync", async () => {
@@ -704,7 +746,8 @@ describe("CalendarConnectionsService credential handling", () => {
       accountLabel: "Google",
       status: "error",
       lastSyncedAt: null,
-      lastError: "Bearer calendar.secret.token failed",
+      lastError: "private.fixture/calendar Bearer calendar.secret.token failed",
+      configJson: { webhookState: { status: "fallback", mode: "polling_fallback", reason: "private.fixture/watch" } },
       createdAt: new Date("2026-01-01T00:00:00.000Z")
     };
     const prisma = {
@@ -720,7 +763,7 @@ describe("CalendarConnectionsService credential handling", () => {
             provider: "google_calendar",
             syncType: "manual",
             status: "failed",
-            summaryJson: { imported: 0 },
+            summaryJson: { imported: 0, eventsImported: 2, error: "private.fixture/summary" },
             errorMessage: "access_token=calendar-sync-secret failed",
             startedAt: null,
             finishedAt: null,
@@ -741,9 +784,12 @@ describe("CalendarConnectionsService credential handling", () => {
     const syncRuns = await svc.listSyncRuns("proj-1", "calendar-1", "manager-1");
 
     expect(JSON.stringify(connections)).not.toContain("calendar.secret.token");
+    expect(JSON.stringify([connections, syncRuns])).not.toContain("private.fixture/");
+    expect(connections[0]?.webhookState?.reason).toContain("manual sync remains available");
+    expect(syncRuns[0]?.summaryJson).toEqual({ imported: 0, eventsImported: 2 });
     expect(JSON.stringify(syncRuns)).not.toContain("calendar-sync-secret");
-    expect(connections[0]?.lastError).toBe("Bearer [redacted] failed");
-    expect(syncRuns[0]?.errorMessage).toBe("access_token=[redacted] failed");
+    expect(connections[0]?.lastError).toBe("Check the calendar connection and try again.");
+    expect(syncRuns[0]?.errorMessage).toBe("Calendar sync failed. Check the connection and try again.");
   });
 });
 
@@ -1003,7 +1049,7 @@ describe("CostEntriesService", () => {
         findUnique: vi.fn().mockResolvedValue({ id: "proj-1", orgId: "org-1" })
       },
       projectCostEntry: { create: vi.fn().mockResolvedValue(row) },
-      jobRun: { upsert: vi.fn() }
+      jobRun: { upsert: vi.fn(async ({ create }) => ({ ...create, attemptCount: 0 })) }
     } as any;
     const svc = new CostEntriesService(prisma, makeProjectService("manager"), makeAuditService(), jobs);
 

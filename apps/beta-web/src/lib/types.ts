@@ -2,11 +2,12 @@ export type UserRole = "manager" | "developer" | "client";
 
 export interface Doc {
   id: string;
+  currentVersionId?: string;
   name: string;
   fileName?: string;
   type: "prd" | "srs" | "spec";
   size: string;
-  pages: number;
+  pages?: number;
   status: "ready" | "partial" | "processing" | "failed";
   uploadedBy: string;
   uploadedAt: string;
@@ -14,6 +15,8 @@ export interface Doc {
 }
 
 export interface DocSection {
+  withheld?: boolean;
+  available?: boolean;
   id?: string;
   sectionId?: string;
   anchorId: string;
@@ -30,9 +33,13 @@ export interface DocSection {
 }
 
 export interface DocViewerPayload {
+  withheld?: boolean;
+  available?: boolean;
   id?: string;
   title?: string;
   version?: string | {
+    withheld?: boolean;
+    available?: boolean;
     id: string;
     status: string;
     mimeType?: string | null;
@@ -47,6 +54,8 @@ export interface DocViewerPayload {
   uploadedAt?: string;
   totalPages?: number;
   document?: {
+    withheld?: boolean;
+    available?: boolean;
     id: string;
     projectId: string;
     title: string;
@@ -57,6 +66,8 @@ export interface DocViewerPayload {
     updatedAt: string;
   };
   selected?: {
+    documentId?: string;
+    documentVersionId?: string;
     anchorId: string;
     sectionId: string;
     pageNumber: number | null;

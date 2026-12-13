@@ -1,9 +1,13 @@
+import { activeAgentMember, connectedMessage } from "./agent-lineage.fixture.js";
 import { describe, expect, it, vi } from "vitest";
 import { AgentContextPackService } from "../src/modules/agent-context/service.js";
 
 describe("MVP Agent Context provider gating", () => {
   it("excludes hidden full-product providers by default even if MVP_MODE is unset or false", async () => {
-    const service = new AgentContextPackService({} as any, { MVP_MODE: false } as any, {} as any, {} as any);
+    const service = new AgentContextPackService({
+      projectMember: activeAgentMember("org-1"),
+      communicationMessage: { findMany: vi.fn(async () => [connectedMessage({id:"manual-msg", provider:"manual_import"})]) }
+    } as any, { MVP_MODE: false } as any, {} as any, {} as any);
     (service as any).collectCandidates = vi.fn(async () => ({
       versions: {
         productBrainVersionId: null,
@@ -75,10 +79,10 @@ describe("MVP Agent Context provider gating", () => {
       sourceMode: "task_prompt",
       budgetPreset: "normal",
       visibility: "internal"
-    });
+    }, "actor-1");
 
     expect(built.sources.map((source: any) => source.provider)).toEqual(["manual_import"]);
     expect(JSON.stringify(built)).not.toContain("Hidden provider evidence");
-    expect(built.warnings).toContain("Excluded disabled provider evidence from gmail.");
+    expect(JSON.stringify([built.warnings, built.limitations, built.bodyMarkdown, built.sections])).not.toContain("gmail");
   });
 });

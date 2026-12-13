@@ -13,6 +13,17 @@ const settings = vi.hoisted(() => ({
   getAppearancePreference: vi.fn(),
 }));
 
+const memoryReads = vi.hoisted(() => ({
+  getDocs: vi.fn(), listCommunicationConnectors: vi.fn(), getCommunicationThreads: vi.fn(), getCommunicationReadiness: vi.fn()
+}));
+const inboxRead = vi.hoisted(() => vi.fn());
+vi.mock("../api", () => memoryReads);
+vi.mock("../api/truthInbox", () => ({ getTruthInbox: inboxRead }));
+vi.mock("../../pages/MemoryTimelinePage", () => ({ default: () => null }));
+vi.mock("../../pages/TruthInboxPage", () => ({ default: () => null }));
+const deliveryRead = vi.hoisted(() => vi.fn());
+vi.mock("../api/delivery", () => ({ getDeliveryOverview: deliveryRead }));
+vi.mock("../../pages/DeliveryPage", () => ({ default: () => null }));
 vi.mock("../api/settings", () => settings);
 vi.mock("../../pages/SettingsPage", () => ({ default: () => null }));
 
@@ -48,22 +59,21 @@ function setRuntime(runtime: "local" | "shared" | "browser") {
 
 describe("Settings route prefetch", () => {
   it.each([
-    { runtime: "local", canManage: true, inviteRequests: 0 },
-    { runtime: "shared", canManage: true, inviteRequests: 1 },
-    { runtime: "browser", canManage: true, inviteRequests: 1 },
-    { runtime: "local", canManage: false, inviteRequests: 0 },
-    { runtime: "shared", canManage: false, inviteRequests: 0 },
-    { runtime: "browser", canManage: false, inviteRequests: 0 },
-  ] as const)("$runtime, canManage=$canManage makes $inviteRequests invitation requests", async ({ runtime, canManage, inviteRequests }) => {
+    { runtime: "local", canManage: true },
+    { runtime: "shared", canManage: true },
+    { runtime: "browser", canManage: true },
+    { runtime: "local", canManage: false },
+    { runtime: "shared", canManage: false },
+    { runtime: "browser", canManage: false },
+  ] as const)("$runtime, canManage=$canManage defers membership reads to the active panel", async ({ runtime, canManage }) => {
     setRuntime(runtime);
     const projectId = `project-${runtime}-${canManage}`;
 
     await prefetchPrimaryRoute("/settings", projectId, canManage);
 
-    expect(settings.listWorkspaceInvites).toHaveBeenCalledTimes(inviteRequests);
-    if (inviteRequests) expect(settings.listWorkspaceInvites).toHaveBeenCalledWith(projectId);
-    for (const read of [settings.getIntegrationsList, settings.getWorkspace, settings.getMembersList]) {
-      expect(read).toHaveBeenCalledExactlyOnceWith(projectId);
+    expect(settings.getIntegrationsList).toHaveBeenCalledExactlyOnceWith(projectId);
+    for (const read of [settings.getWorkspace, settings.getMembersList, settings.listWorkspaceInvites]) {
+      expect(read).not.toHaveBeenCalled();
     }
     for (const read of [settings.getProfile, settings.getSessions, settings.getLinkedAccounts, settings.getAppearancePreference]) {
       expect(read).toHaveBeenCalledExactlyOnceWith();
@@ -76,7 +86,19 @@ describe("Settings route prefetch", () => {
 
     expect(second).toBe(first);
     await first;
-    expect(settings.getWorkspace).toHaveBeenCalledOnce();
-    expect(settings.listWorkspaceInvites).toHaveBeenCalledOnce();
+    expect(settings.getIntegrationsList).toHaveBeenCalledOnce();
+    expect(settings.getMembersList).not.toHaveBeenCalled();
+    expect(settings.listWorkspaceInvites).not.toHaveBeenCalled();
   });
+});
+
+it("warms Memory and Inbox code without reading protected data", async () => {
+  await prefetchPrimaryRoute("/memory", "memory-project", true);
+  await prefetchPrimaryRoute("/truth-inbox", "inbox-project", true);
+  for (const read of [...Object.values(memoryReads), inboxRead]) expect(read).not.toHaveBeenCalled();
+});
+
+it("prefetches Delivery without reading protected project data", async () => {
+  await prefetchPrimaryRoute("/delivery", "delivery-project", true);
+  expect(deliveryRead).not.toHaveBeenCalled();
 });

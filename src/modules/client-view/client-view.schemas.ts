@@ -2,17 +2,24 @@ import { z } from "zod";
 
 // ─── Share config ────────────────────────────────────────────────────────────
 
-export const clientShareConfigSchema = z.object({
-  showPreview: z.boolean().default(true),
-  showBrain: z.boolean().default(true),
-  showGraph: z.boolean().default(true),
-  showDocuments: z.boolean().default(true),
-  enableSocrates: z.boolean().default(false),
-  allowedDocumentIds: z.array(z.string().guid()).default([]),
-  showAcceptedChangeSummaries: z.boolean().default(false),
-  showAcceptedDecisionSummaries: z.boolean().default(false),
-  showCommunicationEvidence: z.boolean().default(false)
+// PATCH must distinguish "not supplied" from "clear the allowlist".
+// In particular, partial() on defaulted fields can install their defaults.
+export const storedClientShareConfigSchema = z.strictObject({
+  showPreview: z.boolean(),
+  showBrain: z.boolean(),
+  showGraph: z.boolean(),
+  showDocuments: z.boolean(),
+  enableSocrates: z.boolean(),
+  allowedDocumentIds: z.array(z.string().guid()),
+  showAcceptedChangeSummaries: z.boolean(),
+  showAcceptedDecisionSummaries: z.boolean(),
+  showCommunicationEvidence: z.boolean()
 });
+export const clientShareConfigSchema = storedClientShareConfigSchema.partial().transform(value => storedClientShareConfigSchema.parse({
+  showPreview: true, showBrain: true, showGraph: true, showDocuments: true, enableSocrates: false,
+  allowedDocumentIds: [] as string[], showAcceptedChangeSummaries: false, showAcceptedDecisionSummaries: false,
+  showCommunicationEvidence: false, ...value
+}));
 
 export type ClientShareConfig = z.infer<typeof clientShareConfigSchema>;
 
@@ -20,16 +27,16 @@ export const defaultClientShareConfig: ClientShareConfig = clientShareConfigSche
 
 // ─── Manager: create share ───────────────────────────────────────────────────
 
-export const createClientShareBodySchema = z.object({
+export const createClientShareBodySchema = z.strictObject({
   name: z.string().min(1).max(200),
   expiresAt: z.string().datetime().optional(),
   config: clientShareConfigSchema.optional()
 });
 
-export const updateClientShareBodySchema = z.object({
+export const updateClientShareBodySchema = z.strictObject({
   name: z.string().min(1).max(200).optional(),
   expiresAt: z.string().datetime().nullable().optional(),
-  config: clientShareConfigSchema.optional()
+  config: storedClientShareConfigSchema.partial().optional()
 });
 
 // ─── Manager route params ────────────────────────────────────────────────────

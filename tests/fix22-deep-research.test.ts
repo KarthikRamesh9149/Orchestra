@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { lineageDigest } from "../src/lib/retrieval/lineage-digest.js";
 import {
   buildDeepResearchSources,
   collectExplicitDeepResearchSourceCards,
@@ -10,7 +11,11 @@ import {
 } from "../src/modules/deep-research/service.js";
 
 const now = new Date("2026-08-20T00:00:00.000Z");
+const project = { name: "Research project", description: null };
+const projectPin = { kind: "project", id: "33333333-3333-4333-8333-333333333333", hash: lineageDigest(project) };
+const versionPin = { kind: "document_version", id: "source-version", hash: "source-checksum", revision: 2 };
 const results = {
+  __lineage: { v: 1, refs: [projectPin, versionPin] },
   executiveSummary: "Authoritative report",
   findings: [],
   marketContext: [],
@@ -44,18 +49,30 @@ function createService(envOverrides: Record<string, unknown> = {}, embeddingUnav
     createdAt: now,
     updatedAt: now
   };
+  let saved: any;
   const prisma = {
+    projectMember: { findFirst: vi.fn().mockResolvedValue({ projectRole: "manager", project: { orgId: run.orgId } }) },
+    project: { findFirst: vi.fn().mockResolvedValue(project) },
+    documentVersion: { findMany: vi.fn().mockResolvedValue([{
+      id: versionPin.id, checksumSha256: versionPin.hash, parseRevision: versionPin.revision,
+      sourceLabel: null, document: { currentVersionId: versionPin.id }
+    }]) },
     deepResearchRun: {
       count: vi.fn().mockResolvedValue(0),
       create: vi.fn().mockResolvedValue({ ...run, status: "queued", progressPercent: 0, progressStage: "queued", resultsJson: null, completedAt: null }),
       findUnique: vi.fn().mockResolvedValue(run),
+      findMany: vi.fn().mockResolvedValue([run]),
       update: vi.fn().mockResolvedValue(run),
       updateMany: vi.fn().mockResolvedValue({ count: 1 })
     },
     projectContextEntry: {
-      upsert: vi.fn().mockResolvedValue({ id: "55555555-5555-4555-8555-555555555555", createdAt: now })
+      upsert: vi.fn().mockImplementation(async ({ create }) => saved ??= {
+        ...create, id: "55555555-5555-4555-8555-555555555555", createdAt: now, deletedAt: null
+      }),
+      findMany: vi.fn().mockImplementation(async () => saved ? [saved] : [])
     },
-    $executeRaw: vi.fn().mockResolvedValue(1)
+    $executeRaw: vi.fn().mockResolvedValue(1),
+    $queryRaw: vi.fn().mockResolvedValue([{ id: run.id }])
   } as any;
   prisma.$transaction = vi.fn(async (callback: (tx: any) => unknown) => callback(prisma));
   const projectService = {
@@ -63,7 +80,7 @@ function createService(envOverrides: Record<string, unknown> = {}, embeddingUnav
     ensureProjectMemberCanManageTeamContext: vi.fn().mockResolvedValue({ projectRole: "manager" })
   } as any;
   const jobs = { enqueue: vi.fn().mockResolvedValue(undefined) } as any;
-  const audit = { record: vi.fn().mockResolvedValue(undefined) } as any;
+  const audit = { record: vi.fn().mockResolvedValue(undefined), recordWithClient: vi.fn().mockResolvedValue(undefined) } as any;
   const service = new DeepResearchService(
     prisma,
     { BETA_DEEP_RESEARCH_ENABLED: true, DEEP_RESEARCH_MONTHLY_LIMIT: 20, ...envOverrides } as any,
@@ -80,6 +97,46 @@ function createService(envOverrides: Record<string, unknown> = {}, embeddingUnav
 
 describe("[FIX-22] Deep Research authoritative contracts", () => {
   afterEach(() => vi.useRealTimers());
+
+  it.each(["withdrawn", "unsealed", "inactive", "reparsed", "unknown parent"])(
+    "denies every retained report path when an input is %s", async reason => {
+      const { service, prisma, run, jobs } = createService();
+      const actor = { userId: run.createdByUserId, orgId: run.orgId };
+      if (reason === "withdrawn") prisma.documentVersion.findMany.mockResolvedValue([]);
+      if (reason === "reparsed") prisma.documentVersion.findMany.mockResolvedValue([{
+        id: versionPin.id, checksumSha256: versionPin.hash, parseRevision: 3,
+        sourceLabel: null, document: { currentVersionId: versionPin.id }
+      }]);
+      if (reason === "unsealed") prisma.deepResearchRun.findUnique.mockResolvedValue({
+        ...run, resultsJson: { ...results, __lineage: undefined }
+      });
+      if (reason === "unknown parent") prisma.deepResearchRun.findUnique.mockResolvedValue({
+        ...run, resultsJson: { ...results, __lineage: { v: 1, refs: [projectPin, versionPin, { kind: "unsupported", id: "alpha" }] } }
+      });
+      if (reason === "inactive") prisma.projectMember.findFirst.mockResolvedValue(null);
+      for (const pending of [
+        () => service.getRun(run.projectId, run.id, actor),
+        () => service.setActionCompletion(run.projectId, run.id, actor, "no-action", true),
+        () => service.getSourcePreview(run.projectId, run.id, actor, "E1"),
+        () => service.addToMemory(run.projectId, run.id, actor),
+        () => service.exportReport(run.projectId, run.id, actor, "markdown"),
+        () => service.exportReport(run.projectId, run.id, actor, "pdf")
+      ]) await expect(pending()).rejects.toMatchObject({ code: "source_access_changed" });
+      expect(prisma.projectContextEntry.upsert).not.toHaveBeenCalled();
+      expect(jobs.enqueue).not.toHaveBeenCalled();
+    });
+
+  it("keeps report pins private and rechecks publication when the persisted report changes", async () => {
+    const { service, run, prisma, jobs } = createService();
+    const actor = { userId: run.createdByUserId, orgId: run.orgId };
+    expect(JSON.stringify(await service.getRun(run.projectId, run.id, actor))).not.toContain("__lineage");
+    const exported = await service.exportReport(run.projectId, run.id, actor, "markdown");
+    expect(exported.body).not.toContain(versionPin.hash);
+    prisma.deepResearchRun.findMany.mockResolvedValue([{ ...run, resultsJson: { ...results, executiveSummary: "changed" } }]);
+    await expect(service.addToMemory(run.projectId, run.id, actor)).rejects.toMatchObject({ code: "source_access_changed" });
+    expect(prisma.projectContextEntry.upsert).not.toHaveBeenCalled();
+    expect(jobs.enqueue).not.toHaveBeenCalled();
+  });
 
   it.each(["openai", "openai-compatible", "anthropic", "google"])("accepts explicitly configured desktop %s generation without an OpenAI environment key", async (provider) => {
     const { service, run, prisma } = createService({ RUNTIME_PROFILE: "desktop-local", DESKTOP_AI_PROVIDER: provider });
@@ -138,11 +195,13 @@ describe("[FIX-22] Deep Research authoritative contracts", () => {
   it("opens the actual recorded decision, and reports honestly when it is no longer available", async () => {
     const { service, run, prisma } = createService();
     const id = "b7ffad33-4d00-4fdd-ba0f-cceabafda0e1";
-    prisma.deepResearchRun.findUnique.mockResolvedValue({ ...run, resultsJson: { ...results, sources: [
+    const record = { id, title: "Helix ceiling", statement: "Approved ceiling: twenty seats.", status: "accepted", acceptedAt: now, acceptedBy: run.createdByUserId };
+    prisma.deepResearchRun.findUnique.mockResolvedValue({ ...run, resultsJson: { ...results,
+      __lineage: { v: 1, refs: [projectPin, { kind: "decision_record", id, hash: lineageDigest(record) }] }, sources: [
       { provider: "Orchestra decisions", kind: "internal", ref: "E1", label: "Helix ceiling", href: null, target: { kind: "decision_record", id } }
     ] } });
     const findFirst = vi.fn().mockResolvedValueOnce({ statement: "Approved ceiling: twenty seats.", acceptedAt: now }).mockResolvedValue(null);
-    prisma.decisionRecord = { findFirst };
+    prisma.decisionRecord = { findFirst, findMany: vi.fn().mockResolvedValue([record]) };
     const actor = { userId: run.createdByUserId, orgId: run.orgId };
     await expect(service.getSourcePreview(run.projectId, run.id, actor, "E1")).resolves.toMatchObject({
       title: "Helix ceiling", text: "Approved ceiling: twenty seats."
@@ -157,13 +216,16 @@ describe("[FIX-22] Deep Research authoritative contracts", () => {
     const { service, prisma, run } = createService();
     const id = "b7ffad33-4d00-4fdd-ba0f-cceabafda0e1";
     const actor = { userId: run.createdByUserId, orgId: run.orgId };
-    prisma.deepResearchRun.findUnique.mockResolvedValue({ ...run, resultsJson: { ...results, sources: [
+    const record = { id, repositoryId: "repo", installationId: "installation", updatedAt: now,
+      repository: { installationId: "installation" }, repositoryLink: { installationId: "installation", repositoryId: "repo" } };
+    prisma.deepResearchRun.findUnique.mockResolvedValue({ ...run, resultsJson: { ...results,
+      __lineage: { v: 1, refs: [projectPin, { kind: "github_evidence", id, hash: lineageDigest(record) }] }, sources: [
       { provider: "GitHub", label: "Export PR", kind: "internal", href: null, ref: "E1", target: { kind: "github_record", id } }
     ] } });
     const states = { repositoryLink: "active", repository: "active", installation: "active" };
     const findFirst = vi.fn(async ({ where }) => Object.entries(states).every(([key, state]) => where[key]?.status === state && where[key]?.archivedAt === null)
       ? { title: "Export PR", summary: "Adds validation to exports.", sha: "c123456" } : null);
-    prisma.gitHubEngineeringEvidence = { findFirst };
+    prisma.gitHubEngineeringEvidence = { findFirst, findMany: vi.fn().mockResolvedValue([record]) };
     await expect(service.getSourcePreview(run.projectId, run.id, actor, "E1")).resolves.toMatchObject({
       text: "Adds validation to exports.", detail: "c123456"
     });
@@ -176,6 +238,7 @@ describe("[FIX-22] Deep Research authoritative contracts", () => {
     vi.useFakeTimers();
     const { service, prisma, run } = createService();
     const state: any = { ...run, status: "queued", completedAt: null, leaseOwnerToken: null, leaseExpiresAt: null };
+    prisma.$queryRaw.mockImplementation(async () => [{ id: run.id, expiresAt: state.leaseExpiresAt }]);
     prisma.deepResearchRun.findUnique.mockImplementation(async () => ({ ...state }));
     prisma.deepResearchRun.updateMany.mockImplementation(async ({ where, data }: any) => {
       if (where.status !== state.status || (where.leaseOwnerToken && where.leaseOwnerToken !== state.leaseOwnerToken)
@@ -233,7 +296,7 @@ describe("[FIX-22] Deep Research authoritative contracts", () => {
     await service.runResearchJob(run.projectId, run.id, run.createdByUserId);
     expect(prisma.deepResearchRun.update).not.toHaveBeenCalled();
     expect(prisma.deepResearchRun.updateMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { id: run.id, projectId: run.projectId, status: "queued" },
+      where: { id: run.id, projectId: run.projectId, orgId: run.orgId, createdByUserId: run.createdByUserId, status: "queued" },
       data: expect.objectContaining({ status: "running" })
     }));
   });
@@ -310,7 +373,9 @@ describe("[FIX-22] Deep Research authoritative contracts", () => {
     expect(projectService.ensureProjectMemberCanManageTeamContext).toHaveBeenCalledTimes(2);
     expect(prisma.projectContextEntry.upsert).toHaveBeenCalledWith(expect.objectContaining({
       where: { deepResearchRunId: "11111111-1111-4111-8111-111111111111" },
-      create: expect.objectContaining({ deepResearchRunId: "11111111-1111-4111-8111-111111111111", source: "generated" })
+      create: expect.objectContaining({ deepResearchRunId: "11111111-1111-4111-8111-111111111111", source: "generated",
+        lineageJson: { __lineage: { v: 1, refs: expect.arrayContaining([projectPin, versionPin,
+          { kind: "research", id: "11111111-1111-4111-8111-111111111111", hash: lineageDigest(results) }]) } } })
     }));
     expect(retried.memoryEntryId).toBe(saved.memoryEntryId);
     expect(saved.destination.route).toBe("/memory/context/55555555-5555-4555-8555-555555555555");
@@ -351,9 +416,13 @@ describe("[FIX-22] Deep Research authoritative contracts", () => {
           content: "Pilot readiness review requires a live walkthrough before onboarding.",
           contextualContent: null,
           lexicalContent: "pilot readiness live walkthrough onboarding",
-          message: { senderLabel: "Product lead", providerPermalink: null },
-          thread: { subject: "Pilot readiness review", rawMetadataJson: {} },
-          connector: { accountLabel: "Fireflies QA" }
+          projectId: "33333333-3333-4333-8333-333333333333", connectorId: "ff",
+          metadataJson: { sourceBodyHash: "pilot-rev-1" },
+          message: { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", bodyHash: "pilot-rev-1", senderLabel: "Product lead", providerPermalink: null, projectId: "33333333-3333-4333-8333-333333333333",
+            connectorId: "ff", threadId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", provider: "fireflies_ai", isDeletedByProvider: false },
+          thread: { subject: "Pilot readiness review", rawMetadataJson: {}, provider: "fireflies_ai",
+            connectorId: "ff", projectId: "33333333-3333-4333-8333-333333333333" },
+          connector: { accountLabel: "Fireflies QA", provider: "fireflies_ai", projectId: "33333333-3333-4333-8333-333333333333", status: "connected" }
         }])
       },
       gitHubEngineeringEvidence: {
@@ -487,9 +556,20 @@ describe("[FIX-22] Deep Research authoritative contracts", () => {
         { priority: "THIS WEEK", action: "Grounded action", source: "E1" },
         { priority: "THIS WEEK", action: "Invented action", source: "W22" }
       ]
-    }, [{ evidenceId: "e1" } as any], []);
+    }, [{ evidenceId: "e1", title: "Review record", excerpt: "Grounded. Supported. Grounded action." } as any], []);
     expect(grounded.findings).toEqual([expect.objectContaining({ title: "Grounded", sources: "E1" })]);
     expect(grounded.recommendedActions).toEqual([expect.objectContaining({ action: "Grounded action", source: "E1" })]);
+  });
+
+  it("does not accept a valid citation ID with no supplied evidence text", () => {
+    const grounded = groundDeepResearchOutput({
+      executiveSummary: "Claimed summary",
+      findings: [{ category: "RISK", severity: "HIGH", title: "Grounded", description: "Supported", sources: "E1" }],
+      marketContext: [], expansionOpportunities: [],
+      recommendedActions: [{ priority: "THIS WEEK", action: "Grounded action", source: "E1" }]
+    }, [{ evidenceId: "e1", title: "Grounded", excerpt: "" } as any], []);
+    expect(grounded.findings).toEqual([]);
+    expect(grounded.recommendedActions).toEqual([]);
   });
 
   it("ships the additive progress, privacy, and one-run-one-artifact migration", () => {

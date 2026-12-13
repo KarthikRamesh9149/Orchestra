@@ -5,9 +5,13 @@ import {commandSchema} from '../apps/desktop/src/contracts.js';
 const actor={id:'00000000-0000-4000-8000-000000000001',orgId:'00000000-0000-4000-8000-000000000002'};
 const input={operation:'desktop.drive.ingest',projectId:'00000000-0000-4000-8000-000000000003',fileId:'synthetic_drive_file',name:'Same title',mimeType:'text/plain',modifiedTime:'2026-09-12T00:00:00Z',version:'2',contentType:'text/plain',fileName:'Same title.txt',base64:Buffer.from('Synthetic evidence only').toString('base64')};
 function fixture(old:unknown=null){
- const tx={$queryRaw:vi.fn(),projectDriveSyncRoot:{upsert:vi.fn()},projectDriveConnection:{findFirst:vi.fn().mockResolvedValue({id:'connection'}),create:vi.fn(),update:vi.fn()},projectDriveFile:{findUnique:vi.fn().mockResolvedValue(old),create:vi.fn().mockResolvedValue({id:'file',connectionId:'connection'}),update:vi.fn()}};
- const db={projectMember:{findFirst:vi.fn().mockResolvedValue({projectRole:'manager'})},$transaction:vi.fn(async(fn:any)=>fn(tx)),projectDriveFile:tx.projectDriveFile,document:{update:vi.fn()},documentVersion:{findUniqueOrThrow:vi.fn().mockResolvedValue({status:'pending'})}};
- const upload=vi.fn().mockResolvedValue({documentId:driveIdentity(input.projectId,input.fileId),documentVersionId:'version',status:'pending'});
+ const tx={$queryRaw:vi.fn().mockResolvedValue([{id:'test-manager'}]),document:{update:vi.fn()},projectDriveSyncRoot:{upsert:vi.fn()},projectDriveConnection:{findFirst:vi.fn().mockResolvedValue({id:'connection'}),create:vi.fn(),update:vi.fn()},projectDriveFile:{findUnique:vi.fn().mockResolvedValue(old),create:vi.fn().mockResolvedValue({id:'file',connectionId:'connection'}),update:vi.fn()}};
+ const db={projectMember:{findFirst:vi.fn().mockResolvedValue({projectRole:'manager'})},$transaction:vi.fn(async(fn:any)=>fn(tx)),projectDriveFile:tx.projectDriveFile,document:{update:vi.fn()},documentVersion:{findFirst:vi.fn().mockResolvedValue(null),findUniqueOrThrow:vi.fn().mockResolvedValue({status:'pending'})}};
+ const upload=vi.fn(async(input:any)=>{
+  const result={documentId:driveIdentity(input.projectId,'synthetic_drive_file'),documentVersionId:'version',status:(await db.documentVersion.findUniqueOrThrow()).status};
+  await input.bindSource(tx,result);
+  return result;
+ });
  return {tx,db,upload};
 }
 describe('native Drive persistence',()=>{

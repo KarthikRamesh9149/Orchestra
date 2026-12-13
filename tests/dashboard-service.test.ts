@@ -1,6 +1,73 @@
+import { lineageDigest } from "../src/lib/retrieval/lineage-digest.js";
+import * as dashboardEvidence from "../src/modules/dashboard/evidence.js";
+import { dashboardDay } from "../src/modules/dashboard/projection-access.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { clearAggregateCachesForTests } from "../src/lib/dashboard/aggregate-cache.js";
 import { DashboardService } from "../src/modules/dashboard/service.js";
+import { withAuthenticatedRequest } from "../src/lib/auth/request-context.js";
+
+function liveProjectFixture() {
+  return { id: "project-1", orgId: "org-1", name: "Live project", status: "active", slug: "live",
+    previewUrl: null, description: null, members: [], documents: [], changeProposals: [], decisions: [],
+    artifacts: [], communicationConnectors: [], messageInsights: [] };
+}
+
+function githubLink(id: string, retained = false) {
+  return {
+    id, orgId: "org-1", project: { orgId: "org-1" }, installation: { orgId: "org-1" },
+    installationId: "installation-" + id, repositoryId: "repository-" + id, status: "active",
+    repository: { orgId: "org-1", installationId: "installation-" + id, owner: "org", name: id, defaultBranch: "main-" + id },
+    syncCursorJson: { desktop: true, desktopRetained: retained }, lastSyncedAt: new Date("2026-05-29T10:00:00Z"),
+    syncRuns: [] as Array<{ status: string }>
+  };
+}
+
+function withDelivery(prisma: any) {
+  prisma.$queryRaw ??= vi.fn(async (query: TemplateStringsArray, userId: string) =>
+    query.join("").includes("dashboard snapshot") ? [{ snapshot: "1:2:" }] :
+    query.join("").includes("dashboard delivery") ? [{ id: userId, snapshot: "1:2:" }] : []);
+  prisma.$transaction ??= vi.fn(async work => work(prisma));
+  return prisma;
+}
+
+// Resolve actual projection inputs a second time, just like the shared
+// authority resolver. Detached open decisions have no proven origin.
+function withProjectionReads(prisma: any) {
+  prisma.projectMember ??= { findFirst: async () => ({ projectRole: "dev", project: { orgId: "org-1" } }) };
+  withDelivery(prisma);
+  const rows = () => (prisma.project.findMany?.mock.results.at(-1)?.value ??
+    prisma.project.findUniqueOrThrow?.mock.results.at(-1)?.value ??
+    prisma.project.findFirstOrThrow?.mock.results.at(-1)?.value);
+  async function projected(field: string) {
+    const value = await rows();
+    return (Array.isArray(value) ? value : [value]).flatMap(row => row?.[field] ?? []);
+  }
+  prisma.specChangeProposal ??= { findMany: async () => projected("changeProposals") };
+  prisma.decisionRecord ??= { findMany: async () => (await projected("decisions")).map(row => ({
+    ...row, proposals: [], generatedFromThreadInsights: [], generatedFromMessageInsights: []
+  })) };
+  return prisma;
+}
+
+// Keep the dashboard UI fixtures separate from the bounded database view
+// read during the evidence transaction. Graph and revocation checks use the
+// relational fixture in dashboard-evidence.test.ts.
+function withEvidenceStorage(prisma: any) {
+  withProjectionReads(prisma);
+  const project = liveProjectFixture();
+  const empty = { findMany: async () => [] };
+  prisma.dashboardSnapshot ??= {};
+  prisma.dashboardSnapshot.create ??= vi.fn(async ({ data }) => ({ id: "evidence-1", computedAt: data.computedAt }));
+  prisma.$transaction = vi.fn(async (work, options) => options?.timeout ? work(prisma) : work({
+    project: {
+      findFirstOrThrow: async () => project, findUnique: async () => ({ orgId: project.orgId }),
+      findFirst: async () => ({ name: project.name, description: null })
+    },
+    decisionRecord: empty, specChangeProposal: empty, document: empty, projectResponsibility: empty,
+    fdeReadinessFinding: empty, dashboardSnapshot: prisma.dashboardSnapshot
+  }));
+  return prisma;
+}
 
 function missionControlFixture(overrides: Record<string, unknown> = {}) {
   return {
@@ -67,6 +134,76 @@ describe("DashboardService", () => {
     clearAggregateCachesForTests();
   });
 
+  it("uses only post-audit sources for a section and checks the viewer again after the source reads", async () => {
+    const order: string[] = [];
+    const db = withEvidenceStorage({
+      project: {
+        findUnique: async () => ({ orgId: "org-1" }),
+        findUniqueOrThrow: vi.fn(async () => {
+          order.push("sources");
+          return liveProjectFixture();
+        })
+      },
+      dashboardSnapshot: { findFirst: async () => null },
+      $queryRaw: vi.fn(async (query: TemplateStringsArray) => {
+        if (query.join("").includes("dashboard snapshot")) return [{ snapshot: "1:2:" }];
+        order.push("delivery");
+        return [];
+      })
+    });
+    const service = new DashboardService(db, { ensureProjectAccess: async () => ({ projectRole: "dev" }) } as never,
+      { record: async ({ eventType }: { eventType: string }) => { order.push(eventType); } } as never,
+      { increment: vi.fn(), observeDuration: vi.fn() } as never);
+    const request = { orgId: "org-1", userId: "reader", organizationMembershipId: "grant", sessionId: "session" };
+    await expect(withAuthenticatedRequest(request, () =>
+      service.getProjectDashboardSection("project-1", "reader", "readinessSummary")))
+      .rejects.toMatchObject({ code: "dashboard_access_denied" });
+    expect(order).toEqual(["dashboard.fde_readiness.viewed", "dashboard.fde_readiness.section_viewed", "sources", "delivery"]);
+    expect(db.$queryRaw.mock.calls.at(-1)).toEqual(expect.arrayContaining(["reader", "org-1", "grant", "session", ["project-1"]]));
+  });
+
+  it("denies a different workspace, a mismatched actor and an expired access token", async () => {
+    const db = withEvidenceStorage({
+      project: { findUnique: async () => ({ orgId: "org-1" }), findUniqueOrThrow: vi.fn(async () => liveProjectFixture()) },
+      dashboardSnapshot: { findFirst: async () => null }
+    });
+    const service = new DashboardService(db, { ensureProjectAccess: async () => ({ projectRole: "manager" }) } as never,
+      { record: vi.fn() } as never, { increment: vi.fn(), observeDuration: vi.fn() } as never);
+    for (const [orgId, userId, code] of [
+      ["org-2", "reader", "dashboard_access_denied"], ["org-1", "other", "dashboard_access_denied"],
+      ["org-1", "reader", "access_token_expired"]
+    ]) {
+      await expect(withAuthenticatedRequest({ orgId, userId, accessExpiresAt: 1 }, () =>
+        service.getProjectDashboard("project-1", "reader"))).rejects.toMatchObject({ code });
+    }
+    const local = await withAuthenticatedRequest({ orgId: "org-1", userId: "reader" }, () =>
+      service.getProjectDashboard("project-1", "reader"));
+    expect(local.project.name).toEqual("Live project");
+  });
+
+  it("persists only reviewed error codes when a dashboard job fails", async () => {
+    const upsert = vi.fn();
+    const db = { jobRun: { upsert }, organization: { findUniqueOrThrow: vi.fn() } };
+    const service = new DashboardService(db as never, {} as never, {} as never, {} as never);
+    const error = Object.assign(new Error("private worker detail"), { code: "source_access_changed" });
+    for (const [reason, safe] of [[error, "source_access_changed"], [new Error("private worker detail"), "handler_failed"]]) {
+      db.organization.findUniqueOrThrow.mockRejectedValueOnce(reason);
+      await expect(service.refreshSnapshotJob({ scope: "general", orgId: "org-1" })).rejects.toBe(reason);
+      expect(upsert.mock.calls.at(-1)![0]).toMatchObject({ create: { lastError: safe }, update: { lastError: safe } });
+    }
+    expect(JSON.stringify(upsert.mock.calls)).not.toContain("private worker detail");
+  });
+
+  it("labels local days across DST changes and uses UTC for invalid or missing zones", () => {
+    const now = new Date("2026-03-08T22:00:00Z");
+    expect(dashboardDay(now, "America/Los_Angeles")).toEqual({
+      zone: "America/Los_Angeles", start: new Date("2026-03-08T08:00:00Z")
+    });
+    expect(dashboardDay(now, "Australia/Sydney").start).toEqual(new Date("2026-03-08T13:00:00Z"));
+    expect(dashboardDay(now, "invalid-zone")).toEqual(dashboardDay(now));
+    expect(dashboardDay(now).zone).toBe("UTC");
+  });
+
   it("builds a minimal general dashboard snapshot with attention and freshness summaries", async () => {
     const snapshotCreate = vi.fn(async ({ data }) => ({
       id: "snap-general-1",
@@ -86,7 +223,7 @@ describe("DashboardService", () => {
           slug: "acme"
         })
       },
-      user: {
+      organizationMembership: {
         findFirst: vi.fn().mockResolvedValue({ id: "user-1" }),
         findMany: vi.fn().mockResolvedValue([
           { id: "user-1", displayName: "Manager", workspaceRoleDefault: "manager" },
@@ -94,6 +231,7 @@ describe("DashboardService", () => {
         ])
       },
       project: {
+        findUnique: vi.fn().mockResolvedValue({ orgId: "org-1" }),
         findMany: vi.fn().mockResolvedValue([
           {
             id: "project-1",
@@ -126,7 +264,7 @@ describe("DashboardService", () => {
                 versions: [{ id: "ver-1", status: "failed", createdAt: new Date(), processedAt: null }]
               }
             ],
-            changeProposals: [{ id: "proposal-1", title: "Change", summary: "Needs review", status: "needs_review", acceptedAt: null }],
+            changeProposals: [{ id: "proposal-1", title: "Change", sourceMessageCount: 0, links: [], summary: "Needs review", status: "needs_review", acceptedAt: null }],
             decisions: [{ id: "decision-1", title: "Decision", status: "open", acceptedAt: null }],
             artifacts: [],
             communicationConnectors: [],
@@ -137,7 +275,7 @@ describe("DashboardService", () => {
     } as any;
 
     const service = new DashboardService(
-      prisma,
+      withProjectionReads(prisma),
       { ensureProjectAccess: vi.fn(), ensureProjectManager: vi.fn() } as any,
       { record: vi.fn() } as any,
       { increment: vi.fn(), observeDuration: vi.fn() } as any
@@ -160,7 +298,7 @@ describe("DashboardService", () => {
     expect(snapshotCreate).toHaveBeenCalled();
   });
 
-  it("returns a fresh project snapshot without rebuilding and blocks client dashboard access", async () => {
+  it("rebuilds a recent project snapshot from current sources and blocks client access", async () => {
     const snapshot = {
       id: "snap-project-1",
       computedAt: new Date(),
@@ -181,7 +319,8 @@ describe("DashboardService", () => {
     };
     const prisma = {
       project: {
-        findUnique: vi.fn().mockResolvedValue({ orgId: "org-1" })
+        findUnique: vi.fn().mockResolvedValue({ orgId: "org-1" }),
+        findUniqueOrThrow: vi.fn().mockResolvedValue(liveProjectFixture())
       },
       dashboardSnapshot: {
         findFirst: vi.fn().mockResolvedValue(snapshot)
@@ -189,7 +328,7 @@ describe("DashboardService", () => {
     } as any;
 
     const service = new DashboardService(
-      prisma,
+      withEvidenceStorage(prisma),
       {
         ensureProjectAccess: vi
           .fn()
@@ -202,8 +341,15 @@ describe("DashboardService", () => {
     );
 
     const payload = await service.getProjectDashboard("project-1", "dev-1");
-    expect(payload.project.id).toBe("project-1");
+    expect(payload.project.name).toBe("Live project");
+    expect(payload.documents.totalCount).toBe(0);
     expect(prisma.dashboardSnapshot.findFirst).toHaveBeenCalled();
+    const stored = prisma.dashboardSnapshot.create.mock.calls[0][0].data.payloadJson;
+    expect(stored).toMatchObject({ evidenceVersion: 1, project: { name: "Live project" },
+      __lineage: { refs: [{ kind: "project", id: "project-1", hash: expect.any(String) }] } });
+    expect(stored).not.toHaveProperty("teamSummary");
+    expect(stored).not.toHaveProperty("missionControl");
+    expect(JSON.stringify(payload)).not.toContain("__lineage");
 
     await expect(service.getProjectDashboard("project-1", "client-1")).rejects.toMatchObject({
       statusCode: 403,
@@ -231,11 +377,12 @@ describe("DashboardService", () => {
       }
     };
     const prisma = {
-      user: {
+      organizationMembership: {
         findFirst: vi.fn().mockResolvedValueOnce(null)
       },
       project: {
-        findUnique: vi.fn().mockResolvedValue({ orgId: "org-1" })
+        findUnique: vi.fn().mockResolvedValue({ orgId: "org-1" }),
+        findUniqueOrThrow: vi.fn().mockResolvedValue(liveProjectFixture())
       },
       dashboardSnapshot: {
         findFirst: vi.fn().mockResolvedValue(freshSnapshot)
@@ -247,7 +394,7 @@ describe("DashboardService", () => {
     };
 
     const service = new DashboardService(
-      prisma,
+      withEvidenceStorage(prisma),
       projectService as any,
       { record: vi.fn() } as any,
       { increment: vi.fn(), observeDuration: vi.fn() } as any
@@ -279,6 +426,7 @@ describe("DashboardService", () => {
       payloadJson: data.payloadJson
     }));
     const prisma = {
+      artifactVersion: { findMany: vi.fn().mockResolvedValue([{ id: "brain-1", status: "accepted", payloadJson: { __lineage: { v: 1, refs: [] } } }]) },
       project: {
         findUnique: vi.fn().mockResolvedValue({ orgId: "org-1" }),
         findUniqueOrThrow: vi.fn().mockResolvedValue({
@@ -307,7 +455,7 @@ describe("DashboardService", () => {
               versions: [{ id: "ver-1", status: "processing", createdAt: new Date(), processedAt: null }]
             }
           ],
-          changeProposals: [{ id: "proposal-1", title: "Change", summary: "Pending", status: "needs_review", acceptedAt: null }],
+          changeProposals: [{ id: "proposal-1", title: "Change", sourceMessageCount: 0, links: [], summary: "Pending", status: "needs_review", acceptedAt: null }],
           decisions: [{ id: "decision-1", title: "Decision", status: "open", acceptedAt: null }],
           artifacts: [
             {
@@ -329,7 +477,7 @@ describe("DashboardService", () => {
     } as any;
 
     const service = new DashboardService(
-      prisma,
+      withEvidenceStorage(prisma),
       {
         ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager" }),
         ensureProjectManager: vi.fn().mockResolvedValue({ projectRole: "manager" })
@@ -439,7 +587,7 @@ describe("DashboardService", () => {
     };
 
     const service = new DashboardService(
-      prisma,
+      withEvidenceStorage(prisma),
       {
         ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager" }),
         ensureProjectManager: vi.fn().mockResolvedValue({ projectRole: "manager" })
@@ -455,9 +603,9 @@ describe("DashboardService", () => {
 
     const payload = await service.getProjectDashboard("project-1", "manager-1", { forceRefresh: true });
 
-    expect(projectResponsibilitiesService.buildProjectResponsibilitySummary).toHaveBeenCalledWith("project-1");
-    expect(projectContextService.buildContextSummary).toHaveBeenCalledWith("project-1");
-    expect(codingRequirementsService.buildEngineeringSummary).toHaveBeenCalledWith("project-1");
+    expect(projectResponsibilitiesService.buildProjectResponsibilitySummary).toHaveBeenCalledWith("project-1", "manager-1", expect.objectContaining({ project: prisma.project }));
+    expect(projectContextService.buildContextSummary).toHaveBeenCalledWith("project-1", "manager-1", expect.objectContaining({ project: prisma.project }));
+    expect(codingRequirementsService.buildEngineeringSummary).toHaveBeenCalledWith("project-1", "manager-1", expect.objectContaining({ project: prisma.project }));
     expect(payload.responsibilities).toEqual(responsibilities);
     expect(payload.manualContext).toEqual(manualContext);
     expect(payload.engineering).toEqual(engineering);
@@ -477,6 +625,7 @@ describe("DashboardService", () => {
       payloadJson: data.payloadJson
     }));
     const prisma = {
+      artifactVersion: { findMany: vi.fn().mockResolvedValue([{ id: "brain-1", status: "accepted", payloadJson: { __lineage: { v: 1, refs: [] } } }]) },
       project: {
         findUnique: vi.fn().mockResolvedValue({ orgId: "org-1" }),
         findUniqueOrThrow: vi.fn().mockResolvedValue({
@@ -497,11 +646,11 @@ describe("DashboardService", () => {
             }
           ],
           changeProposals: [
-            { id: "proposal-old", title: "Old accepted", summary: null, status: "accepted", acceptedAt: olderAccepted },
-            { id: "proposal-new", title: "New accepted", summary: null, status: "accepted", acceptedAt: newerAccepted }
+            { id: "proposal-old", title: "Old accepted", sourceMessageCount: 0, links: [], acceptedBy: "manager-1", summary: null, status: "accepted", acceptedAt: olderAccepted },
+            { id: "proposal-new", title: "New accepted", sourceMessageCount: 0, links: [], acceptedBy: "manager-1", summary: null, status: "accepted", acceptedAt: newerAccepted }
           ],
           decisions: [
-            { id: "decision-new", title: "New decision", status: "accepted", acceptedAt: newerAccepted }
+            { id: "decision-new", title: "New decision", status: "accepted", acceptedBy: "manager-1", acceptedAt: newerAccepted }
           ],
           artifacts: [
             {
@@ -523,7 +672,7 @@ describe("DashboardService", () => {
     } as any;
 
     const service = new DashboardService(
-      prisma,
+      withEvidenceStorage(prisma),
       {
         ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager" }),
         ensureProjectManager: vi.fn().mockResolvedValue({ projectRole: "manager" })
@@ -646,7 +795,7 @@ describe("DashboardService", () => {
     } as any;
 
     const service = new DashboardService(
-      prisma,
+      withEvidenceStorage(prisma),
       {
         ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager" }),
         ensureProjectManager: vi.fn().mockResolvedValue({ projectRole: "manager" })
@@ -742,7 +891,7 @@ describe("DashboardService", () => {
       })
     } as any;
     const service = new DashboardService(
-      prisma,
+      withEvidenceStorage(prisma),
       {
         ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager" }),
         ensureProjectManager: vi.fn().mockResolvedValue({ projectRole: "manager" })
@@ -804,17 +953,18 @@ describe("DashboardService", () => {
       organization: {
         findUniqueOrThrow: vi.fn().mockResolvedValue({ id: "org-1", name: "Acme", slug: "acme" })
       },
-      user: {
+      organizationMembership: {
         findFirst: vi.fn().mockResolvedValue({ id: "user-1" }),
         findMany: vi.fn().mockResolvedValue([])
       },
       project: {
+        findUnique: vi.fn().mockResolvedValue({ orgId: "org-1" }),
         findMany: vi.fn().mockResolvedValue([])
       }
     } as any;
 
     const service = new DashboardService(
-      prisma,
+      withProjectionReads(prisma),
       { ensureProjectAccess: vi.fn(), ensureProjectManager: vi.fn() } as any,
       { record: vi.fn() } as any,
       { increment: vi.fn(), observeDuration: vi.fn() } as any
@@ -828,6 +978,72 @@ describe("DashboardService", () => {
 
     expect(jobRunUpsert.mock.calls[0][0].update.status).toBe("running");
     expect(jobRunUpsert.mock.calls.at(-1)![0].update.status).toBe("completed");
+    expect(prisma.project.findMany).not.toHaveBeenCalled();
+    expect(prisma.dashboardSnapshot.create.mock.calls[0][0].data.payloadJson)
+      .toEqual({ scope: "general", kind: "refresh", version: 1 });
+
+    // The marker carries no counts, permissions or project list. Rebuild
+    // even when this refresh just completed.
+    prisma.dashboardSnapshot.findFirst.mockResolvedValue(await prisma.dashboardSnapshot.create.mock.results[0].value);
+    const response = await service.getGeneralDashboard({ orgId: "org-1", actorUserId: "user-1" });
+    expect(prisma.project.findMany).toHaveBeenCalledOnce();
+    expect(response.summary.activeProjectCount).toBe(0);
+  });
+
+  it("appends a content-free refresh receipt and still requires a live Mission Control projection", async () => {
+    const create = vi.fn(async ({data}) => ({id:"receipt", ...data}));
+    const prisma = {
+      project: {findUnique: vi.fn().mockResolvedValue({orgId:"org-1"}),
+        findUniqueOrThrow: vi.fn().mockResolvedValue({id:"p",orgId:"org-1",name:"Private name"})},
+      jobRun: {upsert: vi.fn()},
+      dashboardSnapshot: {create, findFirst: vi.fn(), update: vi.fn()},
+    };
+    const service = new DashboardService(prisma as any, {} as any, {} as any,
+      {increment: vi.fn(),observeDuration: vi.fn()} as any);
+    const project = vi.spyOn(service as any, "buildMissionControlPayload")
+      .mockRejectedValue(new Error("Unexpected background disclosure"));
+    const run = () => service.refreshSnapshotJob({orgId:"org-1",projectId:"p",scope:"mission_control"});
+    await run();
+    const snapshot = await create.mock.results[0].value;
+    expect(snapshot).toEqual({id:"receipt",orgId:"org-1",projectId:"p",scope:"mission_control",
+      computedAt: expect.any(Date),payloadJson:{scope:"mission_control",kind:"refresh",version:1}});
+    prisma.dashboardSnapshot.findFirst.mockResolvedValue(snapshot);
+    expect(await (service as any).getMissionControlFromProjectSnapshot("p")).toBeNull();
+    await run();
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(prisma.dashboardSnapshot.update).not.toHaveBeenCalled();
+    expect(project).not.toHaveBeenCalled();
+  });
+
+  it.each(["ok", "presentation", "evidence"])("awaits both background projections before job completion (%s)", async failure => {
+    const order: string[] = [];
+    const prisma = {
+      jobRun: { upsert: vi.fn(async ({ update }) => { order.push(update.status); }) },
+      project: { findUnique: vi.fn().mockResolvedValue({ orgId: "org-1" }) }
+    } as any;
+    const service = new DashboardService(prisma, {} as any, {} as any,
+      { increment: vi.fn(), observeDuration: vi.fn() } as any);
+    const full = vi.spyOn(service as any, "buildProjectDashboardPayload").mockRejectedValue(new Error("full projection"));
+    const compact = vi.spyOn(service as any, "buildAndPersistMissionControlSnapshot").mockImplementation(async () => {
+      await Promise.resolve();
+      order.push("presentation");
+      if (failure === "presentation") throw new Error("presentation failure");
+    });
+    const evidence = vi.spyOn(dashboardEvidence, "createProjectEvidenceSnapshot").mockImplementation(async () => {
+      order.push("evidence");
+      if (failure === "evidence") throw new Error("evidence failure");
+      return { id: "db-snapshot", computedAt: new Date() };
+    });
+    try {
+      const run = service.refreshSnapshotJob({ orgId: "org-1", projectId: "p", scope: "project" });
+      if (failure === "ok") await expect(run).resolves.toMatchObject({ snapshot: { id: "db-snapshot" } });
+      else await expect(run).rejects.toThrow(failure + " failure");
+      expect(full).not.toHaveBeenCalled();
+      expect(compact).toHaveBeenCalledWith("p", "org-1");
+      expect(order).toEqual(["running", "presentation", ...(failure === "presentation" ? [] : ["evidence"]),
+        failure === "ok" ? "completed" : "failed"]);
+      if (failure !== "presentation") expect(evidence).toHaveBeenCalledWith(prisma, "p", "org-1");
+    } finally { evidence.mockRestore(); }
   });
 
   it("rejects project dashboard refresh jobs whose orgId does not own the project", async () => {
@@ -880,17 +1096,18 @@ describe("DashboardService", () => {
           slug: "acme"
         })
       },
-      user: {
+      organizationMembership: {
         findFirst: vi.fn().mockResolvedValue({ id: "user-1" }),
         findMany: vi.fn().mockResolvedValue([])
       },
       project: {
+        findUnique: vi.fn().mockResolvedValue({ orgId: "org-1" }),
         findMany: vi.fn().mockResolvedValue([])
       }
     } as any;
 
     const service = new DashboardService(
-      prisma,
+      withProjectionReads(prisma),
       { ensureProjectAccess: vi.fn(), ensureProjectManager: vi.fn() } as any,
       { record: vi.fn() } as any,
       { increment: vi.fn(), observeDuration: vi.fn() } as any
@@ -904,12 +1121,13 @@ describe("DashboardService", () => {
 
     expect(prisma.project.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { orgId: "org-1", status: "active" }
+        where: { orgId: "org-1", status: "active",
+          members: { some: { userId: "user-1", isActive: true, projectRole: { not: "client" } } } }
       })
     );
   });
 
-  it("falls back to the latest stale snapshot when rebuild fails", async () => {
+  it("never replays stale project counts after a failed general dashboard rebuild", async () => {
     const stalePayload = {
       scope: "general",
       organization: { id: "org-1", name: "Acme", slug: "acme" },
@@ -940,7 +1158,7 @@ describe("DashboardService", () => {
       dashboardSnapshot: {
         findFirst: vi.fn().mockResolvedValue(staleSnapshot)
       },
-      user: {
+      organizationMembership: {
         findFirst: vi.fn().mockResolvedValue({ id: "user-1" })
       },
       organization: {
@@ -949,21 +1167,18 @@ describe("DashboardService", () => {
     } as any;
 
     const service = new DashboardService(
-      prisma,
+      withProjectionReads(prisma),
       { ensureProjectAccess: vi.fn(), ensureProjectManager: vi.fn() } as any,
       { record: vi.fn() } as any,
       telemetry as any
     );
 
-    const payload = await service.getGeneralDashboard({
+    const payload = service.getGeneralDashboard({
       orgId: "org-1",
       actorUserId: "user-1"
     });
 
-    expect(payload).toEqual(stalePayload);
-    expect(telemetry.increment).toHaveBeenCalledWith("orchestra_dashboard_snapshot_fallback_total", {
-      scope: "general"
-    });
+    await expect(payload).rejects.toMatchObject({ statusCode: 503, code: "dashboard_snapshot_unavailable" });
   });
 
   it("propagates null allocation to unknown workload when any project has missing allocationPercent", async () => {
@@ -981,13 +1196,14 @@ describe("DashboardService", () => {
       organization: {
         findUniqueOrThrow: vi.fn().mockResolvedValue({ id: "org-1", name: "Acme", slug: "acme" })
       },
-      user: {
+      organizationMembership: {
         findFirst: vi.fn().mockResolvedValue({ id: "user-1" }),
         findMany: vi.fn().mockResolvedValue([
           { id: "user-1", displayName: "Dev A", workspaceRoleDefault: "dev" }
         ])
       },
       project: {
+        findUnique: vi.fn().mockResolvedValue({ orgId: "org-1" }),
         findMany: vi.fn().mockResolvedValue([
           {
             id: "project-1",
@@ -1040,7 +1256,7 @@ describe("DashboardService", () => {
     } as any;
 
     const service = new DashboardService(
-      prisma,
+      withProjectionReads(prisma),
       { ensureProjectAccess: vi.fn(), ensureProjectManager: vi.fn() } as any,
       { record: vi.fn() } as any,
       { increment: vi.fn(), observeDuration: vi.fn() } as any
@@ -1074,13 +1290,14 @@ describe("DashboardService", () => {
       organization: {
         findUniqueOrThrow: vi.fn().mockResolvedValue({ id: "org-1", name: "Acme", slug: "acme" })
       },
-      user: {
+      organizationMembership: {
         findFirst: vi.fn().mockResolvedValue({ id: "user-1" }),
         findMany: vi.fn().mockResolvedValue([
           { id: "user-1", displayName: "Manager", workspaceRoleDefault: "manager" }
         ])
       },
       project: {
+        findUnique: vi.fn().mockResolvedValue({ orgId: "org-1" }),
         findMany: vi.fn().mockResolvedValue([
           {
             id: "project-1",
@@ -1119,7 +1336,7 @@ describe("DashboardService", () => {
     } as any;
 
     const service = new DashboardService(
-      prisma,
+      withProjectionReads(prisma),
       { ensureProjectAccess: vi.fn(), ensureProjectManager: vi.fn() } as any,
       { record: vi.fn() } as any,
       { increment: vi.fn(), observeDuration: vi.fn() } as any
@@ -1138,7 +1355,24 @@ describe("DashboardService", () => {
       computedAt: new Date("2026-04-21T00:00:00.000Z"),
       payloadJson: data.payloadJson
     }));
+    const threads = ["slack", "slack", "clickup"].map((provider, i) =>
+      ({ id: "thread-" + i, subject: "Issue", connectorId: "connector-" + i, provider }));
     const prisma = {
+      specChangeProposal: { findMany: vi.fn().mockResolvedValue([{ id: "proposal-1", sourceMessageCount: 0, links: [] }]) },
+      communicationThread: { findMany: vi.fn().mockResolvedValue(threads) },
+      communicationMessage: { findMany: vi.fn().mockResolvedValue(threads.map(thread => ({
+        id: "msg-" + thread.id, provider: thread.provider, connectorId: thread.connectorId, projectId: "project-1",
+        bodyHash: "body-1", isDeletedByProvider: false, thread: { ...thread, projectId: "project-1" },
+        connector: { provider: thread.provider, projectId: "project-1", status: "connected" }
+      }))) },
+      messageInsight: { findMany: vi.fn().mockResolvedValue(threads.map((thread, index) => ({
+        id: "insight-" + (index + 1), threadId: thread.id, connectorId: thread.connectorId,
+        thread: { ...thread, projectId: "project-1" }, provider: thread.provider, messageId: "msg-" + thread.id, bodyHash: "body-1",
+        evidenceJson: { __lineage: { v: 1, refs: [
+          { kind: "message", id: "msg-" + thread.id, hash: "body-1" },
+          { kind: "thread_subject", id: thread.id, hash: lineageDigest(thread) }
+        ] } }
+      }))) },
       project: {
         findUnique: vi.fn().mockResolvedValue({ orgId: "org-1" }),
         findUniqueOrThrow: vi.fn().mockResolvedValue({
@@ -1188,7 +1422,7 @@ describe("DashboardService", () => {
     } as any;
 
     const service = new DashboardService(
-      prisma,
+      withEvidenceStorage(prisma),
       {
         ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager" }),
         ensureProjectManager: vi.fn().mockResolvedValue({ projectRole: "manager" })
@@ -1232,7 +1466,7 @@ describe("DashboardService", () => {
     );
     expect(JSON.stringify(payload.communication)).not.toContain("dashboard.secret.token");
     expect(JSON.stringify(payload.communication)).not.toContain("ClickUp token secret");
-    expect(payload.communication.connectorStatuses[0]?.lastError).toBe("Bearer [redacted] failed");
+    expect(payload.communication.connectorStatuses[0]?.lastError).toBe("Check the connection and try again.");
   });
 
   it("excludes failed processed versions from document latestProcessedAt", async () => {
@@ -1283,7 +1517,7 @@ describe("DashboardService", () => {
     } as any;
 
     const service = new DashboardService(
-      prisma,
+      withEvidenceStorage(prisma),
       {
         ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager" }),
         ensureProjectManager: vi.fn().mockResolvedValue({ projectRole: "manager" })
@@ -1303,7 +1537,7 @@ describe("DashboardService", () => {
       dashboardSnapshot: {
         findFirst: vi.fn().mockResolvedValue(null)
       },
-      user: {
+      organizationMembership: {
         findFirst: vi.fn().mockResolvedValue({ id: "manager-1" })
       },
       organization: {
@@ -1312,7 +1546,7 @@ describe("DashboardService", () => {
     } as any;
 
     const service = new DashboardService(
-      prisma,
+      withProjectionReads(prisma),
       { ensureProjectAccess: vi.fn(), ensureProjectManager: vi.fn() } as any,
       { record: vi.fn() } as any,
       { increment: vi.fn(), observeDuration: vi.fn() } as any
@@ -1332,6 +1566,22 @@ describe("DashboardService", () => {
       computedAt: new Date("2026-05-24T00:00:00.000Z"),
       payloadJson: data.payloadJson
     }));
+    const route = {
+            id: "evidence-route-real",
+            provider: "orchestra", sourceType: "route_registry",
+            sourceSubType: "route real",
+            routeMethod: "GET",
+            routePath: "/v1/projects/:projectId/dashboard",
+            filePath: "src/modules/dashboard/routes.ts",
+            title: "Dashboard route is wired",
+            summary: "real route",
+            confidence: "high",
+            occurredAt: new Date(),
+            updatedAt: new Date(),
+            citationJson: { type: "engineering_evidence", id: "evidence-route-real" },
+            openTargetJson: { targetType: "file", targetRef: { path: "src/modules/dashboard/routes.ts" } }
+          };
+    const metadataJson = { __lineage: { v: 1, refs: [{ kind: "engineering_evidence", id: route.id, hash: lineageDigest(route) }] } };
     const prisma = {
       project: {
         findUnique: vi.fn().mockResolvedValue({ orgId: "org-1" }),
@@ -1346,32 +1596,14 @@ describe("DashboardService", () => {
           members: [],
           documents: [],
           changeProposals: [],
-          decisions: [{ id: "decision-1", title: "Use readiness dashboard", status: "accepted", acceptedAt: new Date() }],
+          decisions: [{ id: "decision-1", title: "Use readiness dashboard", status: "accepted", acceptedBy: "manager-1", acceptedAt: new Date() }],
           artifacts: [],
           communicationConnectors: [],
           messageInsights: []
         })
       },
       dashboardSnapshot: { findFirst: vi.fn().mockResolvedValue(null), create: snapshotCreate, update: vi.fn() },
-      engineeringEvidenceItem: {
-        findMany: vi.fn().mockResolvedValue([
-          {
-            id: "evidence-route-real",
-            sourceType: "github",
-            sourceSubType: "route real",
-            routeMethod: "GET",
-            routePath: "/v1/projects/:projectId/dashboard",
-            filePath: "src/modules/dashboard/routes.ts",
-            title: "Dashboard route is wired",
-            summary: "real route",
-            confidence: "high",
-            occurredAt: new Date(),
-            updatedAt: new Date(),
-            citationJson: { type: "engineering_evidence", id: "evidence-route-real" },
-            openTargetJson: { targetType: "file", targetRef: { path: "src/modules/dashboard/routes.ts" } }
-          }
-        ])
-      },
+      engineeringEvidenceItem: { findMany: vi.fn().mockResolvedValue([route]) },
       engineeringEvidenceManualEntry: { findMany: vi.fn().mockResolvedValue([]) },
       fdeReadinessFinding: {
         findMany: vi.fn().mockResolvedValue([
@@ -1388,7 +1620,7 @@ describe("DashboardService", () => {
             whyItMatters: "Concurrent edits can conflict.",
             suggestedAction: "Inspect both PRs before editing.",
             sourceDomainsJson: ["github"],
-            evidenceIdsJson: ["evidence-route-real"],
+            metadataJson, evidenceIdsJson: ["evidence-route-real"],
             affectedJson: { files: ["src/modules/dashboard/service.ts"] },
             actorsJson: [],
             citationsJson: [{ type: "fde_readiness_finding", id: "conflict-1" }],
@@ -1410,7 +1642,7 @@ describe("DashboardService", () => {
             whyItMatters: "Blocking conflict exists.",
             suggestedAction: "Resolve conflict first.",
             sourceDomainsJson: ["github"],
-            evidenceIdsJson: ["evidence-route-real"],
+            metadataJson, evidenceIdsJson: ["evidence-route-real"],
             affectedJson: { files: ["src/modules/dashboard/service.ts"] },
             actorsJson: [],
             citationsJson: [{ type: "fde_readiness_finding", id: "safe-1" }],
@@ -1425,7 +1657,7 @@ describe("DashboardService", () => {
       fdeDecisionEngineeringLink: { findMany: vi.fn().mockResolvedValue([]) }
     } as any;
     const service = new DashboardService(
-      prisma,
+      withEvidenceStorage(prisma),
       {
         ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager" }),
         ensureProjectManager: vi.fn().mockResolvedValue({ projectRole: "manager" })
@@ -1444,9 +1676,21 @@ describe("DashboardService", () => {
     expect(payload.operationalSummary).toMatchObject({ documents: payload.documents, decisions: payload.decisions });
     expect((payload.conflictRadar.items as any[])[0]).toMatchObject({ summary: "Two open PRs edit dashboard service" });
     expect(JSON.stringify(payload)).toContain("no GitHub writes");
+
+    route.summary = "Edited after this finding was published";
+    const withheld = await service.getProjectDashboard("project-1", "manager-1", { forceRefresh: true });
+    expect(withheld.readinessSummary.blockingConflicts).toMatchObject({ value: 1, status: "red" });
+    expect(withheld.conflictRadar.items).toHaveLength(0);
+    expect(withheld.conflictRadar.counts).toMatchObject({ blocking: 1 });
+    expect(JSON.stringify(withheld)).not.toContain("Two open PRs edit dashboard service");
   });
 
   it("excludes MVP-hidden provider details from stored readiness dashboard rows", async () => {
+    const route = {
+        id: "route-proof", provider: "orchestra", sourceType: "route_registry", sourceSubType: "route real",
+        routePath: "/auth", title: "Authentication", summary: "Connected route", updatedAt: new Date()
+      };
+    const metadataJson = { __lineage: { v: 1, refs: [{ kind: "engineering_evidence", id: route.id, hash: lineageDigest(route) }] } };
     const prisma = {
       project: {
         findUnique: vi.fn().mockResolvedValue({ orgId: "org-1" }),
@@ -1468,7 +1712,7 @@ describe("DashboardService", () => {
         })
       },
       dashboardSnapshot: { findFirst: vi.fn().mockResolvedValue(null), create: vi.fn(async ({ data }) => ({ id: "snap-fde-mvp", computedAt: new Date(), payloadJson: data.payloadJson })), update: vi.fn() },
-      engineeringEvidenceItem: { findMany: vi.fn().mockResolvedValue([]) },
+      engineeringEvidenceItem: { findMany: vi.fn().mockResolvedValue([route]) },
       engineeringEvidenceManualEntry: { findMany: vi.fn().mockResolvedValue([]) },
       fdeReadinessFinding: {
         findMany: vi.fn().mockResolvedValue([
@@ -1485,7 +1729,7 @@ describe("DashboardService", () => {
             whyItMatters: "Gmail and Microsoft Teams evidence mention the same file.",
             suggestedAction: "Check the Slack thread before editing.",
             sourceDomainsJson: ["slack"],
-            evidenceIdsJson: [],
+            metadataJson, evidenceIdsJson: ["route-proof"],
             affectedJson: { files: ["src/modules/dashboard/service.ts"] },
             actorsJson: [],
             citationsJson: [{ provider: "slack", title: "Slack thread client-payment-change", sourceType: "communication" }],
@@ -1500,7 +1744,7 @@ describe("DashboardService", () => {
       fdeDecisionEngineeringLink: { findMany: vi.fn().mockResolvedValue([]) }
     } as any;
     const service = new DashboardService(
-      prisma,
+      withEvidenceStorage(prisma),
       {
         ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager" }),
         ensureProjectManager: vi.fn().mockResolvedValue({ projectRole: "manager" })
@@ -1525,7 +1769,7 @@ describe("DashboardService", () => {
     expect(JSON.stringify(payload)).toContain("Some communication providers are disabled in MVP mode");
 
     const slackEnabledService = new DashboardService(
-      prisma,
+      withEvidenceStorage(prisma),
       {
         ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager" }),
         ensureProjectManager: vi.fn().mockResolvedValue({ projectRole: "manager" })
@@ -1557,7 +1801,7 @@ describe("DashboardService", () => {
     } as any;
     const audit = { record: vi.fn() };
     const service = new DashboardService(
-      prisma,
+      withEvidenceStorage(prisma),
       { ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager" }) } as any,
       audit as any,
       { increment: vi.fn(), observeDuration: vi.fn() } as any,
@@ -1583,6 +1827,7 @@ describe("DashboardService", () => {
       "manager-1",
       expect.objectContaining({
         visibility: "internal",
+        seedReference: expect.objectContaining({ type: "dashboard", id: "evidence-1" }),
         targetAgent: { name: "Codex", kind: "codex" },
         includeEvidenceDomains: expect.arrayContaining(["dashboard", "fde_readiness", "product_brain", "live_doc"])
       })
@@ -1604,11 +1849,14 @@ describe("DashboardService", () => {
       project: {
         findUniqueOrThrow: vi.fn().mockResolvedValue({ id: "project-1", orgId: "org-1", name: "Apollo" })
       },
+      $queryRaw: vi.fn(async (query: TemplateStringsArray, id: string) =>
+        query.join("").includes("dashboard snapshot") ? [{ snapshot: "1:2:" }] :
+        query.join("").includes("dashboard delivery") ? [{ id, snapshot: "1:2:" }] : [
+        { id: "member-1", userId: "user-1", projectRole: "manager", canApproveTruthChanges: true },
+        { id: "member-2", userId: "user-2", projectRole: "dev", canApproveTruthChanges: false }
+      ]),
       projectMember: {
-        count: vi
-          .fn()
-          .mockResolvedValueOnce(2)
-          .mockResolvedValueOnce(3),
+        findFirst: vi.fn(async () => ({ projectRole: "manager", project: { orgId: "org-1" } })),
         findMany: vi.fn().mockResolvedValue([
           {
             id: "member-1",
@@ -1629,6 +1877,16 @@ describe("DashboardService", () => {
             roleInProject: "Backend",
             joinedAt: new Date("2026-05-02T00:00:00.000Z"),
             user: { displayName: "Dev Raj", email: "dev@example.com" }
+          },
+          {
+            id: "member-3",
+            userId: "withdrawn",
+            projectRole: "manager",
+            isActive: true,
+            canApproveTruthChanges: true,
+            roleInProject: "Lead",
+            joinedAt: now,
+            user: { displayName: "Former manager", email: "former@example.invalid" }
           }
         ])
       },
@@ -1636,23 +1894,24 @@ describe("DashboardService", () => {
         count: vi.fn().mockResolvedValue(1),
         findMany: vi.fn().mockResolvedValue([
           {
-            id: "msg-1",
+            id: "msg-1", projectId: "project-1", isDeletedByProvider: false,
             threadId: "thread-1",
             connectorId: "connector-1",
             senderLabel: "Maya",
             bodyText: "Manager approved the tighter onboarding scope.",
             sentAt: new Date("2026-05-30T09:00:00.000Z"),
             providerPermalink: "https://slack.example/archives/C1/p1",
-            thread: { subject: "#product", threadUrl: "https://slack.example/thread" },
-            connector: { accountLabel: "Orchestra Slack" }
+            provider: "slack", bodyHash: "message-hash",
+            thread: { projectId: "project-1", provider: "slack", connectorId: "connector-1", subject: "#product", threadUrl: "https://slack.example/thread" },
+            connector: { projectId: "project-1", status: "connected", provider: "slack", accountLabel: "Orchestra Slack" }
           }
         ])
       },
       communicationConnector: {
-        count: vi.fn().mockResolvedValue(1)
+        findMany: vi.fn().mockResolvedValue([{ status: "connected" }])
       },
       gitHubRepositoryProjectLink: {
-        findFirst: vi.fn().mockRejectedValue(new Error("connection pool exhausted"))
+        findMany: vi.fn().mockRejectedValue(new Error("connection pool exhausted"))
       },
       gitHubEngineeringEvidence: {
         count: vi.fn().mockResolvedValue(0),
@@ -1669,6 +1928,8 @@ describe("DashboardService", () => {
             updatedAt: new Date("2026-05-30T08:30:00.000Z"),
             acceptedAt: null,
             accepter: null,
+            sourceMessageCount: 1,
+            lineageJson: { __lineage: { v: 1, refs: [{ kind: "message", id: "msg-1", hash: "message-hash" }] } },
             links: [{ linkType: "message", linkRefId: "msg-1" }]
           }
         ])
@@ -1730,8 +1991,8 @@ describe("DashboardService", () => {
     } as any;
 
     const service = new DashboardService(
-      prisma,
-      { ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager" }) } as any,
+      withDelivery(prisma),
+      { ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager", project: { orgId: "org-1" } }) } as any,
       { record: vi.fn() } as any,
       { increment: vi.fn(), observeDuration: vi.fn() } as any
     );
@@ -1745,10 +2006,14 @@ describe("DashboardService", () => {
     });
     expect(payload.stats.find((stat) => stat.id === "open-prs")).toMatchObject({
       numericValue: null,
-      state: "not_connected",
+      state: "unavailable",
       source: "github"
     });
-    expect(payload.teamSummary).toMatchObject({ totalActive: 2, managers: 1, devs: 1, approvers: 1 });
+    expect(payload.teamSummary).toMatchObject({ totalActive: 2, managers: 1, devs: 1, approvers: 1, inactive: 1 });
+    expect(payload.stats.find(stat => stat.id === "active-now")?.value).toBe("2 / 3");
+    expect(payload.team.find(m => m.userId === "withdrawn")).toMatchObject({
+      role: "manager", isActive: false, canApproveTruthChanges: false
+    });
     expect(payload.slackMessages[0]).toMatchObject({
       id: "msg-1",
       channelName: "product",
@@ -1767,19 +2032,173 @@ describe("DashboardService", () => {
     }));
     expect(payload.subscriptions[0]).toMatchObject({ name: "Supabase Pro", amountCents: 2500, billingCadence: "/mo", vendorUrl: "https://supabase.com/dashboard/project/example" });
     expect(payload.subscriptionSummary).toMatchObject({ monthlyTotalCents: 2500, activeCount: 1 });
-    expect(payload.githubPreview).toMatchObject({ state: "not_connected", commits: [] });
+    expect(payload.githubPreview).toMatchObject({ state: "degraded", commits: [], openPrs: null, commitsThisWeek: null });
+    expect(payload.featureStates.github).toBe("error");
+    expect(payload.stats.find(stat => stat.id === "commits-this-week")).toMatchObject({
+      label: "Commits in the last 7 days", numericValue: null, state: "unavailable"
+    });
+    expect(JSON.stringify(payload)).not.toContain("connection pool exhausted");
     expect(JSON.stringify(payload)).not.toContain("fake");
+    expect(payload.stats.find(stat => stat.id === "slack-today")?.label).toContain("UTC");
 
+    prisma.communicationConnector.findMany.mockResolvedValue([{ status: "error" }, { status: "connected" }]);
+    prisma.communicationMessage.findMany.mockResolvedValue([]);
+    const unavailable = await service.getMissionControl("project-1", "user-1", { limit: 4, timezone: "Australia/Sydney" });
+    expect(unavailable.featureStates.slack).toBe("error");
+    expect(unavailable.stats.find(stat => stat.id === "slack-today")).toMatchObject({
+      numericValue: null, state: "unavailable", label: "Slack today (Australia/Sydney)"
+    });
+    expect(unavailable.slackMessages).toEqual([]);
+    expect(unavailable.recentChanges).toEqual([]);
+    expect(JSON.stringify(unavailable)).not.toContain("Manager confirmed smaller v1 onboarding flow.");
+    const connector = { projectId: "project-1", provider: "slack", status: "connected", credentialsRef: null,
+      configJson: { desktop: true, channelIds: ["CURRENT", "KEPT"], desktopActiveChannels: ["CURRENT"] },
+      providerCursorJson: { desktopRetained: false } };
+    prisma.communicationConnector.findMany.mockResolvedValue([connector]);
+    const messages = ["CURRENT", "KEPT"].map(channel => ({
+      id: "message-" + channel, providerMessageId: channel + ":1", connectorId: "connector-1", projectId: "project-1",
+      threadId: "thread-1", isDeletedByProvider: false, provider: "slack", senderLabel: "Maya", sentAt: now,
+      bodyText: channel, connector, thread: { projectId: "project-1", provider: "slack", connectorId: "connector-1", subject: "#test" }
+    }));
+    prisma.communicationMessage.findMany.mockImplementation(async ({ where }: any) =>
+      where.provider === "slack" ? messages : []);
+    const mixed = await service.getMissionControl("project-1", "user-1");
+    expect(mixed.slackMessages.map(item => item.preview)).toEqual(["CURRENT"]);
+    expect(mixed.stats.find(stat => stat.id === "slack-today")).toMatchObject({ numericValue: 1, state: "ready" });
+
+    connector.status = "revoked";
+    connector.configJson.desktopActiveChannels = [];
+    connector.providerCursorJson.desktopRetained = true;
+    prisma.gitHubRepositoryProjectLink.findMany.mockResolvedValue([githubLink("saved", true)]);
+    const retained = await service.getMissionControl("project-1", "user-1");
+    expect(retained.featureStates).toMatchObject({ slack: "retained", github: "retained" });
+    expect(retained.slackMessages).toEqual([]);
+    expect(retained.gitCommits).toEqual([]);
+    for (const stat of retained.stats.filter(item => item.source === "slack" || item.source === "github")) {
+      expect(stat).toMatchObject({ numericValue: null, state: "unavailable", value: "—" });
+    }
+    expect(prisma.gitHubEngineeringEvidence.count).not.toHaveBeenCalled();
     vi.useRealTimers();
   });
 
+  it("scopes GitHub previews to all currently linked repositories and a bounded seven-day window", async () => {
+    const first = githubLink("first"), second = githubLink("second"), saved = githubLink("saved", true);
+    second.lastSyncedAt = new Date("2026-05-28T10:00:00Z");
+    const links = vi.fn(async () => [first, saved, second]);
+    const records = [first, saved, second].map(row => ({
+      id: "commit-" + row.id, sha: "sha-" + row.id, occurredAt: new Date(), createdAt: new Date(), title: row.id,
+      repositoryLinkId: row.id, repositoryOwner: row.repository.owner, repositoryName: row.repository.name,
+      orgId: row.orgId, installationId: row.installationId, repositoryId: row.repositoryId
+    }));
+    type GithubScope = { OR: Array<{ orgId: string; repositoryLinkId: string; installationId: string; repositoryId: string }> };
+    function matching(where: GithubScope) {
+      return records.filter(row => where.OR.some(scope => scope.orgId === row.orgId && scope.repositoryLinkId === row.repositoryLinkId &&
+        scope.repositoryId === row.repositoryId && scope.installationId === row.installationId));
+    }
+    const count = vi.fn(async ({ where }: { where: GithubScope }) => matching(where).length);
+    const commits = vi.fn(async ({ where }: { where: GithubScope }) => matching(where));
+    const db = { gitHubRepositoryProjectLink: { findMany: links }, gitHubEngineeringEvidence: { count, findMany: commits } };
+    const service = new DashboardService(withDelivery(db), {
+      ensureProjectAccess: async () => ({ projectRole: "manager", project: { orgId: "org-1" } })
+    } as never, {} as never, {} as never);
+    const preview = () => service.getGithubPreview("p", "viewer");
+    const multi = await preview();
+    expect(multi).toMatchObject({ state: "ready", repositoryCount: 2, repositoryLabel: null,
+      recentCommitWindowDays: 7, openPrs: 2, commitsThisWeek: 2, lastSyncedAt: second.lastSyncedAt.toISOString() });
+    expect(multi.commits.map(row => row.branch)).toEqual(["main-first", "main-second"]);
+    expect(JSON.stringify(multi)).not.toMatch(/saved|syncCursor|desktop/);
+    expect(links).toHaveBeenCalledWith(expect.objectContaining({ where: {
+      projectId: "p", archivedAt: null, status: "active", installation: { status: "active", archivedAt: null, suspendedAt: null },
+      repository: { status: "active", archivedAt: null }
+    } }));
+    const cutoff = (count.mock.calls[1][0].where as GithubScope & { occurredAt: { gte: Date; lte: Date } }).occurredAt;
+    expect(cutoff.lte.getTime() - cutoff.gte.getTime()).toBe(7 * 86_400_000);
+    expect(commits).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({
+      projectId: "p", evidenceStatus: "active", evidenceType: "github_commit", OR: count.mock.calls[1][0].where.OR
+    }) }));
+    links.mockResolvedValue([saved, first]);
+    expect(await preview()).toMatchObject({ state: "ready", repositoryLabel: "org/first", repositoryCount: 1, commitsThisWeek: 1 });
+    first.syncRuns = [{ status: "failed" }];
+    expect(await preview()).toMatchObject({ state: "degraded", openPrs: null, commits: [], repositoryLabel: null });
+    first.syncRuns = [];
+    first.repository.installationId = "other";
+    expect(await preview()).toMatchObject({ state: "degraded", commitsThisWeek: null });
+    links.mockResolvedValue([saved]);
+    expect(await preview()).toMatchObject({ state: "retained", repositoryLabel: null, repositoryCount: 0, commits: [] });
+    links.mockResolvedValue([]);
+    expect(await preview()).toMatchObject({ state: "not_connected", commitsThisWeek: null });
+    expect(count).toHaveBeenCalledTimes(4);
+    expect(commits).toHaveBeenCalledTimes(2);
+  });
+
+  it("counts only active selected Drive files and never replays a removed root", async () => {
+    const connection = { id: "drive", status: "connected", projectId: "p", googleAccountEmail: "owner@example.test",
+      provider: "google_drive", credentialRef: "private-address" };
+    const files = ["selected", "withdrawn", "unselected"].map(id => ({
+      id, connection, connectionId: "drive", driveFileId: id, name: id + ".md", trashed: false,
+      documentId: id, documentVersionId: id, documentVersion: { documentId: id, sourceLabel: "google_drive" },
+      indexStatus: "indexed", metadataJson: { desktopWithdrawn: id === "withdrawn" }
+    }));
+    const selected = ["selected", "withdrawn"].map(id => ({ id, connectionId: "drive", googleFileId: id, rootType: "selected_file" }));
+    let sync: { id: string; status: string; filesFailed: number; finishedAt: Date } | null = null;
+    const db = {
+      projectMember: { findFirst: async () => ({ projectRole: "manager", project: { orgId: "o" } }) },
+      projectDriveConnection: { findFirst: vi.fn(async () => connection as typeof connection | null) },
+      projectDriveFile: { findMany: async () => files },
+      projectDriveSyncRun: { findFirst: async () => sync, findMany: async () => sync ? [sync] : [] },
+      projectDriveSyncRoot: { findMany: async () => selected },
+      documentVersion: { findMany: async () => files.map(file => ({
+        id: file.id, sourceLabel: "google_drive", document: { currentVersionId: file.id }
+      })) }
+    };
+    const service = new DashboardService(withDelivery(db), {
+      ensureProjectAccess: async () => ({ projectRole: "manager", project: { orgId: "org-1" } })
+    } as never, {} as never, {} as never);
+    const first = await service.getGoogleDrivePreview("p", "viewer");
+    expect(first).toMatchObject({ state: "ready", indexedFileCount: 1 });
+    expect(first.recentFiles.map(file => file.name)).toEqual(["selected.md"]);
+    expect(JSON.stringify(first)).not.toContain("private-address");
+    for (const status of ["failed", "partial", "completed"]) {
+      sync = { id: "latest", status, filesFailed: status === "completed" ? 1 : 0, finishedAt: new Date() };
+      const result = await service.getGoogleDrivePreview("p", "viewer");
+      expect(result).toMatchObject({ state: "degraded", indexedFileCount: 1, lastError: "Google Drive needs attention." });
+      if (status !== "completed") expect(result.lastSyncedAt).toBeNull();
+    }
+    sync = null;
+    files[2].indexStatus = "failed";
+    selected.push({ id: "unselected", connectionId: "drive", rootType: "selected_file", googleFileId: "unselected" });
+    expect(await service.getGoogleDrivePreview("p", "viewer")).toMatchObject({
+      state: "degraded", indexedFileCount: 1, failedFileCount: 1
+    });
+    selected.length = 0;
+    const second = await service.getGoogleDrivePreview("p", "viewer");
+    expect(second).toMatchObject({ indexedFileCount: 0, recentFiles: [], state: "empty" });
+    connection.status = "needs_reauth";
+    expect(await service.getGoogleDrivePreview("p", "viewer")).toMatchObject({ state: "degraded", accountLabel: null });
+    db.projectDriveConnection.findFirst.mockResolvedValueOnce(null).mockResolvedValueOnce(connection);
+    expect(await service.getGoogleDrivePreview("p", "viewer")).toMatchObject({
+      state: "retained", accountLabel: null, lastSyncedAt: null, indexedFileCount: 0, recentFiles: []
+    });
+    expect(db.projectDriveConnection.findFirst).toHaveBeenLastCalledWith({
+      where: { projectId: "p", provider: "google_drive", status: "disconnected", accessMode: "selected_files", credentialRef: null,
+        AND: [{ metadataJson: { path: ["desktop"], equals: true } }, { metadataJson: { path: ["desktopRetained"], equals: true } }] },
+      select: { id: true }
+    });
+    db.projectDriveConnection.findFirst.mockResolvedValue(null);
+    expect(await service.getGoogleDrivePreview("p", "viewer")).toMatchObject({ state: "not_connected" });
+    db.projectDriveConnection.findFirst.mockRejectedValue(new Error("connection secret"));
+    expect(await service.getGoogleDrivePreview("p", "viewer")).toMatchObject({
+      state: "degraded", lastError: "Google Drive needs attention.", recentFiles: []
+    });
+  });
+
   it("serves shared Mission Control from a snapshot and reads only the viewer’s private history", async () => {
-    const snapshotMissionControl = missionControlFixture();
+    const snapshotMissionControl = missionControlFixture({ stats: [], teamSummary: { totalActive: 0, managers: 0, devs: 0, clients: 0, inactive: 0, approvers: 0 } });
     const prisma = {
       dashboardSnapshot: {
         findFirst: vi.fn().mockResolvedValue({
           computedAt: new Date(),
-          payloadJson: { missionControl: snapshotMissionControl }
+          payloadJson: snapshotMissionControl
         })
       },
       project: { findUniqueOrThrow: vi.fn() },
@@ -1787,9 +2206,9 @@ describe("DashboardService", () => {
       socratesMessage: { findMany: vi.fn().mockResolvedValue([]) },
       communicationMessage: { count: vi.fn(), findMany: vi.fn() }
     } as any;
-    const projectService = { ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager" }) } as any;
+    const projectService = { ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager", project: { orgId: "org-1" } }) } as any;
     const telemetry = { increment: vi.fn(), observeDuration: vi.fn() } as any;
-    const service = new DashboardService(prisma, projectService, { record: vi.fn() } as any, telemetry);
+    const service = new DashboardService(withDelivery(prisma), projectService, { record: vi.fn() } as any, telemetry);
 
     const payload = await service.getMissionControl("project-1", "user-1");
 
@@ -1804,37 +2223,36 @@ describe("DashboardService", () => {
     expect(telemetry.increment).toHaveBeenCalledWith("orchestra_mission_control_snapshot_hits_total");
   });
 
-  it("serves stale Mission Control snapshots immediately and refreshes in the background", async () => {
+  it("discards stale Mission Control counts and serves a freshly authorized projection", async () => {
     const staleMissionControl = missionControlFixture({ updatedAt: "2026-05-30T09:00:00.000Z" });
     const prisma = {
       socratesMessage: { findMany: vi.fn().mockResolvedValue([]) },
       dashboardSnapshot: {
         findFirst: vi.fn().mockResolvedValue({
           computedAt: new Date("2026-05-30T09:00:00.000Z"),
-          payloadJson: { missionControl: staleMissionControl }
+          payloadJson: staleMissionControl
         })
       },
       project: {
         findUniqueOrThrow: vi.fn().mockResolvedValue({ id: "project-1", orgId: "org-1", name: "Apollo" })
       }
     } as any;
-    const projectService = { ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager" }) } as any;
+    const projectService = { ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager", project: { orgId: "org-1" } }) } as any;
     const telemetry = { increment: vi.fn(), observeDuration: vi.fn() } as any;
-    const service = new DashboardService(prisma, projectService, { record: vi.fn() } as any, telemetry);
-    const refreshSpy = vi.spyOn(service as any, "buildAndPersistMissionControlSnapshot").mockResolvedValue({
-      snapshot: {},
-      data: missionControlFixture({ updatedAt: "2026-05-30T10:00:00.000Z" })
-    });
+    const service = new DashboardService(withDelivery(prisma), projectService, { record: vi.fn() } as any, telemetry);
+    const fresh = missionControlFixture({ updatedAt: "2026-05-30T10:00:00.000Z", stats: [] });
+    const refreshSpy = vi.spyOn(DashboardService.prototype as any, "buildMissionControlPayload").mockResolvedValue(fresh);
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-05-30T10:00:00.000Z"));
 
     const payload = await service.getMissionControl("project-1", "user-1");
 
-    expect(payload).toBe(staleMissionControl);
-    expect(prisma.project.findUniqueOrThrow).not.toHaveBeenCalled();
-    expect(refreshSpy).toHaveBeenCalledWith("project-1");
-    expect(telemetry.increment).toHaveBeenCalledWith("orchestra_mission_control_snapshot_hits_total");
-    expect(telemetry.increment).toHaveBeenCalledWith("orchestra_mission_control_stale_snapshot_hits_total");
+    expect(payload).toBe(fresh);
+    expect(payload.stats).toEqual([]);
+    expect(prisma.project.findUniqueOrThrow).toHaveBeenCalled();
+    expect(refreshSpy).toHaveBeenCalledOnce();
+    refreshSpy.mockRestore();
+    expect(telemetry.increment).toHaveBeenCalledWith("orchestra_mission_control_live_builds_total");
     vi.useRealTimers();
   });
 
@@ -1844,7 +2262,7 @@ describe("DashboardService", () => {
       communicationMessage: { findMany: vi.fn() }
     } as any;
     const service = new DashboardService(
-      prisma,
+      withDelivery(prisma),
       { ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "client" }) } as any,
       { record: vi.fn() } as any,
       { increment: vi.fn(), observeDuration: vi.fn() } as any
@@ -1859,14 +2277,19 @@ describe("DashboardService", () => {
 
   it("surfaces Microsoft Teams messages and sync runs in Mission Control activity", async () => {
     const prisma = {
+      projectMember: { findFirst: vi.fn(async () => ({ projectRole: "manager", project: { orgId: "org-1" } })) },
       auditEvent: { findMany: vi.fn().mockResolvedValue([
         { id: "internal-1", eventType: "dashboard_mission_control_opened", createdAt: new Date("2026-05-30T09:03:00.000Z"), actor: null, entityType: "dashboard_snapshot", entityId: "snapshot-1" },
-        { id: "customer-1", eventType: "project_subscription_created", createdAt: new Date("2026-05-30T09:04:00.000Z"), actor: { displayName: "Maya" }, entityType: "project_subscription", entityId: "sub-1" }
+        { id: "customer-1", eventType: "project_subscription_created", createdAt: new Date("2026-05-30T09:04:00.000Z"), actor: { displayName: "Maya" }, entityType: "project_subscription", entityId: "sub-1" },
+        { id: "withdrawn", eventType: "communication_change_proposal_created", createdAt: new Date(), actor: null, entityType: "spec_change_proposal", entityId: "old" }
       ]) },
+      projectSubscription: { findMany: vi.fn().mockResolvedValue([{ id: "sub-1", updatedAt: new Date() }]) },
       communicationMessage: {
         findMany: vi.fn().mockResolvedValue([
           {
-            id: "teams-msg-1",
+            id: "teams-msg-1", projectId: "project-1", isDeletedByProvider: false, connectorId: "teams",
+            connector: { provider: "microsoft_teams", projectId: "project-1", status: "connected" },
+            thread: { projectId: "project-1", provider: "microsoft_teams", connectorId: "teams" },
             threadId: "teams-thread-1",
             provider: "microsoft_teams",
             senderLabel: "Maya",
@@ -1895,8 +2318,8 @@ describe("DashboardService", () => {
       specChangeProposal: { findMany: vi.fn().mockResolvedValue([]) }
     } as any;
     const service = new DashboardService(
-      prisma,
-      { ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager" }) } as any,
+      withDelivery(prisma),
+      { ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager", project: { orgId: "org-1" } }) } as any,
       { record: vi.fn() } as any,
       { increment: vi.fn(), observeDuration: vi.fn() } as any
     );
@@ -1918,6 +2341,7 @@ describe("DashboardService", () => {
     );
     expect(items).toEqual(expect.arrayContaining([expect.objectContaining({ id: "audit:customer-1", source: "manual" })]));
     expect(items).not.toEqual(expect.arrayContaining([expect.objectContaining({ id: "audit:internal-1" })]));
+    expect(items).not.toEqual(expect.arrayContaining([expect.objectContaining({ id: "audit:withdrawn" })]));
   });
 
   it("rejects general dashboard refresh jobs that carry a projectId", async () => {

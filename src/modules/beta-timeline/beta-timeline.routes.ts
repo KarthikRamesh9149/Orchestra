@@ -1,3 +1,4 @@
+import { internalProjectRead } from "../dashboard/internal-project-read.js";
 import type { FastifyPluginAsync } from "fastify";
 import { internalAuthGuard as authGuard, requireProjectRole } from "../../app/auth.js";
 import {
@@ -10,7 +11,7 @@ import {
 export const registerBetaTimelineRoutes: FastifyPluginAsync = async (app) => {
   app.get(
     "/projects/:projectId/timeline",
-    authGuard(async (request) => {
+    internalProjectRead(async (request) => {
       requireProjectRole(request, ["manager", "dev", "client"]);
       const params = timelineProjectParamsSchema.parse(request.params);
       const query = timelineQuerySchema.parse(request.query);
@@ -20,7 +21,7 @@ export const registerBetaTimelineRoutes: FastifyPluginAsync = async (app) => {
         query
       );
       return { data: result, meta: null, error: null };
-    })
+    }, ({data: {updatedAt: _clock, ...timeline}}) => timeline)
   );
 
   app.post(
@@ -40,7 +41,7 @@ export const registerBetaTimelineRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/timeline/events/:eventId",
-    authGuard(async (request) => {
+    internalProjectRead(async (request) => {
       requireProjectRole(request, ["manager", "dev", "client"]);
       const params = timelineEventParamsSchema.parse(request.params);
       const result = await request.appContext.services.betaTimelineService.getTimelineEvent(

@@ -1,3 +1,4 @@
+import {ProviderAccessDenied} from './source-access.js';
 import {z} from 'zod';
 import {boundedGoogleBody,driveCredentialSchema,type DriveCredential} from './drive-oauth.js';
 const MAX_BYTES=10*1024*1024;
@@ -18,12 +19,27 @@ async function openSelectedDriveFile(value:DriveCredential,fileId:string,signal?
  const read=async(url:string,limit:number)=>{
   signal?.throwIfAborted();
   const response=await fetcher(url,{method:'GET',headers:{Authorization:`Bearer ${credential.accessToken}`},redirect:'error',signal:signal?AbortSignal.any([signal,AbortSignal.timeout(30000)]):AbortSignal.timeout(30000)});
+  if(response.status===404||response.status===410){
+   await response.body?.cancel();throw new ProviderAccessDenied('resource','Selected Drive file is unavailable');
+  }
+  if(response.status===403){
+   const body=await boundedGoogleBody(new Response(response.body),32768).then(bytes=>JSON.parse(bytes.toString('utf8'))).catch(()=>null);
+   const reason=body?.error?.errors?.[0]?.reason;
+   if(['insufficientFilePermissions','appNotAuthorizedToFile','forbidden'].includes(reason))
+    throw new ProviderAccessDenied('resource','Selected Drive file is unavailable for download');
+   throw new Error('Google rejected the request; check file access or retry later.');
+  }
   return boundedGoogleBody(response,limit);
  };
  const metadataUrl=base+'?supportsAllDrives=true&fields='+encodeURIComponent('id,name,mimeType,modifiedTime,version,trashed,size,capabilities(canDownload)');
- const inspect=async()=>metadataSchema.parse(JSON.parse((await read(metadataUrl,32768)).toString('utf8')));
+ const inspect=async()=>{
+  const metadata=metadataSchema.parse(JSON.parse((await read(metadataUrl,32768)).toString('utf8')));
+  if(metadata.id!==fileId)throw new Error('Selected Drive file is unavailable for download');
+  if(metadata.trashed||!metadata.capabilities.canDownload)
+   throw new ProviderAccessDenied(metadata.trashed?'trash':'resource','Selected Drive file is unavailable for download');
+  return metadata;
+ };
  const metadata=await inspect();
- if(metadata.id!==fileId||metadata.trashed||!metadata.capabilities.canDownload)throw new Error('Selected Drive file is unavailable for download');
  if(metadata.size&&BigInt(metadata.size)>BigInt(MAX_BYTES))throw new Error('Selected Drive file exceeds the size limit');
  const exported=exportTypes[metadata.mimeType];
  const contentType=exported?.type??metadata.mimeType,extension=exported?.extension??blobTypes[metadata.mimeType];
@@ -32,7 +48,7 @@ async function openSelectedDriveFile(value:DriveCredential,fileId:string,signal?
   const bytes=await read(exported?base+'/export?mimeType='+encodeURIComponent(contentType):base+'?alt=media&supportsAllDrives=true',MAX_BYTES);
   if(!bytes.length)throw new Error('Selected Drive file is empty');
   const after=await inspect();
-  if(after.id!==fileId||after.version!==metadata.version||after.modifiedTime!==metadata.modifiedTime||after.trashed||!after.capabilities.canDownload)throw new Error('Drive file changed during download; retry to capture a consistent version');
+  if(after.version!==metadata.version||after.modifiedTime!==metadata.modifiedTime)throw new Error('Drive file changed during download; retry to capture a consistent version');
   const stem=metadata.name.replace(/[\x00-\x1f\x7f/\\]/g,'_').slice(0,160);
   return {fileId,name:metadata.name,mimeType:metadata.mimeType,modifiedTime:metadata.modifiedTime,version:metadata.version,sourceUrl:`https://drive.google.com/file/d/${fileId}/view`,contentType,fileName:stem.endsWith(extension)?stem:stem+extension,bytes};
  }};

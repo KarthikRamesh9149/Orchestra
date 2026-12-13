@@ -5,6 +5,7 @@ export {
   getCommunicationThreads,
   getCommunicationReadiness,
   getDocs,
+  getDocumentPage,
   getDocumentStatus,
   retryDocumentProcessing,
   listCommunicationConnectors,

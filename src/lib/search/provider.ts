@@ -12,5 +12,5 @@ export interface SearchProvider {
    * research focus / public sub-questions — never internal evidence text — so
    * no internal data is sent to an external search tool.
    */
-  search(queries: string[], maxResults: number): Promise<SearchResult[]>;
+  search(queries: string[], maxResults: number, beforeQuery?: () => Promise<void>): Promise<SearchResult[]>;
 }

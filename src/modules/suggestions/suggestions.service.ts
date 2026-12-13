@@ -1,6 +1,15 @@
 import { createHash } from "node:crypto";
 import type { Prisma, PrismaClient } from "@prisma/client";
+import { invalidateProjectAggregateCaches } from "../../lib/dashboard/aggregate-cache.js";
+import { requireAuthorizedProjectRole } from "../../lib/auth/authorization.js";
+import { lockDecisionAuthority, lockInternalProjectActor } from "../changes/decision-authority.js";
+import { lockInboxTransition } from "../truth-inbox/item-lock.js";
 import { AppError } from "../../app/errors.js";
+import {
+  authorizeLineage, readLineage, sealLineage, sealProjectLineage, unavailableEvidence,
+  withoutLineage, type Lineage, type LineageRef
+} from "../../lib/retrieval/lineage.js";
+import { hasRecordedApproval } from "../../lib/retrieval/source-access.js";
 import type { AuditService } from "../audit/service.js";
 import type { BetaTimelineService } from "../beta-timeline/beta-timeline.service.js";
 import type { ProjectService } from "../projects/service.js";
@@ -16,6 +25,7 @@ import type {
 } from "./suggestions.types.js";
 
 type Actor = { userId: string; orgId: string };
+type SignalWrite = { tx: Prisma.TransactionClient; suggestion: ProjectSuggestion; lineage: Lineage };
 
 type EvidenceBundle = {
   project: { id: string; orgId: string };
@@ -43,7 +53,6 @@ type EvidenceBundle = {
   githubEvidenceDegradedReason: string | null;
   vscodeConnectors: any[];
   responsibilities: any[];
-  members: any[];
   actions: any[];
   sourceStates: SuggestionsSourceStates;
 };
@@ -62,8 +71,48 @@ const SEVERITIES: SuggestionSeverity[] = ["low", "medium", "high", "critical"];
 const PENDING_PROPOSAL_STATUSES = ["detected", "needs_review"];
 const REVIEW_KEYWORDS = /\b(review|decision|scope|proposal|approval|approve|change)\b/i;
 const AREA_KEYWORDS = /\b(api|backend|frontend|auth|calendar|github|slack|socrates|timeline|memory|docs?|profile|billing|deploy|qa|test)\b/i;
-const SUGGESTIONS_LIST_CACHE_TTL_MS = 60_000;
-const suggestionsListCache = new Map<string, { storedAt: number; value: SuggestionsListResponse }>();
+// These IDs come from freshly generated server evidence. Provider labels alone
+// do not distinguish a message insight from a thread insight or a Drive run.
+function evidenceRefs(item: ProjectSuggestion): LineageRef[] {
+  return item.evidence.flatMap((entry): LineageRef[] => {
+    const id = entry.refId;
+    const target = entry.openTarget;
+    switch (entry.source) {
+      case "spec_change_proposal": return [{ kind: "change_proposal", id }];
+      case "slack_message":
+      case "microsoft_teams_message":
+      case "communication_thread":
+      case "message_insight":
+        if (target?.targetType === "message_insight" || target?.targetType === "communication_thread")
+          return [{ kind: target.targetType === "message_insight" ? "message_insight" : "thread_insight", id }];
+        break;
+      case "github_branch":
+      case "github_commit":
+      case "github_pull_request":
+      case "github_check": return [{ kind: "github_evidence", id }];
+      case "project_member": return [{ kind: "responsibility", id }];
+      case "google_drive_file":
+        return [{ kind: target?.targetType === "google_drive_sync_run" ? "drive_sync" : "drive_file", id }];
+      case "notion_document":
+      case "google_drive_document": {
+        const notion = entry.source === "notion_document";
+        const binding = target?.targetRef[notion ? "notionResourceId" : "driveFileId"];
+        if (typeof binding === "string") return [
+          { kind: "document_section", id }, { kind: notion ? "notion_resource" : "drive_file", id: binding }
+        ];
+      }
+    }
+    throw unavailableEvidence();
+  });
+}
+
+function actionRefs(action: { payloadJson: unknown; timelineEventId?: string | null; proposalId?: string | null }) {
+  const refs = readLineage(action.payloadJson);
+  if (!refs?.length) return null;
+  return [...refs,
+    ...(action.timelineEventId ? [{ kind: "project_event", id: action.timelineEventId }] : []),
+    ...(action.proposalId ? [{ kind: "change_proposal", id: action.proposalId }] : [])];
+}
 
 export class SuggestionsService {
   constructor(
@@ -76,13 +125,8 @@ export class SuggestionsService {
 
   async list(projectId: string, actor: Actor, query: SuggestionListQuery): Promise<SuggestionsListResponse> {
     await this.projectService.ensureProjectMemberCanUseSocrates(projectId, actor.userId);
-    const cacheKey = this.suggestionsListCacheKey(projectId, actor, query);
-    const cached = query.refresh ? null : suggestionsListCache.get(cacheKey);
-    if (cached && Date.now() - cached.storedAt < SUGGESTIONS_LIST_CACHE_TTL_MS) {
-      return cached.value;
-    }
-    const bundle = await this.collectEvidence(projectId, actor);
-    const generated = await this.generateSuggestions(bundle);
+    const { bundle, generated, lineage } = await this.evaluate(projectId, actor);
+    await this.requireCurrent(this.prisma, projectId, actor, lineage);
     const filtered = this.applyFilters(generated, query);
     const paged = filtered.slice(query.offset ?? 0, (query.offset ?? 0) + (query.limit ?? 50));
 
@@ -96,152 +140,206 @@ export class SuggestionsService {
         "Suggestions are deterministic advisory evidence, not accepted product truth."
       ]
     };
-    suggestionsListCache.set(cacheKey, { storedAt: Date.now(), value: response });
     return response;
   }
 
   async get(projectId: string, suggestionId: string, actor: Actor) {
-    const response = await this.list(projectId, actor, {
-      includeDismissed: true,
-      limit: 100,
-      offset: 0,
-      refresh: false
-    } as SuggestionListQuery);
-    const item = response.items.find((suggestion) => suggestion.id === suggestionId);
-    if (!item) {
-      throw new AppError(404, "Suggestion not found", "suggestion_not_found");
-    }
-    const actions = await this.prisma.projectSuggestionAction.findMany({
-      where: { projectId, suggestionId },
-      orderBy: { createdAt: "desc" }
-    });
-    return { ...item, actionHistory: actions.map((action) => this.toActionDto(action)) };
+    return (await this.getCurrent(projectId, suggestionId, actor)).suggestion;
   }
 
-  async dismiss(projectId: string, suggestionId: string, actor: Actor, note?: string) {
-    await this.projectService.ensureProjectMemberCanMutate(projectId, actor.userId, "dismiss_suggestion");
-    const suggestion = await this.get(projectId, suggestionId, actor);
-    const action = await this.upsertAction(projectId, actor, suggestion, "dismiss", { note: note ?? null });
-    await this.auditService.record({
-      orgId: actor.orgId,
-      projectId,
-      actorUserId: actor.userId,
-      eventType: "suggestion.dismissed",
-      entityType: "project_suggestion",
-      entityId: suggestion.id,
-      payload: { category: suggestion.category, sourceFingerprint: suggestion.sourceFingerprint }
-    });
-    this.clearSuggestionsListCache(projectId);
-    return { suggestion: { ...suggestion, status: "dismissed", dismissedAt: action.createdAt.toISOString(), dismissedByUserId: actor.userId }, action: this.toActionDto(action) };
+  private async evaluate(projectId: string, actor: Actor, suggestionId?: string) {
+    return this.prisma.$transaction(async db => {
+      const bundle = await this.collectEvidence(db, projectId, actor);
+      const all = await this.generateSuggestions(bundle);
+      const generated = suggestionId === undefined ? all : all.filter(item => item.id === suggestionId);
+      const refs = generated.flatMap(evidenceRefs);
+      const lineage = await sealLineage(db, projectId, actor.userId, refs);
+      return { bundle, generated, lineage };
+    }, { isolationLevel: "RepeatableRead" });
   }
 
-  async promoteToTimeline(projectId: string, suggestionId: string, actor: Actor) {
-    await this.projectService.ensureProjectMemberCanMutate(projectId, actor.userId, "promote_suggestion_to_timeline");
-    const suggestion = await this.get(projectId, suggestionId, actor);
-    const existing = await this.prisma.projectSuggestionAction.findUnique({
-      where: {
-        projectId_suggestionId_actionType: {
-          projectId,
-          suggestionId,
-          actionType: "promote_to_timeline"
-        }
-      }
-    });
-    if (existing?.timelineEventId) {
-      return { suggestion, action: this.toActionDto(existing), timelineEventId: existing.timelineEventId };
-    }
-
-    const timelineEvent = await this.betaTimelineService.createManualEvent(projectId, actor.userId, {
-      title: `Watchtower: ${suggestion.title}`,
-      description: `${suggestion.description}\n\nEvidence: ${suggestion.evidence.map((item) => item.label).join("; ")}`,
-      source: "manual",
-      sourceRef: suggestion.id,
-      eventType: "note",
-      tier: suggestion.severity === "critical" || suggestion.severity === "high" ? "milestone" : "atomic",
-      linkedRefType: "suggestion",
-      linkedRefId: suggestion.id
-    });
-    const action = await this.upsertAction(projectId, actor, suggestion, "promote_to_timeline", {
-      timelineEventId: timelineEvent.id,
-      note: "Promoted to manual timeline event. Provider spoofing is not allowed."
-    }, this.extractRawTimelineEventId(timelineEvent.id));
-    await this.auditService.record({
-      orgId: actor.orgId,
-      projectId,
-      actorUserId: actor.userId,
-      eventType: "suggestion.promoted_to_timeline",
-      entityType: "project_suggestion",
-      entityId: suggestion.id,
-      payload: { timelineEventId: timelineEvent.id, category: suggestion.category }
-    });
-    this.clearSuggestionsListCache(projectId);
-    return { suggestion: { ...suggestion, status: "converted_to_timeline", promotedTimelineEventId: timelineEvent.id }, action: this.toActionDto(action), timelineEvent };
+  private async getCurrent(projectId: string, suggestionId: string, actor: Actor) {
+    await this.projectService.ensureProjectMemberCanUseSocrates(projectId, actor.userId);
+    const { bundle, generated, lineage } = await this.evaluate(projectId, actor, suggestionId);
+    const item = generated[0];
+    if (!item || !lineage.refs.length) throw new AppError(404, "Suggestion not found", "suggestion_not_found");
+    const actions = bundle.actions.filter(a => a.suggestionId === item.id && a.actorUserId === actor.userId);
+    await this.requireCurrent(this.prisma, projectId, actor, lineage, actions.flatMap(a => actionRefs(a) ?? []));
+    return { suggestion: { ...item, actionHistory: actions.map(a => this.toActionDto(a, actor)) }, lineage };
   }
 
-  async createReviewItem(projectId: string, suggestionId: string, actor: Actor) {
-    await this.projectService.ensureProjectTruthApprover(projectId, actor.userId);
-    const suggestion = await this.get(projectId, suggestionId, actor);
-    const result = await this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`suggestion-review:${projectId}:${suggestionId}`}, 0))::text`;
-    const existing = await tx.projectSuggestionAction.findUnique({
-      where: {
-        projectId_suggestionId_actionType: {
-          projectId,
-          suggestionId,
-          actionType: "create_review_item"
-        }
-      }
-    });
-    if (existing?.proposalId) {
-      const proposal = await tx.specChangeProposal.findFirstOrThrow({ where: { id: existing.proposalId, projectId } });
-      return { suggestion, action: this.toActionDto(existing), proposal };
-    }
+  private async requireCurrent(db: Prisma.TransactionClient, projectId: string, actor: Actor,
+    lineage: Lineage, additional: LineageRef[] = []) {
+    const [allowed] = await authorizeLineage(db, projectId, actor.userId, [[...lineage.refs, ...additional]]);
+    if (!allowed) throw unavailableEvidence();
+  }
 
-    const proposal = await tx.specChangeProposal.create({
-      data: {
+  // Read through the inbox transaction, including after any lock wait.
+  // Use the same detector and authorization path as the displayed item.
+  async inboxSignal(db: Prisma.TransactionClient, projectId: string, actor: Actor, suggestionId?: string) {
+    const bundle = await this.collectEvidence(db, projectId, actor);
+    const suggestion = suggestionId
+      ? (await this.generateSuggestions(bundle)).find(item => item.id === suggestionId) : undefined;
+    const lineage = await sealLineage(db, projectId, actor.userId,
+      suggestion ? evidenceRefs(suggestion) : [{ kind: "project", id: projectId }]);
+    if (suggestionId && (!suggestion || !lineage.refs.length)) throw unavailableEvidence();
+    return { sourceStates: bundle.sourceStates, suggestion, lineage };
+  }
+
+  // A Watchtower action and its Inbox equivalent share one lock, including
+  // first use. The outer Inbox transaction does its own final authority and
+  // evidence checks after writing the state, so never open a nested writer.
+  private async writeSignal<T>(projectId: string, suggestionId: string, actor: Actor,
+    action: "dismiss" | "promote_to_timeline" | "create_review_item",
+    write: SignalWrite | undefined, stage: (input: SignalWrite) => Promise<T>) {
+    if (write) return stage(write);
+    const initial = action === "create_review_item" ? null
+      : await this.projectService.ensureProjectMemberCanMutate(projectId, actor.userId,
+        action === "dismiss" ? "dismiss_suggestion" : "promote_suggestion_to_timeline");
+    if (action === "create_review_item") await this.projectService.ensureProjectTruthApprover(projectId, actor.userId);
+    const { suggestion, lineage } = await this.getCurrent(projectId, suggestionId, actor);
+    const output = await this.prisma.$transaction(async tx => {
+      await lockInboxTransition(tx, projectId, `suggestion:${suggestionId}`);
+      await this.requireCurrent(tx, projectId, actor, lineage);
+      const staged = await stage({ tx, suggestion, lineage });
+      if (action === "create_review_item") await lockDecisionAuthority(tx, projectId, actor.orgId, actor.userId);
+      else requireAuthorizedProjectRole(await lockInternalProjectActor(tx, projectId, actor.orgId, actor.userId),
+        initial?.projectRole === "dev" ? ["manager", "dev"] : ["manager"]);
+      await this.requireCurrent(tx, projectId, actor, lineage);
+      return staged;
+    }, { isolationLevel: "ReadCommitted" });
+    if (action === "promote_to_timeline") invalidateProjectAggregateCaches(projectId);
+    return output;
+  }
+
+  async dismiss(projectId: string, suggestionId: string, actor: Actor, note?: string, write?: SignalWrite) {
+    return this.writeSignal(projectId, suggestionId, actor, "dismiss", write, async ({ tx, suggestion, lineage }) => {
+      const action = await this.upsertAction(projectId, actor, suggestion, "dismiss", { __lineage: lineage, note: note ?? null }, undefined, undefined, tx);
+      const audit = {
+        orgId: actor.orgId,
         projectId,
-        title: `Watchtower review: ${suggestion.title}`.slice(0, 255),
-        summary: suggestion.description,
-        proposalType: this.proposalTypeForSuggestion(suggestion.category),
-        status: "needs_review",
-        sourceMessageCount: suggestion.sourceRefs.filter((ref) =>
-          ["slack_message", "microsoft_teams_message", "message_insight", "communication_thread"].includes(ref.type)
-        ).length,
-        newUnderstandingJson: {
-          source: "pm_watchtower_suggestion",
-          suggestionId: suggestion.id,
-          recommendation: suggestion.recommendedActions.map((action) => action.label)
-        } as Prisma.InputJsonValue,
-        impactSummaryJson: {
-          severity: suggestion.severity,
-          confidence: suggestion.confidence,
-          limitations: suggestion.limitations
-        } as Prisma.InputJsonValue,
-        externalEvidenceRefsJson: suggestion.sourceRefs.map((ref) => `${ref.type}:${ref.id}`)
+        actorUserId: actor.userId,
+        eventType: "suggestion.dismissed",
+        entityType: "project_suggestion",
+        entityId: suggestion.id,
+        payload: { category: suggestion.category, sourceFingerprint: suggestion.sourceFingerprint }
+      };
+      await this.auditService.recordWithClient(tx, audit);
+      return { suggestion: { ...suggestion, status: "dismissed", dismissedAt: action.createdAt.toISOString(), dismissedByUserId: actor.userId }, action: this.toActionDto(action, actor) };
+    });
+  }
+
+  async promoteToTimeline(projectId: string, suggestionId: string, actor: Actor, write?: SignalWrite) {
+    return this.writeSignal(projectId, suggestionId, actor, "promote_to_timeline", write, async ({ tx, suggestion, lineage }) => {
+      const existing = await tx.projectSuggestionAction.findUnique({
+        where: {
+          projectId_suggestionId_actionType: {
+            projectId,
+            suggestionId,
+            actionType: "promote_to_timeline"
+          }
+        }
+      });
+      if (existing?.timelineEventId) {
+        const refs = actionRefs(existing);
+        if (!refs) throw unavailableEvidence();
+        await this.requireCurrent(tx, projectId, actor, lineage, refs);
+        return { suggestion, action: this.toActionDto(existing, actor), timelineEventId: existing.timelineEventId };
       }
+
+      const timelineEvent = await this.betaTimelineService.createManualEvent(projectId, actor.userId, {
+        title: `Watchtower: ${suggestion.title}`,
+        description: `${suggestion.description}\n\nEvidence: ${suggestion.evidence.map((item) => item.label).join("; ")}`,
+        source: "manual",
+        sourceRef: suggestion.id,
+        eventType: "note",
+        tier: suggestion.severity === "critical" || suggestion.severity === "high" ? "milestone" : "atomic",
+        linkedRefType: "suggestion",
+        linkedRefId: suggestion.id
+      }, { lineage, tx });
+      const action = await this.upsertAction(projectId, actor, suggestion, "promote_to_timeline", {
+        __lineage: lineage,
+        timelineEventId: timelineEvent.id,
+        note: "Promoted to manual timeline event. Provider spoofing is not allowed."
+      }, this.extractRawTimelineEventId(timelineEvent.id), undefined, tx);
+      const audit = {
+        orgId: actor.orgId,
+        projectId,
+        actorUserId: actor.userId,
+        eventType: "suggestion.promoted_to_timeline",
+        entityType: "project_suggestion",
+        entityId: suggestion.id,
+        payload: { timelineEventId: timelineEvent.id, category: suggestion.category }
+      };
+      await this.auditService.recordWithClient(tx, audit);
+      return { suggestion: { ...suggestion, status: "converted_to_timeline", promotedTimelineEventId: timelineEvent.id }, action: this.toActionDto(action, actor), timelineEvent };
     });
-    const action = await this.upsertAction(projectId, actor, suggestion, "create_review_item", {
-      proposalId: proposal.id,
-      note: "Created needs_review proposal only; Product Brain and LiveDoc were not mutated."
-    }, undefined, proposal.id, tx);
-    await this.auditService.recordWithClient(tx, {
-      orgId: actor.orgId,
-      projectId,
-      actorUserId: actor.userId,
-      eventType: "suggestion.review_item_created",
-      entityType: "project_suggestion",
-      entityId: suggestion.id,
-      payload: { proposalId: proposal.id, category: suggestion.category, autoAccepted: false }
+  }
+
+  async createReviewItem(projectId: string, suggestionId: string, actor: Actor, write?: SignalWrite) {
+    return this.writeSignal(projectId, suggestionId, actor, "create_review_item", write, async ({ tx, suggestion, lineage }) => {
+      await sealProjectLineage(tx, projectId, lineage.refs);
+      const existing = await tx.projectSuggestionAction.findUnique({
+        where: {
+          projectId_suggestionId_actionType: {
+            projectId,
+            suggestionId,
+            actionType: "create_review_item"
+          }
+        }
+      });
+      if (existing?.proposalId) {
+        const refs = actionRefs(existing);
+        if (!refs) throw unavailableEvidence();
+        await this.requireCurrent(tx, projectId, actor, lineage, refs);
+        const proposal = await tx.specChangeProposal.findFirstOrThrow({ where: { id: existing.proposalId, projectId } });
+        return { suggestion, action: this.toActionDto(existing, actor), proposal: visibleProposal(proposal) };
+      }
+
+      const proposal = await tx.specChangeProposal.create({
+        data: {
+          projectId,
+          title: `Watchtower review: ${suggestion.title}`.slice(0, 255),
+          summary: suggestion.description,
+          proposalType: this.proposalTypeForSuggestion(suggestion.category),
+          status: "needs_review",
+          // Watchtower references insight rows, never raw message links.
+          sourceMessageCount: 0,
+          lineageJson: { __lineage: lineage },
+          newUnderstandingJson: {
+            source: "pm_watchtower_suggestion",
+            suggestionId: suggestion.id,
+            recommendation: suggestion.recommendedActions.map((action) => action.label)
+          } as Prisma.InputJsonValue,
+          impactSummaryJson: {
+            severity: suggestion.severity,
+            confidence: suggestion.confidence,
+            limitations: suggestion.limitations
+          } as Prisma.InputJsonValue,
+          externalEvidenceRefsJson: suggestion.sourceRefs.map((ref) => `${ref.type}:${ref.id}`)
+        }
+      });
+      const action = await this.upsertAction(projectId, actor, suggestion, "create_review_item", {
+        __lineage: lineage,
+        proposalId: proposal.id,
+        note: "Created needs_review proposal only; Product Brain and LiveDoc were not mutated."
+      }, undefined, proposal.id, tx);
+      await this.auditService.recordWithClient(tx, {
+        orgId: actor.orgId,
+        projectId,
+        actorUserId: actor.userId,
+        eventType: "suggestion.review_item_created",
+        entityType: "project_suggestion",
+        entityId: suggestion.id,
+        payload: { proposalId: proposal.id, category: suggestion.category, autoAccepted: false }
+      });
+      return { suggestion: { ...suggestion, status: "converted_to_review", createdProposalId: proposal.id }, action: this.toActionDto(action, actor), proposal: visibleProposal(proposal) };
     });
-    return { suggestion: { ...suggestion, status: "converted_to_review", createdProposalId: proposal.id }, action: this.toActionDto(action), proposal };
-    });
-    this.clearSuggestionsListCache(projectId);
-    return result;
   }
 
   async askSocrates(projectId: string, suggestionId: string, actor: Actor) {
     await this.projectService.ensureProjectMemberCanUseSocrates(projectId, actor.userId);
-    const suggestion = await this.get(projectId, suggestionId, actor);
+    const { suggestion, lineage } = await this.getCurrent(projectId, suggestionId, actor);
     const question = [
       "Explain this PM Watchtower suggestion using only project evidence.",
       `Suggestion: ${suggestion.title}`,
@@ -254,12 +352,14 @@ export class SuggestionsService {
       projectId,
       actorUserId: actor.userId,
       question,
+      promptLineage: lineage,
       mode: "ask",
       includeArtifacts: true,
       includeHistory: false,
       selectedSources: suggestion.sourceRefs.map((ref) => ref.type)
     });
     const action = await this.upsertAction(projectId, actor, suggestion, "ask_socrates", {
+      __lineage: lineage,
       sessionId: answer.sessionId ?? answer.session?.sessionId ?? null,
       messageId: answer.messageId ?? answer.message?.assistantMessageId ?? null
     });
@@ -272,77 +372,57 @@ export class SuggestionsService {
       entityId: suggestion.id,
       payload: { readOnly: true, category: suggestion.category }
     });
-    return { suggestion, action: this.toActionDto(action), answer };
+    await this.requireCurrent(this.prisma, projectId, actor, lineage);
+    return { suggestion, action: this.toActionDto(action, actor), answer };
   }
 
-  private suggestionsListCacheKey(projectId: string, actor: Actor, query: SuggestionListQuery) {
-    return [
-      projectId,
-      actor.orgId,
-      query.category ?? "all",
-      query.severity ?? "all",
-      query.status ?? "any",
-      query.source ?? "any",
-      query.includeDismissed ? "with_dismissed" : "active_only",
-      query.limit ?? 50,
-      query.offset ?? 0
-    ].join(":");
-  }
-
-  private clearSuggestionsListCache(projectId: string) {
-    for (const key of suggestionsListCache.keys()) {
-      if (key.startsWith(`${projectId}:`)) suggestionsListCache.delete(key);
-    }
-  }
-
-  private async collectEvidence(projectId: string, actor: Actor): Promise<EvidenceBundle> {
-    const project = await this.prisma.project.findFirstOrThrow({
+  private async collectEvidence(db: Prisma.TransactionClient, projectId: string, actor: Actor): Promise<EvidenceBundle> {
+    const project = await db.project.findFirstOrThrow({
       where: { id: projectId, orgId: actor.orgId },
       select: { id: true, orgId: true }
     });
     const now = new Date();
     const inThirtyDays = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
     const [
-      proposals,
-      acceptedProposals,
-      messageInsights,
-      threadInsights,
-      timelineEvents,
-      calendarEvents,
+      rawProposals,
+      rawAcceptedProposals,
+      rawMessageInsights,
+      rawThreadInsights,
+      rawEvents,
+      rawCalendarEvents,
       calendarConnections,
-      documentsCount,
-      documentSectionsCount,
+      versions,
       driveConnections,
-      driveFiles
+      rawFiles
     ] = await Promise.all([
-      this.prisma.specChangeProposal.findMany({
+      db.specChangeProposal.findMany({
         where: { projectId, status: { in: PENDING_PROPOSAL_STATUSES as any } },
         include: { links: true },
         orderBy: { updatedAt: "asc" },
         take: 50
       }),
-      this.prisma.specChangeProposal.findMany({
+      db.specChangeProposal.findMany({
         where: { projectId, status: "accepted" },
         include: { links: true },
         orderBy: { acceptedAt: "desc" },
         take: 50
       }),
-      this.prisma.messageInsight.findMany({
+      db.messageInsight.findMany({
         where: { projectId, status: "detected" },
         orderBy: { createdAt: "desc" },
         take: 80
       }),
-      this.prisma.threadInsight.findMany({
+      db.threadInsight.findMany({
         where: { projectId, status: "detected" },
         orderBy: { createdAt: "desc" },
         take: 80
       }),
-      this.prisma.projectEvent.findMany({
+      db.projectEvent.findMany({
         where: { projectId },
         orderBy: { startsAt: "desc" },
         take: 80
       }),
-      this.prisma.projectEvent.findMany({
+      db.projectEvent.findMany({
         where: {
           projectId,
           startsAt: { gte: now, lte: inThirtyDays },
@@ -351,103 +431,101 @@ export class SuggestionsService {
         orderBy: { startsAt: "asc" },
         take: 80
       }),
-      this.prisma.projectCalendarConnection.findMany({
+      db.projectCalendarConnection.findMany({
         where: { projectId, provider: "google_calendar" },
         orderBy: { updatedAt: "desc" },
         take: 5
       }),
-      this.prisma.document.count({ where: { projectId } }),
-      this.prisma.documentSection.count({ where: { projectId } }),
-      this.prisma.projectDriveConnection
-        ? this.prisma.projectDriveConnection.findMany({
+      db.documentVersion.findMany({
+        where: { projectId, status: { in: ["ready", "partial"] }, document: { projectId, archivedAt: null } },
+        select: { id: true, parseRevision: true, document: { select: { currentVersionId: true } },
+          sections: { select: { id: true, parseRevision: true }, orderBy: { parseRevision: "desc" }, take: 1 } }
+      }),
+      db.projectDriveConnection
+        ? db.projectDriveConnection.findMany({
             where: { projectId, provider: "google_drive", status: { not: "disconnected" } },
             orderBy: { updatedAt: "desc" },
             take: 5
           })
         : Promise.resolve([]),
-      this.prisma.projectDriveFile
-        ? this.prisma.projectDriveFile.findMany({
+      db.projectDriveFile
+        ? db.projectDriveFile.findMany({
             where: { projectId },
             orderBy: [{ modifiedTime: "desc" }, { updatedAt: "desc" }],
             take: 80
           })
         : Promise.resolve([])
     ]);
-    const driveVersionIds = driveFiles.map((file) => file.documentVersionId).filter((id): id is string => Boolean(id));
-    const notionResources = await (this.prisma.projectNotionResource
-      ? this.prisma.projectNotionResource.findMany({
+    const driveVersionIds = rawFiles.map((file) => file.documentVersionId).filter((id): id is string => Boolean(id));
+    const rawNotion = await (db.projectNotionResource
+      ? db.projectNotionResource.findMany({
           where: { projectId },
           orderBy: [{ lastIndexedAt: "desc" }, { lastEditedAt: "desc" }, { updatedAt: "desc" }],
           take: 80
         })
       : Promise.resolve([]));
-    const notionVersionIds = notionResources.map((resource) => resource.documentVersionId).filter((id): id is string => Boolean(id));
+    const notionVersionIds = rawNotion.map((resource) => resource.documentVersionId).filter((id): id is string => Boolean(id));
     const [
-      driveSections,
-      notionSections,
-      driveSyncRuns,
+      rawDriveSections,
+      rawNotionSections,
+      rawDriveSyncs,
       githubLinks,
       githubSyncRuns,
-      vscodeConnectors,
-      responsibilities,
-      members,
-      actions
+      rawConnectors,
+      rawResponsibilities,
+      rawActions
     ] = await Promise.all([
       driveVersionIds.length > 0
-        ? this.prisma.documentSection.findMany({
+        ? db.documentSection.findMany({
             where: { projectId, documentVersionId: { in: driveVersionIds } },
             orderBy: [{ createdAt: "desc" }],
             take: 120
           })
         : Promise.resolve([]),
       notionVersionIds.length > 0
-        ? this.prisma.documentSection.findMany({
+        ? db.documentSection.findMany({
             where: { projectId, documentVersionId: { in: notionVersionIds } },
             orderBy: [{ createdAt: "desc" }],
             take: 120
           })
         : Promise.resolve([]),
-      this.prisma.projectDriveSyncRun
-        ? this.prisma.projectDriveSyncRun.findMany({
+      db.projectDriveSyncRun
+        ? db.projectDriveSyncRun.findMany({
             where: { projectId },
             orderBy: { createdAt: "desc" },
             take: 10
           })
         : Promise.resolve([]),
-      this.prisma.gitHubRepositoryProjectLink.findMany({
-        where: { projectId, archivedAt: null },
-        include: { repository: true },
+      db.gitHubRepositoryProjectLink.findMany({
+        where: { projectId, orgId: actor.orgId, archivedAt: null, status: "active",
+          installation: { orgId: actor.orgId, status: "active", archivedAt: null, suspendedAt: null },
+          repository: { orgId: actor.orgId, status: "active", archivedAt: null } },
+        select: { id: true },
         orderBy: { updatedAt: "desc" },
         take: 10
       }),
-      this.prisma.gitHubSyncRun.findMany({
-        where: { projectId },
+      db.gitHubSyncRun.findMany({
+        where: { projectId, orgId: actor.orgId, repositoryLink: { projectId, status: "active", archivedAt: null } },
         orderBy: { createdAt: "desc" },
         take: 10
       }),
-      this.prisma.projectEditorConnector.findMany({
+      db.projectEditorConnector.findMany({
         where: { projectId, connectorType: "vscode" },
         orderBy: [{ lastUsedAt: "desc" }, { updatedAt: "desc" }],
         take: 25
       }),
-      this.prisma.projectResponsibility.findMany({
+      db.projectResponsibility.findMany({
         where: { projectId, status: { in: ["open", "in_progress", "blocked"] } },
         include: { member: { include: { user: { select: { displayName: true, email: true } } } } },
         orderBy: { updatedAt: "desc" },
         take: 80
       }),
-      this.prisma.projectMember.findMany({
-        where: { projectId, isActive: true },
-        include: { user: { select: { displayName: true, email: true } } },
-        orderBy: { joinedAt: "asc" },
-        take: 80
-      }),
-      this.prisma.projectSuggestionAction.findMany({ where: { projectId } })
+      db.projectSuggestionAction.findMany({ where: { projectId, orgId: actor.orgId }, orderBy: { createdAt: "desc" } })
     ]);
     let githubEvidenceDegradedReason: string | null = null;
     let githubEvidence: any[] = [];
     try {
-      githubEvidence = await this.prisma.gitHubEngineeringEvidence.findMany({
+      githubEvidence = await db.gitHubEngineeringEvidence.findMany({
         where: { projectId, evidenceStatus: "active" },
         orderBy: [{ occurredAt: "desc" }, { createdAt: "desc" }],
         take: 500
@@ -456,6 +534,32 @@ export class SuggestionsService {
       if (!isDatabaseConnectionPressure(error)) throw error;
       githubEvidenceDegradedReason = "GitHub evidence refresh is temporarily degraded; PM Watchtower is showing other available project evidence.";
     }
+    // Filter once before detectors, state labels, dismissals and totals. This
+    // also prevents unavailable inputs from influencing a negative finding.
+    const candidates = [
+      [rawProposals, "change_proposal"], [rawAcceptedProposals.filter(hasRecordedApproval), "change_proposal"],
+      [rawMessageInsights, "message_insight"], [rawThreadInsights, "thread_insight"],
+      [rawEvents, "project_event"], [rawCalendarEvents, "project_event"],
+      [versions.filter(v => v.document.currentVersionId === v.id), "document_version"],
+      [rawFiles, "drive_file"], [rawNotion, "notion_resource"], [rawDriveSyncs, "drive_sync"],
+      [rawDriveSections, "document_section"], [rawNotionSections, "document_section"],
+      [githubEvidence, "github_evidence"], [rawConnectors, "vscode"], [rawResponsibilities, "responsibility"]
+    ] as const;
+    const groups = candidates.flatMap(([rows, kind]) => rows.map(row => [{ kind, id: row.id }]));
+    const grants = await authorizeLineage(db, projectId, actor.userId, groups);
+    let cursor = 0;
+    const [proposals, acceptedProposals, messageInsights, threadInsights, timelineEvents, calendarEvents,
+      currentVersions, driveFiles, notionResources, driveSyncRuns, selectedDriveSections, selectedNotionSections,
+      currentGitHub, vscodeConnectors, responsibilities] = candidates.map(([rows]) => rows.filter(() => grants[cursor++])) as any[][];
+    githubEvidence = currentGitHub;
+    const driveSections = selectedDriveSections.filter(section => driveFiles.some(file => file.documentVersionId === section.documentVersionId));
+    const notionSections = selectedNotionSections.filter(section => notionResources.some(resource => resource.documentVersionId === section.documentVersionId));
+    const documentsCount = currentVersions.length;
+    const documentSectionsCount = currentVersions.filter(version => version.sections.some(
+      (section: { parseRevision: number }) => section.parseRevision === version.parseRevision)).length;
+    const scopedActions = rawActions.filter(a => a.actionType !== "ask_socrates" || a.actorUserId === actor.userId);
+    const actionGrants = await authorizeLineage(db, projectId, actor.userId, scopedActions.map(actionRefs));
+    const actions = scopedActions.filter((_, index) => actionGrants[index]);
     const githubPrs = githubEvidence.filter((item) => item.evidenceType === "github_pull_request").slice(0, 100);
     const githubPrFiles = githubEvidence.filter((item) => item.evidenceType === "github_pull_request_file" && item.path).slice(0, 200);
     const githubChecks = githubEvidence.filter((item) => item.evidenceType === "github_check_run").slice(0, 100);
@@ -486,7 +590,6 @@ export class SuggestionsService {
       githubEvidenceDegradedReason,
       vscodeConnectors,
       responsibilities,
-      members,
       actions,
       sourceStates: this.buildSourceStates({
         messageInsights,
@@ -672,7 +775,7 @@ export class SuggestionsService {
           description: "Real GitHub PR file evidence shows more than one open/recent PR touching the same path. This is a conflict risk, not a confirmed merge conflict.",
           severity: "high",
           confidence: 0.82,
-          refs: files.slice(0, 4).map(githubPrFileRef),
+          refs: files.map(githubPrFileRef),
           limitations: ["Overlapping files do not prove Git will report a merge conflict."]
         })
       );
@@ -860,7 +963,8 @@ export class SuggestionsService {
             description: `${owner.assigneeName ?? owner.member?.user?.displayName ?? "A project owner"} owns a related area and may be the right reviewer for this PR.`,
             severity: "low",
             confidence: 0.7,
-            refs: [githubEvidenceRef(pr, "github_pull_request"), responsibilityRef(owner)],
+            refs: [githubEvidenceRef(pr, "github_pull_request"), responsibilityRef(owner),
+              ...files.filter(file => areaMatchesPath(owner.area, file.path)).map(githubPrFileRef)],
             limitations: ["This suggests a reviewer from real project responsibility data; it does not assign reviewers in GitHub."]
           })
         ];
@@ -1108,7 +1212,7 @@ export class SuggestionsService {
     return timelineId.startsWith("manual:") ? timelineId.slice("manual:".length) : undefined;
   }
 
-  private toActionDto(action: any) {
+  private toActionDto(action: any, actor: Actor) {
     return {
       id: action.id,
       actionType: action.actionType,
@@ -1116,10 +1220,14 @@ export class SuggestionsService {
       actorUserId: action.actorUserId,
       timelineEventId: action.timelineEventId ?? null,
       proposalId: action.proposalId ?? null,
-      payload: action.payloadJson ?? {},
+      payload: action.actorUserId === actor.userId ? withoutLineage(action.payloadJson ?? {}) : {},
       createdAt: action.createdAt?.toISOString?.() ?? new Date(action.createdAt).toISOString()
     };
   }
+}
+
+function visibleProposal<T extends { lineageJson: unknown }>({ lineageJson: _private, ...proposal }: T) {
+  return proposal;
 }
 
 function proposalRef(proposal: any): SuggestionEvidence {
@@ -1204,7 +1312,7 @@ function driveFileRef(row: any): SuggestionEvidence {
     source: "google_drive_file",
     refId: row.id,
     label: row.name ?? "Google Drive file",
-    excerpt: row.lastError ? truncate(row.lastError, 180) : null,
+    excerpt: null,
     occurredAt: toIso(row.modifiedTime ?? row.updatedAt ?? row.createdAt),
     openTarget: row.documentId
       ? { targetType: "document", targetRef: { documentId: row.documentId, documentVersionId: row.documentVersionId, driveFileId: row.id } }
@@ -1256,7 +1364,7 @@ function driveSyncRunRef(row: any): SuggestionEvidence {
     source: "google_drive_file",
     refId: row.id,
     label: `Google Drive sync ${row.status}`,
-    excerpt: row.errorMessage ? truncate(row.errorMessage, 180) : `${row.filesIndexed ?? 0} indexed, ${row.filesFailed ?? 0} failed`,
+    excerpt: null,
     occurredAt: toIso(row.finishedAt ?? row.startedAt ?? row.createdAt),
     openTarget: { targetType: "google_drive_sync_run", targetRef: { syncRunId: row.id } }
   };

@@ -67,6 +67,16 @@ function createContext() {
 }
 
 describe("createJobHandlers", () => {
+  it("does not impersonate a historical approver to refresh the shared Live Doc", async () => {
+    const context = createContext();
+    await createJobHandlers(context)[JobNames.generateLiveDoc]?.({
+      projectId: ids.project, proposalId: ids.syncRun, actorUserId: ids.connector, reason: "accepted_change_applied"
+    });
+    expect(context.services.liveDocService.refreshCurrentArtifact).toHaveBeenCalledWith(ids.project, null, {
+      proposalId: ids.syncRun, reason: "accepted_change_applied"
+    });
+  });
+
   it("registers a handler for every defined job name", () => {
     const handlers = createJobHandlers(createContext());
 

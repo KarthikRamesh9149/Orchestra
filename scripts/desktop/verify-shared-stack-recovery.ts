@@ -5,6 +5,7 @@ import {resolve,join} from 'node:path';
 import {randomBytes,createHash} from 'node:crypto';
 import assert from 'node:assert/strict';
 import {encryptBackup,decryptBackup} from '../../src/lib/storage/encrypted-backup.js';
+import {recoveryLimits} from '../../src/desktop/recovery-archive.js';
 
 const root=resolve('.desktop/self-host-v1-qualification');
 const account=JSON.parse(await readFile(join(root,'bootstrap-account.json'),'utf8'));
@@ -19,7 +20,7 @@ const hash=(data:Buffer)=>createHash('sha256').update(data).digest('hex');
 async function docker(args:string[],input?:Buffer){return new Promise<Buffer>((resolve,reject)=>{
  const child=spawn('docker',args,{env,stdio:['pipe','pipe','pipe']}),chunks:Buffer[]=[];let size=0,diagnostic='';
  const timer=setTimeout(()=>{child.kill();reject(Error('Disposable operation exceeded 120 seconds'));},120000);
- child.stdout.on('data',(b:Buffer)=>{size+=b.length;if(size>128*1024*1024){child.kill();reject(Error('Snapshot bounds exceeded'));}else chunks.push(b);});
+ child.stdout.on('data',(b:Buffer)=>{size+=b.length;if(size>recoveryLimits.helperBytes){child.kill();reject(Error('Snapshot bounds exceeded'));}else chunks.push(b);});
  // Do not print container errors containing request/configuration content.
  child.stderr.on('data',(b:Buffer)=>{const safe=b.toString().match(/QUALIFICATION_FAILURE [a-zA-Z0-9_-]+ [a-zA-Z0-9_-]+/);if(safe)diagnostic=safe[0];});child.stdin.on('error',()=>{});child.on('error',reject);
  child.on('close',code=>{clearTimeout(timer);code===0?resolve(Buffer.concat(chunks)):reject(Error(`Disposable Docker operation failed (${code}): ${args.slice(0,8).join(' ')} ${diagnostic}`));});child.stdin.end(input);
@@ -50,13 +51,11 @@ try{
  await docker([...source,'--profile','tls','stop','tls','web','api']);
  const before=JSON.parse((await sql(source,fingerprints)).toString());
  const dump=await docker([...source,'exec','-T','postgres','pg_dump','-U','orchestra_migrator','-Fc','orchestra_shared']);
- const snapshotProgram=`const fs=require('node:fs/promises'),path=require('node:path'),crypto=require('node:crypto'),Redis=require('ioredis');
- const files=[];let bytes=0;
- async function walk(dir,prefix=''){for(const name of await fs.readdir(dir)){const p=path.join(dir,name),s=await fs.lstat(p),key=prefix+name;if(s.isSymbolicLink())throw Error('Unsafe file');if(s.isDirectory())await walk(p,key+'/');else{if(!s.isFile()||(bytes+=s.size)>64000000||files.length>=10000)throw Error('Bounds');const b=await fs.readFile(p);files.push({key,body:b.toString('base64'),hash:crypto.createHash('sha256').update(b).digest('hex')});}}}
- await walk('/var/lib/orchestra/files');const redis=new Redis('redis://redis:6379',{maxRetriesPerRequest:1});const keys=[];let cursor='0';
- do{const page=await redis.scan(cursor,'COUNT',1000);cursor=page[0];for(const key of page[1]){const dumped=await redis.dumpBuffer(key),ttl=await redis.pttl(key);if(dumped&&ttl!==-2)keys.push({key,dump:dumped.toString('base64'),expires:ttl<0?null:Date.now()+ttl});if(keys.length>100000)throw Error('Bounds');}}while(cursor!=='0');
- await redis.quit();process.stdout.write(JSON.stringify({files,keys}));`;
- const snapshot=JSON.parse((await node(source,snapshotProgram)).toString());
+ const snapshotProgram=await readFile(new URL('./recovery-volume.cjs',import.meta.url),'utf8')+`
+ const Redis=require('ioredis'),redis=new Redis('redis://redis:6379',{maxRetriesPerRequest:1});
+ try{process.stdout.write(JSON.stringify(await recoverySnapshot({...data,root:'/var/lib/orchestra/files'},redis)));}
+ finally{redis.disconnect();}`;
+ const snapshot=JSON.parse((await node(source,snapshotProgram,{limits:recoveryLimits,dumpBytes:dump.length,capture:true})).toString());
  assert(snapshot.keys.some((row:any)=>row.key.includes(pending.documentVersionId)),'The pending real document job must be in the Redis snapshot');
  const passphrase=randomBytes(32).toString('hex');
  const archive=encryptBackup(Buffer.from(JSON.stringify({version:1,dump:dump.toString('base64'),hash:hash(dump),...snapshot})),passphrase);

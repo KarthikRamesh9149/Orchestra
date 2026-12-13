@@ -242,6 +242,8 @@ const envSchema = z.object({
   DEEP_RESEARCH_MONTHLY_LIMIT: z.coerce.number().int().min(1).max(100).default(20),
   DEEP_RESEARCH_MAX_WEB_QUERIES: z.coerce.number().int().min(1).max(8).default(4),
   DEEP_RESEARCH_MAX_COST_USD: z.coerce.number().positive().default(2),
+  // Operator estimate per hosted query, including model, tool and search context.
+  DEEP_RESEARCH_WEB_QUERY_RESERVE_USD: z.coerce.number().positive().optional(),
   BETA_GITHUB_PAGE_ENABLED: booleanString("true"),
   BETA_GITHUB_WRITE_ACTIONS_ENABLED: booleanString("false"),
   BETA_PROFILE_ENABLED: booleanString("true"),
@@ -336,6 +338,9 @@ const envSchema = z.object({
   SOCRATES_ESCALATE_ON_LOW_CONFIDENCE: booleanString("true"),
   SOCRATES_ESCALATE_ON_MULTI_SOURCE_CONFLICT: booleanString("true"),
   SOCRATES_ESCALATE_ON_ARTIFACT_GENERATION: booleanString("true"),
+  // The sparse path ranks the entire eligible workspace. An incomplete
+  // backfill is reported and falls back to the checked PostgreSQL path.
+  SOCRATES_SPARSE_RETRIEVAL: booleanString("true"),
   SOCRATES_ENABLE_RERANKER: z.enum(["auto", "true", "false"]).default("auto"),
   SOCRATES_ENABLE_MODEL_FALLBACK: z
     .string()

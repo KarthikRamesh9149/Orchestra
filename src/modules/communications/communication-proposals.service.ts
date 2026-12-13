@@ -1,3 +1,6 @@
+import { assertCommunicationInputs } from "./insight-authority.js";
+import { sealProposalReview } from "../changes/manual-section-review.js";
+import { readLineage, unavailableEvidence } from "../../lib/retrieval/lineage.js";
 import type { PrismaClient, ProposalType } from "@prisma/client";
 import { AppError } from "../../app/errors.js";
 import type { AppEnv } from "../../config/env.js";
@@ -28,6 +31,7 @@ type InsightRecord = {
   decisionStatement: string | null;
   generatedProposalId: string | null;
   generatedDecisionId: string | null;
+  updatedAt?: Date;
 };
 
 export class CommunicationProposalsService {
@@ -55,7 +59,7 @@ export class CommunicationProposalsService {
       await this.ensureProposalMutation(projectId, actorUserId);
     }
 
-    if (input.insight.projectId !== projectId) {
+    if (input.insight.projectId !== projectId || input.insight.id !== insightId) {
       throw new AppError(404, "Insight not found for project", "insight_not_found");
     }
 
@@ -63,18 +67,23 @@ export class CommunicationProposalsService {
       throw new AppError(422, "Insight is not eligible for proposal generation", "insight_not_proposal_eligible");
     }
 
-    if (input.insight.generatedProposalId) {
-      const existing = await this.prisma.specChangeProposal.findFirst({
-        where: { id: input.insight.generatedProposalId, projectId }
-      });
-      if (existing) {
-        return {
-          proposalId: existing.id,
-          decisionId: existing.decisionRecordId ?? null,
-          deduped: true
-        };
+    const insightRef = { kind: input.sourceKind === "thread" ? "thread_insight" : "message_insight", id: insightId };
+    // Only the conversion of this exact insight is idempotent. Two sources
+    // can share a headline and affected sections without sharing authority.
+    const origin = { some: { id: insightId, projectId } };
+    const [existing] = await this.prisma.specChangeProposal.findMany({
+      where: { projectId, ...(input.sourceKind === "thread"
+        ? { generatedFromThreadInsights: origin } : { generatedFromMessageInsights: origin }) },
+      select: { id: true, decisionRecordId: true, lineageJson: true }, take: 1
+    });
+    if (existing) {
+      if (!readLineage(existing.lineageJson)?.some(pin => pin.kind === insightRef.kind && pin.id === insightId && pin.hash)) {
+        throw unavailableEvidence();
       }
+      await assertCommunicationInputs(this.prisma, projectId, actorUserId, [insightRef, { kind: "change_proposal", id: existing.id }]);
+      return { proposalId: existing.id, decisionId: existing.decisionRecordId, deduped: true };
     }
+    if (input.insight.generatedProposalId || input.insight.generatedDecisionId) throw unavailableEvidence();
 
     const proposalType = input.insight.proposalType ?? this.mapProposalType(input.insight.insightType);
     const sourceMessageIds = Array.from(new Set([...(input.sourceMessageIds ?? []), input.messageId].filter(Boolean)));
@@ -91,63 +100,46 @@ export class CommunicationProposalsService {
       brainNodeIds: input.validatedRefs.brainNodeIds
     });
 
-    const deduped = await this.findDuplicate(projectId, {
-      proposalType,
-      summary: input.insight.summary,
-      documentSectionIds: input.validatedRefs.documentSectionIds,
-      brainNodeIds: input.validatedRefs.brainNodeIds,
-      sourceMessageIds,
-      decisionStatement: input.insight.decisionStatement
-    });
-    if (deduped) {
-      await this.updateInsightConversion(projectId, input.sourceKind ?? "message", insightId, {
-        status: "superseded",
-        generatedProposalId: deduped.id
-      });
-
-      return {
-        proposalId: deduped.id,
-        decisionId: deduped.decisionRecordId ?? null,
-        deduped: true
-      };
-    }
-
+    await assertCommunicationInputs(this.prisma, projectId, actorUserId, [insightRef]);
     const project = await this.prisma.project.findUniqueOrThrow({
       where: { id: projectId },
       select: { orgId: true }
     });
 
     const created = await this.prisma.$transaction(async (tx) => {
+      await assertCommunicationInputs(tx, projectId, actorUserId, [insightRef]);
       let decisionId: string | null = null;
       if (input.insight.shouldCreateDecision || input.insight.insightType === "decision" || input.insight.insightType === "approval") {
-        const duplicateDecision = await tx.decisionRecord.findFirst({
-          where: {
+        const decision = await tx.decisionRecord.create({
+          data: {
             projectId,
-            status: { in: ["open", "accepted"] },
-            OR: [
-              { title: { contains: input.insight.summary.slice(0, 80), mode: "insensitive" } },
-              ...(input.insight.decisionStatement
-                ? [{ statement: { contains: input.insight.decisionStatement.slice(0, 120), mode: "insensitive" as const } }]
-                : [])
-            ]
+            title: input.insight.summary.slice(0, 180),
+            statement: input.insight.decisionStatement ?? input.insight.summary,
+            status: "open",
+            sourceSummary: "Generated from communication insight review"
           }
         });
-        if (duplicateDecision) {
-          decisionId = duplicateDecision.id;
-        } else {
-          const decision = await tx.decisionRecord.create({
-            data: {
-              projectId,
-              title: input.insight.summary.slice(0, 180),
-              statement: input.insight.decisionStatement ?? input.insight.summary,
-              status: "open",
-              sourceSummary: "Generated from communication insight review"
-            }
-          });
-          decisionId = decision.id;
-        }
+        decisionId = decision.id;
       }
 
+      const refs = [
+        insightRef,
+        ...sourceMessageIds.map(id => ({ kind: "message", id })),
+        { kind: "thread", id: input.insight.threadId },
+        ...input.validatedRefs.documentSectionIds.map(id => ({ kind: "document_section", id })),
+        ...input.validatedRefs.brainNodeIds.map(id => ({ kind: "brain_node", id }))
+      ];
+      const wording = {
+        newUnderstandingJson: this.toJsonObject(input.insight.newUnderstandingJson),
+        impactSummaryJson: this.toJsonObject(input.insight.impactSummaryJson)
+      };
+      const review = await sealProposalReview(tx, projectId, actorUserId, {
+        ...wording,
+        links: input.validatedRefs.documentSectionIds.map(linkRefId => ({ linkType: "document_section", linkRefId }))
+      }, refs);
+      // A classifier can paraphrase the old wording. Preserve that observation
+      // separately from the exact passage presented for a replacement.
+      const inferred = this.toJsonObject(input.insight.oldUnderstandingJson);
       const proposal = await tx.specChangeProposal.create({
         data: {
           projectId,
@@ -156,9 +148,10 @@ export class CommunicationProposalsService {
           proposalType,
           status: "needs_review",
           sourceMessageCount: sourceMessageIds.length,
-          oldUnderstandingJson: this.toJsonObject(input.insight.oldUnderstandingJson),
-          newUnderstandingJson: this.toJsonObject(input.insight.newUnderstandingJson),
-          impactSummaryJson: this.toJsonObject(input.insight.impactSummaryJson),
+          lineageJson: review.lineageJson,
+          oldUnderstandingJson: review.oldUnderstandingJson && inferred
+            ? { ...review.oldUnderstandingJson, inferred } : review.oldUnderstandingJson ?? inferred,
+          ...wording,
           externalEvidenceRefsJson: [],
           decisionRecordId: decisionId
         }
@@ -196,31 +189,22 @@ export class CommunicationProposalsService {
       ];
       await tx.specChangeLink.createMany({ data: links });
 
-      if ((input.sourceKind ?? "message") === "thread") {
-        const updated = await tx.threadInsight.updateMany({
-          where: { id: insightId, projectId },
-          data: {
-            status: decisionId ? "converted_to_decision" : "converted_to_proposal",
-            generatedProposalId: proposal.id,
-            generatedDecisionId: decisionId
-          }
-        });
-        if (updated.count !== 1) {
-          throw new AppError(404, "Thread insight not found for project", "insight_not_found");
-        }
-      } else {
-        const updated = await tx.messageInsight.updateMany({
-          where: { id: insightId, projectId },
-          data: {
-            status: decisionId ? "converted_to_decision" : "converted_to_proposal",
-            generatedProposalId: proposal.id,
-            generatedDecisionId: decisionId
-          }
-        });
-        if (updated.count !== 1) {
-          throw new AppError(404, "Message insight not found for project", "insight_not_found");
-        }
-      }
+      // A second conversion that raced the lookup must roll back its own
+      // proposal and decision instead of replacing the first conversion.
+      const where = {
+        id: insightId, projectId, generatedProposalId: null, generatedDecisionId: null,
+        threadId: input.insight.threadId, updatedAt: input.insight.updatedAt,
+        summary: input.insight.summary, decisionStatement: input.insight.decisionStatement,
+        shouldCreateDecision: input.insight.shouldCreateDecision, shouldCreateProposal: input.insight.shouldCreateProposal
+      };
+      const data = {
+        status: decisionId ? "converted_to_decision" as const : "converted_to_proposal" as const,
+        generatedProposalId: proposal.id, generatedDecisionId: decisionId
+      };
+      const updated = input.sourceKind === "thread"
+        ? await tx.threadInsight.updateMany({ where, data })
+        : await tx.messageInsight.updateMany({ where: { ...where, messageId: input.messageId }, data });
+      if (updated.count !== 1) throw unavailableEvidence();
 
       return { proposalId: proposal.id, decisionId };
     });
@@ -256,54 +240,6 @@ export class CommunicationProposalsService {
     };
   }
 
-  private async findDuplicate(
-    projectId: string,
-    input: {
-      proposalType: ProposalType;
-      summary: string;
-      documentSectionIds: string[];
-      brainNodeIds: string[];
-      sourceMessageIds: string[];
-      decisionStatement: string | null;
-    }
-  ) {
-    const candidates = await this.prisma.specChangeProposal.findMany({
-      where: {
-        projectId,
-        proposalType: input.proposalType,
-        status: { in: ["needs_review", "accepted"] },
-        OR: [
-          { title: { contains: input.summary.slice(0, 40), mode: "insensitive" } },
-          { summary: { contains: input.summary.slice(0, 60), mode: "insensitive" } }
-        ]
-      },
-      include: { links: true },
-      orderBy: { createdAt: "desc" },
-      take: 25
-    });
-
-    return candidates.find((candidate) => {
-      const sectionIds = candidate.links.filter((link) => link.linkType === "document_section").map((link) => link.linkRefId);
-      const nodeIds = candidate.links.filter((link) => link.linkType === "brain_node").map((link) => link.linkRefId);
-      const messageIds = candidate.links.filter((link) => link.linkType === "message").map((link) => link.linkRefId);
-      if (messageIds.some((id) => input.sourceMessageIds.includes(id))) {
-        return true;
-      }
-      if (
-        input.proposalType === "decision_change" &&
-        input.decisionStatement &&
-        candidate.decisionRecordId &&
-        candidate.summary.toLowerCase().includes(input.decisionStatement.slice(0, 80).toLowerCase())
-      ) {
-        return true;
-      }
-      return (
-        sectionIds.some((id) => input.documentSectionIds.includes(id)) &&
-        nodeIds.some((id) => input.brainNodeIds.includes(id))
-      );
-    });
-  }
-
   private async ensureProposalMutation(projectId: string, actorUserId: string) {
     if (typeof this.projectService.ensureProjectTruthApprover === "function") {
       return this.projectService.ensureProjectTruthApprover(projectId, actorUserId);
@@ -331,35 +267,6 @@ export class CommunicationProposalsService {
 
   private toJsonObject(value: unknown) {
     return value && typeof value === "object" ? (value as object) : undefined;
-  }
-
-  private async updateInsightConversion(
-    projectId: string,
-    sourceKind: "message" | "thread",
-    insightId: string,
-    data: {
-      status: "superseded";
-      generatedProposalId: string;
-    }
-  ) {
-    if (sourceKind === "thread") {
-      const updated = await this.prisma.threadInsight.updateMany({
-        where: { id: insightId, projectId },
-        data
-      });
-      if (updated.count !== 1) {
-        throw new AppError(404, "Thread insight not found for project", "insight_not_found");
-      }
-      return;
-    }
-
-    const updated = await this.prisma.messageInsight.updateMany({
-      where: { id: insightId, projectId },
-      data
-    });
-    if (updated.count !== 1) {
-      throw new AppError(404, "Message insight not found for project", "insight_not_found");
-    }
   }
 
   private async validateProjectRefs(

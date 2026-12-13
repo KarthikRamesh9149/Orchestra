@@ -12,18 +12,16 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Link, useSearchParams } from "react-router-dom";
 import Avatar from "../components/ui/Avatar";
 import { OperationalStateNotice } from "../components/ui/OperationalStateNotice";
 import { useAuth } from "../context/AuthContext";
 import { useAccessibleDialog } from "../hooks/useAccessibleDialog";
 import {
-  acceptTimelineProposal,
   createProjectTimelineEvent,
   getProjectTimeline,
   loadOperationalState,
-  rejectTimelineProposal,
   type OperationalState,
 } from "../lib/api/timeline";
 import type { TimelineEvent, TimelineSource } from "../lib/types/timeline";
@@ -143,39 +141,6 @@ function Attribution({
         <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-[var(--text-muted)]">{displayRef}</span>
         <span className="ml-1 flex-shrink-0 font-mono text-[10px] text-[var(--text-muted)]">{timeAgo(event.timestamp)}</span>
       </div>
-    </div>
-  );
-}
-
-// ─── Pending Actions ──────────────────────────────────────────────────────────
-
-function PendingActions({
-  onApprove,
-  onReject,
-  pending,
-}: {
-  onApprove: () => void;
-  onReject: () => void;
-  pending: boolean;
-}) {
-  return (
-    <div className="mt-3 flex items-center gap-2">
-      <button
-        type="button"
-        onClick={onApprove}
-        disabled={pending}
-        className="rounded-full bg-[var(--teal)] px-4 py-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-white transition-opacity hover:opacity-90"
-      >
-        {pending ? "Saving…" : "Approve"}
-      </button>
-      <button
-        type="button"
-        onClick={onReject}
-        disabled={pending}
-        className="rounded-full border border-[rgba(158,59,46,0.2)] px-4 py-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--red-text)] transition-colors hover:border-[var(--red-text)]"
-      >
-        {pending ? "Saving…" : "Reject"}
-      </button>
     </div>
   );
 }
@@ -320,24 +285,18 @@ function EventCard({
   isRight,
   isDetailed,
   approved,
-  onApprove,
-  onReject,
   dimmed = false,
   pulseIndex = -1,
   selected,
-  actionPending,
   onSelect,
 }: {
   event: TimelineEvent;
   isRight: boolean;
   isDetailed: boolean;
   approved: boolean;
-  onApprove: () => void;
-  onReject: () => void;
   dimmed?: boolean;
   pulseIndex?: number;
   selected: boolean;
-  actionPending: boolean;
   onSelect: () => void;
 }) {
   const sourceColor = SOURCE_COLORS[event.source];
@@ -399,7 +358,12 @@ function EventCard({
       {event.diff && event.diff.length > 0 && <DiffBlock diffs={event.diff} />}
 
       {/* Pending actions */}
-      {isPending && <PendingActions onApprove={onApprove} onReject={onReject} pending={actionPending} />}
+      {isPending && event.proposalId && (
+        <Link to={"/truth-inbox/" + encodeURIComponent("proposal:" + event.proposalId)}
+          className="mt-3 inline-flex rounded-full bg-[var(--teal)] px-4 py-2 text-xs font-medium text-white">
+          Review proposal
+        </Link>
+      )}
 
       {/* Attribution */}
       <Attribution event={event} approved={approved} />
@@ -584,6 +548,57 @@ function SourceFilter({
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
 
+  const trigger = useRef<HTMLButtonElement>(null);
+  const menuId = useId();
+  const entry = useRef<"current" | "first" | "last">("current");
+  const items = () => Array.from(ref.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]') ?? []);
+  const close = () => {
+    setOpen(false);
+    trigger.current?.focus({preventScroll:true});
+  };
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const rows = items();
+    const target = entry.current === "last" ? rows[rows.length - 1] : entry.current === "first" ? rows[0]
+      : rows.find(row => row.getAttribute("aria-checked") === "true") ?? rows[0];
+    target?.focus();
+  }, [open]);
+
+  const navigate = (event: React.KeyboardEvent) => {
+    if (event.ctrlKey || event.altKey || event.metaKey) return;
+    const key = event.key;
+    if (!open) {
+      if (key !== "ArrowDown" && key !== "ArrowUp") return;
+      event.preventDefault();
+      entry.current = key === "ArrowUp" ? "last" : "first";
+      setOpen(true);
+      return;
+    }
+    if (key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+      return;
+    }
+    const rows = items();
+    if (!rows.length) return;
+    const index = rows.findIndex(row => row === document.activeElement);
+    let target: HTMLButtonElement | undefined;
+    if (key === "Home") target = rows[0];
+    else if (key === "End") target = rows[rows.length - 1];
+    else if (key === "ArrowDown") target = rows[(index + 1) % rows.length];
+    else if (key === "ArrowUp") target = rows[(index - 1 + rows.length) % rows.length];
+    else if (key.length === 1 && key.trim()) {
+      const next = index + 1;
+      target = [...rows.slice(next), ...rows.slice(0, next)].find(row =>
+        row.textContent?.trim().toLowerCase().startsWith(key.toLowerCase()));
+    }
+    if (!target) return;
+    event.preventDefault();
+    target.focus();
+  };
+
   useEffect(() => {
     const handler = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
@@ -602,49 +617,54 @@ function SourceFilter({
   const label = options.find((option) => option.value === value)?.label ?? "All Sources";
 
   return (
-    <div ref={ref} className="relative" onKeyDown={(event) => { if (event.key === "Escape") setOpen(false); }}>
+    <div ref={ref} className="relative" onKeyDown={navigate}>
       <button
+        ref={trigger}
         type="button"
+        aria-controls={open ? menuId : undefined}
         aria-expanded={open}
         aria-haspopup="menu"
-        onClick={() => setOpen((o) => !o)}
+        onMouseDown={event => { if (open && event.button === 0) event.preventDefault(); }}
+        onClick={() => {
+          if (open) close();
+          else { entry.current = "current"; setOpen(true); }
+        }}
         className="flex h-[38px] items-center gap-2 rounded-full border border-[var(--border-soft)] bg-[var(--bg-card)] px-4 font-mono text-[10px] uppercase tracking-[0.12em] text-[var(--text-default)] transition-colors hover:border-[#C84A1F]"
       >
         {label}
         <ChevronDown size={12} strokeWidth={2} />
       </button>
-      <AnimatePresence>
-        {open && (
-          <motion.div
-            role="menu"
-            aria-label="Timeline source filter"
-            initial={{ opacity: 0, y: 4 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 4 }}
-            transition={{ duration: 0.12 }}
-            className="absolute right-0 top-full z-50 mt-1 min-w-[140px] overflow-hidden rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] shadow-[0_8px_24px_rgba(0,0,0,0.06)]"
-          >
-            {options.map((opt) => (
-              <button
-                key={opt.value}
-                type="button"
-                role="menuitemradio"
-                aria-checked={value === opt.value}
-                onClick={() => { onChange(opt.value); setOpen(false); }}
-                className={[
-                  "flex w-full items-center px-4 py-2.5 font-mono text-[11px] uppercase tracking-[0.12em] transition-colors hover:bg-[var(--bg-inset)]",
-                  value === opt.value ? "text-[var(--terracotta-text)]" : "text-[var(--text-default)]",
-                ].join(" ")}
-              >
-                {opt.value !== "all" && (
-                  <span className="mr-2 h-1.5 w-1.5 rounded-full" style={{ background: SOURCE_COLORS[opt.value as TimelineSource] }} />
-                )}
-                {opt.label}
-              </button>
-            ))}
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {open && (
+        <div
+          id={menuId}
+          role="menu"
+          aria-label="Timeline source filter"
+          onBlur={event => {
+            if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setOpen(false);
+          }}
+          className="absolute right-0 top-full z-50 mt-1 max-h-[min(18rem,50dvh)] min-w-[148px] overflow-y-auto overscroll-contain rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] shadow-[0_8px_24px_rgba(0,0,0,0.06)]"
+        >
+          {options.map((opt) => (
+            <button
+              key={opt.value}
+              type="button"
+              role="menuitemradio"
+              tabIndex={-1}
+              aria-checked={value === opt.value}
+              onClick={() => { close(); onChange(opt.value); }}
+              className={[
+                "flex w-full items-center px-4 py-2.5 font-mono text-[11px] uppercase tracking-[0.12em] transition-colors focus-visible:-outline-offset-2 hover:bg-[var(--bg-inset)]",
+                value === opt.value ? "text-[var(--terracotta-text)]" : "text-[var(--text-default)]",
+              ].join(" ")}
+            >
+              {opt.value !== "all" && (
+                <span className="mr-2 h-1.5 w-1.5 rounded-full" style={{ background: SOURCE_COLORS[opt.value as TimelineSource] }} />
+              )}
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -655,24 +675,18 @@ function TimelineList({
   events,
   isDetailed,
   isNarrow,
-  onApprove,
-  onReject,
   matchingIds,
   animState,
   chips,
-  actionPendingIds,
   selectedEventId,
   onSelectEvent,
 }: {
   events: TimelineEvent[];
   isDetailed: boolean;
   isNarrow: boolean;
-  onApprove: (id: string) => void;
-  onReject: (id: string) => void;
   matchingIds: Set<string>;
   animState: FilterAnimState;
   chips: FilterChip[];
-  actionPendingIds: Set<string>;
   selectedEventId: string | null;
   onSelectEvent: (id: string) => void;
 }) {
@@ -702,6 +716,7 @@ function TimelineList({
                 <motion.div
                   key={event.id}
                   id={`event-${event.id}`}
+                  tabIndex={-1}
                   layout
                   initial={{ opacity: 0, x: 8 }}
                   animate={{ opacity: 1, x: 0 }}
@@ -723,12 +738,9 @@ function TimelineList({
                     isRight={true}
                     isDetailed={isDetailed}
                     approved={event.status === "approved" && Boolean(event.approvedBy)}
-                    onApprove={() => onApprove(event.id)}
-                    onReject={() => onReject(event.id)}
                     dimmed={isHighlighting && !matchingIds.has(event.id)}
                     pulseIndex={isHighlighting && matchingIds.has(event.id) ? matchingArr.indexOf(event.id) : -1}
                     selected={selectedEventId === event.id}
-                    actionPending={actionPendingIds.has(event.id)}
                     onSelect={() => onSelectEvent(event.id)}
                   />
                 </motion.div>
@@ -762,6 +774,7 @@ function TimelineList({
               <motion.div
                 key={event.id}
                 id={`event-${event.id}`}
+                tabIndex={-1}
                 layout
                 initial={{ opacity: 0, y: 12 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -787,12 +800,9 @@ function TimelineList({
                         isRight={false}
                         isDetailed={isDetailed}
                         approved={event.status === "approved" && Boolean(event.approvedBy)}
-                        onApprove={() => onApprove(event.id)}
-                        onReject={() => onReject(event.id)}
                         dimmed={isHighlighting && !matchingIds.has(event.id)}
                         pulseIndex={isHighlighting && matchingIds.has(event.id) ? matchingArr.indexOf(event.id) : -1}
                         selected={selectedEventId === event.id}
-                        actionPending={actionPendingIds.has(event.id)}
                         onSelect={() => onSelectEvent(event.id)}
                       />
                       {/* Connector line at title height */}
@@ -826,12 +836,9 @@ function TimelineList({
                         isRight={true}
                         isDetailed={isDetailed}
                         approved={event.status === "approved" && Boolean(event.approvedBy)}
-                        onApprove={() => onApprove(event.id)}
-                        onReject={() => onReject(event.id)}
                         dimmed={isHighlighting && !matchingIds.has(event.id)}
                         pulseIndex={isHighlighting && matchingIds.has(event.id) ? matchingArr.indexOf(event.id) : -1}
                         selected={selectedEventId === event.id}
-                        actionPending={actionPendingIds.has(event.id)}
                         onSelect={() => onSelectEvent(event.id)}
                       />
                     </div>
@@ -857,6 +864,11 @@ function TimelineList({
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
 export function TimelinePage() {
+  const {activeProject, user} = useAuth();
+  return <ProjectTimeline key={JSON.stringify([user?.id,activeProject?.id,activeProject?.projectRole])} />;
+}
+
+function ProjectTimeline() {
   const containerRef = useRef<HTMLDivElement>(null);
   const [searchParams, setSearchParams] = useSearchParams();
   const prefersReducedMotion = useReducedMotion();
@@ -871,8 +883,6 @@ export function TimelinePage() {
   const [allEvents, setAllEvents] = useState<TimelineEvent[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [timelineState, setTimelineState] = useState<OperationalState<TimelineEvent[]>>({ state: "loading" });
-  const [actionPendingIds, setActionPendingIds] = useState<Set<string>>(new Set());
-  const [actionError, setActionError] = useState<string | null>(null);
   const [matchingIds, setMatchingIds] = useState<Set<string>>(new Set());
   // Proactive suggestion — pulse panel once after scrolling past 3 events
   const panelPulsedRef = useRef(false);
@@ -890,7 +900,7 @@ export function TimelinePage() {
         (events) => events.length === 0
       );
       setTimelineState(state);
-      if (state.state === "ready" || state.state === "empty") setAllEvents(state.data);
+      setAllEvents(state.state === "ready" || state.state === "empty" ? state.data : []);
     } finally {
       setIsLoading(false);
     }
@@ -911,12 +921,8 @@ export function TimelinePage() {
   }, [searchParams]);
 
   useEffect(() => {
-    const eventId = searchParams.get("event");
-    if (!eventId || allEvents.length === 0) return;
-    setTimeout(() => {
-      document.getElementById(`event-${eventId}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
-    }, 300);
-  }, [allEvents, searchParams]);
+    if (searchParams.has("event") || searchParams.has("decision")) setViewMode("detailed");
+  }, [searchParams]);
 
   useEffect(() => {
     if (searchParams.get("addEvent") !== "1") return;
@@ -996,9 +1002,9 @@ export function TimelinePage() {
   const availableSources = useMemo(() => Array.from(new Set(allEvents.map((event) => event.source)))
     .sort((left, right) => SOURCE_META[left].label.localeCompare(SOURCE_META[right].label)), [allEvents]);
 
-  const selectedEventId = searchParams.get("event");
   const selectEvent = (eventId: string) => {
     const next = new URLSearchParams(searchParams);
+    next.delete("decision");
     next.set("event", eventId);
     setSearchParams(next, { replace: true });
   };
@@ -1006,6 +1012,7 @@ export function TimelinePage() {
   const clearSelectedEvent = () => {
     const next = new URLSearchParams(searchParams);
     next.delete("event");
+    next.delete("decision");
     setSearchParams(next, { replace: true });
   };
 
@@ -1024,39 +1031,24 @@ export function TimelinePage() {
     return preFilteredEvents;
   }, [preFilteredEvents, chips, animState]);
 
-  const handleApprove = async (id: string) => {
-    const event = allEvents.find((e) => e.id === id);
-    if (projectId && event?.proposalId) {
-      setActionError(null);
-      setActionPendingIds((prev) => new Set([...prev, id]));
-      try {
-        await acceptTimelineProposal(projectId, event.proposalId);
-        await loadTimeline();
-      } catch (error) {
-        setActionError(error instanceof Error ? error.message : "Could not approve this proposal.");
-      } finally {
-        setActionPendingIds((prev) => { const next = new Set(prev); next.delete(id); return next; });
-      }
-      return;
-    }
-  };
-
-  const handleReject = async (id: string) => {
-    const event = allEvents.find((e) => e.id === id);
-    if (projectId && event?.proposalId) {
-      setActionError(null);
-      setActionPendingIds((prev) => new Set([...prev, id]));
-      try {
-        await rejectTimelineProposal(projectId, event.proposalId);
-        await loadTimeline();
-      } catch (error) {
-        setActionError(error instanceof Error ? error.message : "Could not reject this proposal.");
-      } finally {
-        setActionPendingIds((prev) => { const next = new Set(prev); next.delete(id); return next; });
-      }
-      return;
-    }
-  };
+  const requestedDecision = searchParams.get("decision");
+  const requestedEvent = searchParams.get("event");
+  const linkCount = searchParams.getAll("event").length + searchParams.getAll("decision").length;
+  const linkedRows = linkCount === 1 ? filteredEvents.filter(row => {
+    const target = row.openTarget;
+    if (requestedDecision) return target?.targetType === "decision_record" && target.targetRef.decisionRecordId === requestedDecision;
+    return requestedEvent && (row.id === requestedEvent ||
+      (target?.targetType === "project_event" && target.targetRef.eventId === requestedEvent));
+  }) : [];
+  const selectedEventId = linkedRows.length === 1 ? linkedRows[0].id : null;
+  const linkedNotice = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    if (!linkCount || isLoading || timelineState.state === "loading") return;
+    const target = selectedEventId && document.getElementById(`event-${selectedEventId}`);
+    const element = target && containerRef.current?.contains(target) ? target : linkedNotice.current;
+    element?.focus({preventScroll: true});
+    element?.scrollIntoView?.({behavior: prefersReducedMotion ? "auto" : "smooth", block: "center"});
+  }, [selectedEventId, linkCount, isLoading, timelineState.state, prefersReducedMotion, isNarrow, requestedEvent, requestedDecision]);
 
   const handleAddEvent = async (form: {
     title: string;
@@ -1082,14 +1074,14 @@ export function TimelinePage() {
         <div>
           <p className="font-mono text-[11px] uppercase tracking-[0.18em] text-[var(--terracotta-text)]">Timeline</p>
           <h1 className="mt-1.5 font-sans text-[30px] font-medium leading-none tracking-tight text-[var(--text-default)] sm:text-[36px]">
-            Project memory
+            Decision log
           </h1>
           <div className="mt-2 flex flex-col gap-1">
             <div className="h-px w-16 bg-[#C84A1F]" />
             <div className="h-px w-8 bg-[var(--border-soft)]" />
           </div>
           <p className="mt-2 font-sans text-[13px] text-[var(--text-muted)]">
-            Every decision, every change, every source. One thread of truth.
+            Review recorded decisions and the source events behind them.
           </p>
         </div>
 
@@ -1132,12 +1124,13 @@ export function TimelinePage() {
       </header>
 
       <div className="mt-6">
-        {actionError ? <p role="alert" className="mb-4 rounded-lg border border-[#C84A1F]/20 bg-[#FBEEE8] px-4 py-3 font-sans text-[12px] text-[var(--terracotta-text)]">{actionError}</p> : null}
 
-        {selectedEventId ? (
+        {linkCount > 0 && !isLoading && timelineState.state !== "loading" ? (
           <div className="mb-4 flex flex-col items-start gap-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-card)] px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between">
-            <p className="font-sans text-[12px] text-[var(--text-default)]">
-              {allEvents.some((event) => event.id === selectedEventId) ? "Linked event highlighted." : "The linked event is unavailable in this project or filter."}
+            <p ref={linkedNotice} tabIndex={-1} role="status" className="font-sans text-[12px] text-[var(--text-default)]">
+              {requestedDecision !== null
+                ? selectedEventId ? "Linked decision highlighted." : "The linked decision is unavailable in this project or filter."
+                : selectedEventId ? "Linked event highlighted." : "The linked event is unavailable in this project or filter."}
             </p>
             <button type="button" onClick={clearSelectedEvent} className="font-mono text-[10px] uppercase tracking-[0.12em] text-[var(--terracotta-text)]">Clear event link</button>
           </div>
@@ -1187,12 +1180,9 @@ export function TimelinePage() {
             events={filteredEvents}
             isDetailed={viewMode === "detailed"}
             isNarrow={isNarrow}
-            onApprove={handleApprove}
-            onReject={handleReject}
             matchingIds={matchingIds}
             animState={animState}
             chips={chips}
-            actionPendingIds={actionPendingIds}
             selectedEventId={selectedEventId}
             onSelectEvent={selectEvent}
           />

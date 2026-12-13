@@ -1,3 +1,4 @@
+import { emptyInbox, emptyResearchPage } from "./fixtures";
 import { expect, test, type Route } from "@playwright/test";
 
 const projectId = "truth-project";
@@ -54,8 +55,10 @@ test.beforeEach(async ({ page }) => {
     )) return rejectWrite(route);
     if (method === "PATCH" && pathname === `/v1/projects/${projectId}/settings`) return rejectWrite(route);
 
+    if (pathname.endsWith("/context")) return route.fulfill({ json: emptyResearchPage });
+    if (pathname.endsWith("/truth-inbox")) return fulfill(route, emptyInbox);
     if (pathname === "/v1/auth/csrf") return fulfill(route, { csrfToken: "truth-csrf" });
-    if (pathname === "/v1/auth/me") return fulfill(route, {
+    const user = {
       id: userId,
       orgId: "truth-org",
       email: "truth@example.test",
@@ -63,8 +66,8 @@ test.beforeEach(async ({ page }) => {
       globalRole: "owner",
       workspaceRoleDefault: "manager",
       emailVerified: false,
-    });
-    if (pathname === "/v1/me/workspaces") return fulfill(route, [{
+    };
+    const workspaces = [{
       projectId,
       name: workspaceName,
       slug: "truth-sentinel-workspace",
@@ -73,7 +76,13 @@ test.beforeEach(async ({ page }) => {
       organizationSlug: "truth-sentinel-org",
       role: "manager",
       current: true,
-    }]);
+    }];
+    if (pathname === "/v1/auth/bootstrap" && request.method() === "POST") {
+      expect(request.postDataJSON()).toEqual({ sessionMode: "browser" });
+      return fulfill(route, { user, workspaces });
+    }
+    if (pathname === "/v1/auth/me") return fulfill(route, user);
+    if (pathname === "/v1/me/workspaces") return fulfill(route, workspaces);
     if (pathname === "/v1/me/profile") return fulfill(route, {
       userId,
       displayName,
@@ -139,6 +148,7 @@ test("empty workspace renders only authoritative empty states across major beta 
   await assertNoFabrication();
 
   await page.goto("/memory");
+  await page.getByRole("button", { name: "Source list", exact: true }).click();
   await expect(page.getByText("0 docs · 0 connectors")).toBeVisible();
   await expect(page.getByText("No documents uploaded yet. Drag a PDF or DOCX above to get started.")).toBeVisible();
   await assertNoFabrication();
@@ -149,8 +159,8 @@ test("empty workspace renders only authoritative empty states across major beta 
   await assertNoFabrication();
 
   await page.goto("/settings");
-  await expect(page.getByText(workspaceName, { exact: true })).toBeVisible();
-  await expect(page.getByText(displayName, { exact: true })).toBeVisible();
+  await expect(page.locator("#workspace").getByText(workspaceName, { exact: true })).toBeVisible();
+  await expect(page.getByRole("main").getByText(displayName, { exact: true })).toBeVisible();
   await expect(page.getByText("Team (0)")).toBeVisible();
   await expect(page.getByText("No integrations are available for this workspace.")).toBeVisible();
   await expect(page.getByText("No supported Google, GitHub, or Microsoft accounts are linked.")).toBeVisible();
@@ -190,12 +200,13 @@ test("rejected writes never become visible success and remain absent after reloa
   await page.locator("#workspace input").first().fill("Rejected Sentinel Rename");
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText("[PERSISTENCE_REJECTED] Write rejected by authoritative backend.");
-  await expect(page.getByText(workspaceName, { exact: true })).toBeVisible();
+  await expect(page.locator("#workspace").getByText(workspaceName, { exact: true })).toBeVisible();
   await page.reload();
-  await expect(page.getByText(workspaceName, { exact: true })).toBeVisible();
+  await expect(page.locator("#workspace").getByText(workspaceName, { exact: true })).toBeVisible();
   await expect(page.getByText("Rejected Sentinel Rename", { exact: true })).toHaveCount(0);
 
   await page.goto("/memory");
+  await page.getByRole("button", { name: "Source list", exact: true }).click();
   await page.locator('input[type="file"]').setInputFiles({ name: "rejected-sentinel.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4 synthetic") });
   await Promise.all([
     page.waitForResponse((response) => response.url().endsWith(`/v1/projects/${projectId}/documents/upload`) && response.status() === 503),

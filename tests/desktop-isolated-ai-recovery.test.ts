@@ -2,9 +2,30 @@ import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 // @ts-expect-error The standalone qualification script has no TypeScript declarations.
-import { parseRecoveryArgs, preservedEarlierMessages } from "../scripts/desktop/qualify-isolated-ai-recovery.mjs";
+import { durableResearchClaim, parseRecoveryArgs, preservedEarlierMessages } from "../scripts/desktop/qualify-isolated-ai-recovery.mjs";
 
 describe("isolated AI recovery pure helpers", () => {
+  describe("durableResearchClaim", () => {
+    const before = { jobs: [{ id: "job", runId: "run", status: "queued", attempts: 0 }],
+      runs: [{ id: "run", status: "queued", resultsHash: null, leaseOwnerPresent: false }], completionAudits: 2 };
+    const after = { jobs: [{ ...before.jobs[0], status: "running", attempts: 1, leaseUntil: 200 }],
+      runs: [{ ...before.runs[0], status: "running", leaseOwnerPresent: true, leaseExpiresAt: 500, errorPresent: false }],
+      completionAudits: 2 };
+    it("requires both live leases, the matching first attempt and no partial publication", () => {
+      const check = (state: object) => durableResearchClaim(before, state, "job", "run", 100);
+      expect(check(after)).toBe(true);
+      for (const patch of [{ status: "queued" }, { attempts: 2 }, { runId: "other" }, { leaseUntil: 100 }]) {
+        expect(check({ ...after, jobs: [{ ...after.jobs[0], ...patch }] })).toBe(false);
+      }
+      for (const patch of [{ id: "other" }, { status: "queued" }, { leaseOwnerPresent: false }, { leaseExpiresAt: 100 },
+        { resultsHash: "partial" }, { errorPresent: true }]) {
+        expect(check({ ...after, runs: [{ ...after.runs[0], ...patch }] })).toBe(false);
+      }
+      expect(check({ ...after, completionAudits: 3 })).toBe(false);
+      expect(durableResearchClaim(after, after, "job", "run", 100)).toBe(false);
+    });
+  });
+
   describe("parseRecoveryArgs", () => {
     it("defaults only to this checkout's absolute build paths", () => {
       const repository = fileURLToPath(new URL("..", import.meta.url));

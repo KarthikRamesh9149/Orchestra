@@ -13,7 +13,7 @@ import {
   UserPlus,
   X,
 } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { BiLogoMicrosoftTeams } from "react-icons/bi";
 import {
   SiClickup,
@@ -61,6 +61,7 @@ import {
   type OperationalState,
 } from "../lib/api/settings";
 import { ApiError } from "../lib/api/client";
+import { operationalError } from "../lib/api/operationalState";
 import SharedGitHubRepositories from '../components/settings/SharedGitHubRepositories';
 import type { Integration, Member, MemberRole, Workspace as IntWorkspace, WorkspaceInvite } from "../lib/types/integrations";
 import type { LinkedAccount, Session, User } from "../lib/types/profile";
@@ -208,7 +209,7 @@ function IntegrationsSection() {
   };
 
   return (
-    <section id="integrations">
+    <section id="integrations" tabIndex={-1} aria-label="Integrations">
       <p className={`${EYEBROW} mb-4`}>Integrations</p>
       {integrationState.state === "loading" ? (
         <p className="font-mono text-[11px] text-[var(--text-faint)]">Loading integrations…</p>
@@ -303,9 +304,83 @@ function IntegrationsSection() {
 // ─── Workspace section ────────────────────────────────────────────────────────
 
 function WorkspaceSection() {
-  const { activeProject, refreshProject } = useAuth();
-  const projectId = activeProject?.id;
-  const canManage = activeProject?.projectRole === "manager";
+  const { user, activeProject, status, workspaceBusy } = useAuth();
+  const membership = activeProject?.members?.find(member => member.userId === user?.id);
+  const orgId = user?.orgId ?? user?.organization?.id;
+  if (!user?.id || !activeProject?.id || workspaceBusy || (status && status !== "authenticated") ||
+      (user.organization?.id && user.organization.id !== orgId) ||
+      (orgId && activeProject.organizationId && orgId !== activeProject.organizationId) ||
+      membership?.isActive === false || (membership && membership.projectRole !== activeProject.projectRole)) {
+    return <WorkspaceNotice />;
+  }
+  // Discard the entire form, including animation state and one-time secrets,
+  // in the same commit as an identity, tenant, project or authority change.
+  const scope = JSON.stringify([user.id, orgId, user.organization?.id, user.globalRole, user.workspaceRoleDefault,
+    activeProject.organizationId, activeProject.id, activeProject.projectRole, membership?.projectRole, isDesktop()]);
+  return <WorkspaceAccess key={scope} projectId={activeProject.id} canManage={activeProject.projectRole === "manager"} />;
+}
+
+function WorkspaceNotice({ onRetry }: { onRetry?: () => void }) {
+  return (
+    <section id="workspace" tabIndex={-1} aria-label="Workspace">
+      <p className={`${EYEBROW} mb-4`}>Workspace</p>
+      {onRetry && <OperationalStateNotice onRetry={onRetry} value={{
+        state: "forbidden",
+        error: { code: "workspace_access_changed", status: null, message: "Workspace access changed. Check your permissions and try again." },
+      }} />}
+    </section>
+  );
+}
+
+type WorkspaceScope = { projectId: string; canManage: boolean };
+
+function WorkspaceAccess(props: WorkspaceScope) {
+  const [denied, setDenied] = useState(false);
+  const onDenied = useCallback(() => setDenied(true), []);
+  return denied
+    ? <WorkspaceNotice onRetry={() => setDenied(false)} />
+    : <WorkspacePanel {...props} onDenied={onDenied} />;
+}
+
+function workspaceRequests({ projectId, canManage }: WorkspaceScope, onDenied: () => void) {
+  const scope = { active: true, lastRead: 0, lastMutation: 0 };
+  const deny = () => {
+    if (!scope.active) return;
+    scope.active = false;
+    onDenied();
+  };
+  const checkError = (error: unknown) => {
+    if (error instanceof ApiError && ([401, 403, 404, 410].includes(error.status) ||
+        /access_denied|forbidden|manager_access_required|session_revoked/i.test(error.code))) deny();
+  };
+  // Observe every sibling, including a late 403 after Promise.all already
+  // rejected on a transient failure in another response.
+  const readFailure = (error: unknown): never => { checkError(error); throw error; };
+  const readTeam = async () => {
+    const serial = ++scope.lastRead;
+    const [members, invites] = await Promise.all([
+      getMembersList(projectId).then(list => {
+        if (canManage && list.some(member => member.isCurrentUser && member.role !== "manager")) deny();
+        return list;
+      }, readFailure),
+      canManage && !isDesktop() ? listWorkspaceInvites(projectId).catch(readFailure) : [],
+    ]);
+    return scope.active && serial === scope.lastRead ? { members, invites } : null;
+  };
+  return { scope, deny, checkError, readFailure, readTeam };
+}
+
+type WorkspaceRequests = ReturnType<typeof workspaceRequests>;
+
+function currentInvite(invite: WorkspaceInvite | null, items: WorkspaceInvite[]) {
+  return invite && invite.state === "pending" && items.some(row =>
+    row.id === invite.id && row.invitedEmail === invite.invitedEmail && row.state === "pending"
+  ) ? invite : null;
+}
+
+function WorkspacePanel({ projectId, canManage, onDenied }: WorkspaceScope & { onDenied: () => void }) {
+  const { refreshProject } = useAuth();
+  const requests = useRef<WorkspaceRequests | null>(null);
   const [workspace, setWorkspace] = useState<IntWorkspace | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
   const [invites, setInvites] = useState<WorkspaceInvite[]>([]);
@@ -323,162 +398,142 @@ function WorkspaceSection() {
   const [copied, setCopied] = useState(false);
   const { add: showToast } = useToastStore();
 
-  const refreshTeam = useCallback(async () => {
-    if (!projectId) return;
-    const [list, inviteList] = await Promise.all([
-      getMembersList(projectId),
-      canManage && !isDesktop() ? listWorkspaceInvites(projectId) : Promise.resolve([]),
-    ]);
-    setMembers(list);
-    setInvites(inviteList);
-  }, [canManage, projectId]);
-
-  useEffect(() => {
-    let active = true;
-    setLoading(true);
+  useLayoutEffect(() => {
+    const access = workspaceRequests({ projectId, canManage }, onDenied);
+    requests.current = access;
     void (async () => {
       try {
-        if (projectId) {
-          const [ws, list, inviteList] = await Promise.all([
-            getWorkspace(projectId),
-            getMembersList(projectId),
-            canManage && !isDesktop() ? listWorkspaceInvites(projectId) : Promise.resolve([]),
-          ]);
-          if (active) {
-            setWorkspace(ws);
-            setNameValue(ws.name);
-            setMembers(list);
-            setInvites(inviteList);
-          }
-        }
-      } catch (caught) {
-        if (active) {
-          const state = await loadOperationalState<never>(async () => { throw caught; }, () => false);
-          if (state.state !== "loading" && state.state !== "ready" && state.state !== "empty") setWorkspaceError(state);
-        }
+        const [ws, team] = await Promise.all([
+          getWorkspace(projectId).catch(access.readFailure),
+          access.readTeam(),
+        ]);
+        if (!access.scope.active || !team) return;
+        if (ws.id !== projectId) return access.deny();
+        setWorkspace(ws);
+        setNameValue(ws.name);
+        setMembers(team.members);
+        setInvites(team.invites);
+      } catch (error) {
+        if (access.scope.active) setWorkspaceError(operationalError(error));
       } finally {
-        if (active) setLoading(false);
+        if (access.scope.active) setLoading(false);
       }
     })();
-    return () => { active = false; };
-  }, [canManage, projectId]);
+    return () => { access.scope.active = false; };
+  }, [canManage, projectId, onDenied]);
 
-  const handleNameSave = async () => {
-    if (!workspace || !projectId || !canManage || nameValue.trim().length < 2) return;
-    setMutating("workspace-name");
-    setMutationError(null);
-    try {
-      const saved = await updateWorkspace(projectId, { name: nameValue.trim() });
-      setWorkspace(saved);
-      setNameValue(saved.name);
-      await refreshProject();
-      setEditingName(false);
-      showToast("Workspace name updated", "success");
-    } catch (caught) {
-      setNameValue(workspace.name);
-      setEditingName(false);
-      setMutationError(mutationErrorLabel(caught));
-    } finally {
-      setMutating(null);
-    }
-  };
-
-  const handleCopySlug = async () => {
-    if (!workspace) return;
-    try {
-      await copyText(workspace.slug);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch { showToast("Workspace slug could not be copied.", "error"); }
-  };
-
-  const handleInvite = async () => {
-    if (!projectId || !canManage || !inviteEmail.trim()) return;
-    const email = inviteEmail.trim();
-    setMutating("invite");
-    setMutationError(null);
-    try {
-      const invite = await inviteMember(projectId, email, inviteRole, inviteRole === "dev" && inviteCanApprove);
-      setLatestInvite(invite);
-      setInviteEmail("");
-      setInviteCanApprove(false);
-      setShowInvite(false);
-      await refreshTeam();
-      showToast(invite.emailDeliveryStatus === "sent" ? `Secure invitation emailed to ${email}` : `Invitation created for ${email}; manual delivery is required`, invite.emailDeliveryStatus === "sent" ? "success" : "info");
-    } catch (caught) {
-      setMutationError(mutationErrorLabel(caught));
-    } finally {
-      setMutating(null);
-    }
-  };
-
-  const handleRemove = async (id: string, name: string) => {
-    if (!projectId || !canManage || !window.confirm(`Remove ${name} from this workspace?`)) return;
+  const mutate = async (id: string, action: (access: WorkspaceRequests) => Promise<void>) => {
+    const access = requests.current;
+    if (!access?.scope.active || !canManage) return;
+    const serial = ++access.scope.lastMutation;
     setMutating(id);
     setMutationError(null);
     try {
-      await removeMember(projectId, id);
-      await refreshTeam();
-      showToast(`${name} removed`, "success");
-    } catch (caught) {
-      setMutationError(mutationErrorLabel(caught));
+      await action(access);
+    } catch (error) {
+      access.checkError(error);
+      if (!access.scope.active || serial !== access.scope.lastMutation) return;
+      if (id === "workspace-name" && workspace) {
+        setNameValue(workspace.name);
+        setEditingName(false);
+      }
+      setMutationError(mutationErrorLabel(error));
     } finally {
-      setMutating(null);
+      if (access.scope.active && serial === access.scope.lastMutation) setMutating(null);
     }
   };
 
-  const handleRoleChange = async (member: Member, role: MemberRole) => {
-    if (!projectId || !canManage || role === member.role) return;
-    if (!window.confirm(`Change ${member.name}'s role from ${member.role} to ${role}?`)) return;
-    setMutating(member.id);
-    setMutationError(null);
+  const refreshTeam = async (access: WorkspaceRequests, created?: WorkspaceInvite) => {
+    if (!access.scope.active) return false;
+    const team = await access.readTeam();
+    if (!access.scope.active || !team) return false;
+    setMembers(team.members);
+    setInvites(team.invites);
+    setLatestInvite(previous => currentInvite(created ?? previous, team.invites));
+    return true;
+  };
+
+  const handleNameSave = async () => {
+    if (!workspace || nameValue.trim().length < 2 || mutating === "workspace-name") return;
+    await mutate("workspace-name", async access => {
+      const saved = await updateWorkspace(projectId, { name: nameValue.trim() });
+      if (!access.scope.active) return;
+      if (saved.id !== projectId) return access.deny();
+      const selected = await refreshProject(() => access.scope.active);
+      if (!access.scope.active) return;
+      if (selected && (selected.id !== projectId || selected.projectRole !== "manager")) return access.deny();
+      setWorkspace(saved);
+      setNameValue(saved.name);
+      setEditingName(false);
+      showToast("Workspace name updated", "success");
+    });
+  };
+
+  const handleCopySlug = async () => {
+    const access = requests.current;
+    if (!access?.scope.active || !workspace) return;
     try {
-      await updateMemberRole(projectId, member.id, role);
-      await refreshTeam();
-      showToast("Role updated", "success");
-    } catch (caught) {
-      setMutationError(mutationErrorLabel(caught));
-    } finally {
-      setMutating(null);
+      await copyText(workspace.slug);
+      if (!access.scope.active) return;
+      setCopied(true);
+      setTimeout(() => { if (access.scope.active) setCopied(false); }, 1500);
+    } catch {
+      if (access.scope.active) showToast("Workspace slug could not be copied.", "error");
     }
   };
 
-  const handleTruthApprover = async (member: Member) => {
-    if (!projectId || !canManage || member.role !== "dev") return;
+  const handleInvite = async () => {
+    if (isDesktop() || !inviteEmail.trim()) return;
+    await mutate("invite", async access => {
+      const invite = await inviteMember(projectId, inviteEmail.trim(), inviteRole, inviteRole === "dev" && inviteCanApprove);
+      if (!access.scope.active) return;
+      setLatestInvite(null);
+      setInviteEmail("");
+      setInviteCanApprove(false);
+      setShowInvite(false);
+      if (!await refreshTeam(access, invite) || !access.scope.active) return;
+      // App-level toasts outlive this workspace. Keep identities inside the panel.
+      showToast(invite.emailDeliveryStatus === "sent" ? "Secure invitation emailed" : "Invitation created. Manual delivery is required.", invite.emailDeliveryStatus === "sent" ? "success" : "info");
+    });
+  };
+
+  const changeTeam = (id: string, operation: () => Promise<unknown>, success: string) =>
+    mutate(id, async access => {
+      await operation();
+      if (await refreshTeam(access) && access.scope.active) showToast(success, "success");
+    });
+
+  const handleRemove = (id: string, name: string) => {
+    if (!window.confirm(`Remove ${name} from this workspace?`)) return;
+    return changeTeam(id, () => removeMember(projectId, id), "Member removed");
+  };
+
+  const handleRoleChange = (member: Member, role: MemberRole) => {
+    if (role === member.role || !window.confirm(`Change ${member.name}'s role from ${member.role} to ${role}?`)) return;
+    return changeTeam(member.id, () => updateMemberRole(projectId, member.id, role), "Role updated");
+  };
+
+  const handleTruthApprover = (member: Member) => {
+    if (member.role !== "dev") return;
     const next = !member.canApproveTruthChanges;
     if (!window.confirm(`${next ? "Grant" : "Revoke"} truth-approval authority for ${member.name}?`)) return;
-    setMutating(member.id);
-    setMutationError(null);
-    try {
-      await setTruthApprover(projectId, member.id, next);
-      await refreshTeam();
-      showToast(next ? "Truth approver granted" : "Truth approver revoked", "success");
-    } catch (caught) {
-      setMutationError(mutationErrorLabel(caught));
-    } finally {
-      setMutating(null);
-    }
+    return changeTeam(member.id, () => setTruthApprover(projectId, member.id, next),
+      next ? "Truth approver granted" : "Truth approver revoked");
   };
 
   const handleRevokeInvite = async (invite: WorkspaceInvite) => {
-    if (!projectId || !canManage || !window.confirm(`Revoke the invite for ${invite.invitedEmail}?`)) return;
-    setMutating(invite.id);
-    setMutationError(null);
-    try {
+    if (!window.confirm(`Revoke the invite for ${invite.invitedEmail}?`)) return;
+    await mutate(invite.id, async access => {
       await revokeWorkspaceInvite(projectId, invite.id);
-      if (latestInvite?.id === invite.id) setLatestInvite(null);
-      await refreshTeam();
-      showToast("Invite revoked", "success");
-    } catch (caught) {
-      setMutationError(mutationErrorLabel(caught));
-    } finally {
-      setMutating(null);
-    }
+      if (!access.scope.active) return;
+      setLatestInvite(previous => previous?.id === invite.id ? null : previous);
+      if (await refreshTeam(access) && access.scope.active) showToast("Invite revoked", "success");
+    });
   };
 
   if (loading) {
     return (
-      <section>
+      <section id="workspace" tabIndex={-1} aria-label="Workspace">
         <p className={`${EYEBROW} mb-4`}>Workspace</p>
         <p className="font-mono text-[11px] text-[var(--text-faint)]">Loading workspace…</p>
       </section>
@@ -487,7 +542,7 @@ function WorkspaceSection() {
 
   if (!workspace) {
     return (
-      <section>
+      <section id="workspace" tabIndex={-1} aria-label="Workspace">
         <p className={`${EYEBROW} mb-4`}>Workspace</p>
         {workspaceError ? <OperationalStateNotice value={workspaceError} /> : null}
       </section>
@@ -495,7 +550,7 @@ function WorkspaceSection() {
   }
 
   return (
-    <section id="workspace">
+    <section id="workspace" tabIndex={-1} aria-label="Workspace">
       <p className={`${EYEBROW} mb-4`}>Workspace</p>
       <div className={`${CARD} p-6`}>
         {/* Name */}
@@ -554,7 +609,7 @@ function WorkspaceSection() {
         </div>
 
         <AnimatePresence>
-          {showInvite && (
+          {canManage && showInvite && (
             <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} className="overflow-hidden">
               <div className="mb-3 grid grid-cols-1 gap-2 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-page)] p-3 sm:grid-cols-[1fr_auto]">
                 <input
@@ -611,9 +666,11 @@ function WorkspaceSection() {
           ))}
         </div>
 
-        {latestInvite?.code && <div className="mt-4 rounded-lg border border-[#2A9D8F]/30 bg-[#2A9D8F]/5 p-3">
+        {canManage && latestInvite?.code && <div className="mt-4 rounded-lg border border-[#2A9D8F]/30 bg-[#2A9D8F]/5 p-3">
           <p className="font-mono text-[9px] uppercase tracking-[0.12em] text-[var(--teal-text)]">Six-character activation code — shown in full once</p>
-          <div className="mt-2 flex items-center gap-2"><code className="flex-1 break-all text-[12px] text-[var(--text-default)]">{latestInvite.code}</code><button type="button" onClick={() => navigator.clipboard?.writeText(latestInvite.code!)} className="font-mono text-[9px] uppercase text-[var(--terracotta-text)]">Copy</button></div>
+          <div className="mt-2 flex items-center gap-2"><code className="flex-1 break-all text-[12px] text-[var(--text-default)]">{latestInvite.code}</code><button type="button" onClick={() => {
+            if (requests.current?.scope.active && latestInvite.code) void navigator.clipboard?.writeText(latestInvite.code);
+          }} className="font-mono text-[9px] uppercase text-[var(--terracotta-text)]">Copy</button></div>
           <p className="mt-2 font-sans text-[11px] text-[var(--text-muted)]">{latestInvite.emailDeliveryStatus === "sent" ? `Sent securely to ${latestInvite.invitedEmail} from the connected Gmail account. The email also contains a stronger one-time activation link.` : `Email was not sent (${latestInvite.emailDeliveryError ?? latestInvite.emailDeliveryStatus}). Share this email-bound code securely with ${latestInvite.invitedEmail}, or reconnect Gmail with send permission and create a new invite.`}</p>
         </div>}
 
@@ -909,6 +966,16 @@ function AccountSection() {
 // ─── Settings page ────────────────────────────────────────────────────────────
 
 export function SettingsPage() {
+  useEffect(() => {
+    // BrowserRouter pushes a URL before this lazy route mounts. Move keyboard
+    // focus to the requested controls once the settings sections exist.
+    const hash = window.location.hash;
+    if (hash !== "#workspace" && hash !== "#integrations") return;
+    const id = hash === "#integrations" && isDesktop() ? "local-integrations" : hash.slice(1);
+    const section = document.getElementById(id);
+    section?.focus({ preventScroll: true });
+    section?.scrollIntoView({ block: "start" });
+  }, []);
   return (
     <div className="orch-page">
       <div className="mx-auto w-full max-w-4xl px-4 py-5 sm:px-8 sm:py-8">
@@ -927,11 +994,13 @@ export function SettingsPage() {
           {(isDesktop()||isSharedDesktop())&&<Suspense fallback={<p role="status">Loading desktop AI settings…</p>}><DesktopAiSettings/></Suspense>}
           {isDesktop()&&<Suspense fallback={<p role="status">Loading shared servers…</p>}><DesktopSharedSettings/></Suspense>}
           {(window.orchestra||window.orchestraShared)&&<Suspense fallback={<p role="status">Loading project transfer…</p>}><DesktopTransferSettings/></Suspense>}
-          {isDesktop()&&<Suspense fallback={<p role="status">Loading local sources…</p>}><DesktopSources/></Suspense>}
-          {isDesktop()&&<Suspense fallback={<p role="status">Loading desktop Slack…</p>}><DesktopSlackSettings/></Suspense>}
-          {isDesktop()&&<Suspense fallback={<p role="status">Loading desktop GitHub…</p>}><DesktopGitHubSettings/></Suspense>}
-          {isDesktop()&&<Suspense fallback={<p role="status">Loading desktop Drive…</p>}><DesktopDriveSettings/></Suspense>}
-          {isDesktop()&&<Suspense fallback={<p role="status">Loading selected-source refresh…</p>}><DesktopSyncSettings/></Suspense>}
+          {isDesktop() && <section id="local-integrations" tabIndex={-1} aria-label="Local integrations" className="flex flex-col gap-10">
+            <Suspense fallback={<p role="status">Loading local sources…</p>}><DesktopSources/></Suspense>
+            <Suspense fallback={<p role="status">Loading desktop Slack…</p>}><DesktopSlackSettings/></Suspense>
+            <Suspense fallback={<p role="status">Loading desktop GitHub…</p>}><DesktopGitHubSettings/></Suspense>
+            <Suspense fallback={<p role="status">Loading desktop Drive…</p>}><DesktopDriveSettings/></Suspense>
+            <Suspense fallback={<p role="status">Loading selected-source refresh…</p>}><DesktopSyncSettings/></Suspense>
+          </section>}
           {/* Local credentials are owned by the native connector panels above.
               Imported server projections must not imply a live native connection. */}
           {!isDesktop() && <IntegrationsSection />}

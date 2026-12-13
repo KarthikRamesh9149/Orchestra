@@ -38,6 +38,8 @@ export type DeliveryTraceStep = {
 export type DecisionDeliveryTrace = {
   id: string;
   projectId: string;
+  /** True when the trace can show only an independently authorized approval. */
+  evidenceRestricted: boolean;
   proposalId: string | null;
   decisionRecordId: string | null;
   title: string;
@@ -47,6 +49,7 @@ export type DecisionDeliveryTrace = {
   receiptEligible: boolean;
   receiptBlockers: string[];
   receipt: DecisionReceiptDto | null;
+  restrictedReceipt?: { immutable: true; contentHash: string; issuedAt: string; reason: string };
   steps: DeliveryTraceStep[];
   generatedAt: string;
   limitations: string[];

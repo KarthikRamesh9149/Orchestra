@@ -1,5 +1,12 @@
+import type { FastifyRequest } from "fastify";
 import fp from "fastify-plugin";
 import { resolveRequestId } from "../lib/observability/correlation.js";
+
+// Only registered templates are bounded and server-controlled. A raw request
+// target can contain credentials and filenames even outside the query string.
+export function requestRouteLabel(request: Pick<FastifyRequest, "routeOptions">): string {
+  return request.routeOptions?.url || "[unmatched]";
+}
 
 export const requestContextPlugin = fp(async (fastify) => {
   fastify.addHook("onRequest", async (request, reply) => {
@@ -7,6 +14,11 @@ export const requestContextPlugin = fp(async (fastify) => {
     request.requestStartedAt = process.hrtime.bigint();
     request.appContext = fastify.appContext;
     reply.header("x-request-id", request.requestId);
+    // Apply to denials, downloads, redirects and token exchange as well as
+    // successful JSON. Static renderer assets have a separate cache policy.
+    if (request.url.startsWith("/v1/") || request.url.split("?")[0] === "/metrics") {
+      reply.header("Cache-Control", "private, no-store");
+    }
   });
 
   fastify.addHook("onResponse", async (request, reply) => {
@@ -16,7 +28,7 @@ export const requestContextPlugin = fp(async (fastify) => {
     }
 
     const durationMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
-    const route = request.routeOptions.url ?? request.url;
+    const route = requestRouteLabel(request);
     request.appContext.telemetry.increment("orchestra_http_requests_total", {
       method: request.method,
       route,

@@ -121,7 +121,9 @@ export const registerMeRoutes: FastifyPluginAsync = async (app) => {
     authGuard(async (request) => {
       const params = sessionParamsSchema.parse(request.params);
       const data = await request.appContext.services.meService.revokeSession(actor(request), params.sessionId);
-      return { data, meta: null, error: null };
+      const family = request.authUser!.sessionId;
+      const current = !family || family.toLowerCase() === data.sessionId.toLowerCase();
+      return { data: { ...data, current }, meta: null, error: null };
     })
   );
 
@@ -155,6 +157,7 @@ export const registerMeRoutes: FastifyPluginAsync = async (app) => {
         currentOrgId: request.authUser!.orgId,
         targetOrgId: workspace.organizationId,
         projectId: workspace.projectId,
+        expectedGrant: { role: workspace.role, canApproveTruthChanges: workspace.canApproveTruthChanges },
         sessionId: request.authUser!.sessionId,
         requestMetadata: sessionMetadata(request)
       });

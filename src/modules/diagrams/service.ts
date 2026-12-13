@@ -1,3 +1,4 @@
+import { withAiDispatch } from "../../lib/ai/dispatch.js";
 import type {
   Prisma,
   PrismaClient,
@@ -10,6 +11,10 @@ import { AppError } from "../../app/errors.js";
 import type { GenerationProvider } from "../../lib/ai/provider.js";
 import { enqueueProjectDashboardRefreshByProjectId } from "../../lib/dashboard/refresh.js";
 import type { JobDispatcher } from "../../lib/jobs/types.js";
+import {
+  authorizeLineage, authorizeProjectLineage, diagramLineage, sealLineage, unavailableEvidence, withoutLineage,
+  type Lineage, type LineageRef
+} from "../../lib/retrieval/lineage.js";
 import { AuditService } from "../audit/service.js";
 import { liveDocArtifactSchema } from "../live-doc/schemas.js";
 import { ProjectService } from "../projects/service.js";
@@ -28,6 +33,16 @@ type DiagramRow = Prisma.ProjectDiagramGetPayload<{
     liveDocEmbeds: true;
   };
 }>;
+type DiagramOrigin = { lineage: Lineage };
+type Links = Pick<CreateDiagramInput, "linkedDocumentSectionIds" | "linkedBrainNodeIds" | "linkedContextEntryIds" | "linkedArtifactVersionId">;
+function directLinks(input: Links): LineageRef[] {
+  return [
+    ...input.linkedDocumentSectionIds.map(id => ({ kind: "document_section", id })),
+    ...input.linkedBrainNodeIds.map(id => ({ kind: "brain_node", id })),
+    ...input.linkedContextEntryIds.map(id => ({ kind: "project_context", id })),
+    ...(input.linkedArtifactVersionId ? [{ kind: "artifact", id: input.linkedArtifactVersionId }] : [])
+  ];
+}
 
 const generatedDiagramSchema = z.object({
   title: z.string().trim().min(1).max(200).optional(),
@@ -53,16 +68,26 @@ export class ProjectDiagramService {
     const page = Math.max(query.page ?? 1, 1);
     const pageSize = Math.min(query.pageSize ?? 25, 100);
     const where = this.buildListWhere(projectId, query);
-    const [totalCount, rows] = await Promise.all([
-      this.prisma.projectDiagram.count({ where }),
-      this.prisma.projectDiagram.findMany({
-        where,
-        include: { liveDocEmbeds: true },
-        orderBy: { updatedAt: "desc" },
-        skip: (page - 1) * pageSize,
-        take: pageSize
-      })
-    ]);
+    const rows: DiagramRow[] = [];
+    let totalCount = 0;
+    let cursor: string | undefined;
+    // Filter before pagination so hidden diagram counts, titles and snippets
+    // do not leak through either a page gap or the total.
+    for (;;) {
+      const batch: DiagramRow[] = await this.prisma.projectDiagram.findMany({
+        where: { ...where, deletedAt: null },
+        include: { liveDocEmbeds: { where: { projectId } } },
+        orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
+        take: 100, ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {})
+      });
+      const visible = await authorizeLineage(this.prisma, projectId, actorUserId, batch.map(diagramLineage));
+      batch.forEach((row, i) => {
+        if (!visible[i] || row.status === "deleted") return;
+        if (totalCount++ >= (page - 1) * pageSize && rows.length < pageSize) rows.push(row);
+      });
+      if (batch.length < 100) break;
+      cursor = batch.at(-1)!.id;
+    }
 
     return {
       items: rows.map((row) => this.toDto(row)),
@@ -77,17 +102,11 @@ export class ProjectDiagramService {
 
   async getDiagram(projectId: string, diagramId: string, actorUserId: string) {
     await this.projectService.ensureProjectMemberCanUseSocrates(projectId, actorUserId);
-    const row = await this.prisma.projectDiagram.findFirst({
-      where: { id: diagramId, projectId, status: "active" },
-      include: { liveDocEmbeds: true }
-    });
-    if (!row) {
-      throw new AppError(404, "Diagram not found", "project_diagram_not_found");
-    }
+    const row = await this.loadActiveDiagram(projectId, diagramId, actorUserId);
     return this.toDto(row);
   }
 
-  async createDiagram(projectId: string, actorUserId: string, input: CreateDiagramInput) {
+  async createDiagram(projectId: string, actorUserId: string, input: CreateDiagramInput, origin?: DiagramOrigin) {
     await this.projectService.ensureProjectMemberCanManageTeamContext(projectId, actorUserId);
     const project = await this.loadProject(projectId);
     const mermaidSource = validateMermaidSource({
@@ -101,10 +120,14 @@ export class ProjectDiagramService {
       linkedArtifactVersionId: input.linkedArtifactVersionId ?? null
     });
 
-    const row = await this.prisma.projectDiagram.create({
+    if (input.source === "socrates_generated" && !origin?.lineage.refs.length) throw unavailableEvidence();
+    const row = await this.prisma.$transaction(async tx => {
+      const __lineage = await sealLineage(tx, projectId, actorUserId, [...(origin?.lineage.refs ?? []), ...directLinks(input)]);
+      return tx.projectDiagram.create({
       data: {
         orgId: project.orgId,
         projectId,
+        lineageJson: { __lineage },
         title: input.title,
         description: input.description ?? null,
         diagramType: input.diagramType,
@@ -118,7 +141,8 @@ export class ProjectDiagramService {
         createdByUserId: actorUserId,
         updatedByUserId: actorUserId
       },
-      include: { liveDocEmbeds: true }
+      include: { liveDocEmbeds: { where: { projectId } } }
+      });
     });
 
     await this.recordAudit(project.orgId, projectId, actorUserId, "project_diagram_created", row.id, this.auditSnapshot(row));
@@ -128,7 +152,7 @@ export class ProjectDiagramService {
 
   async updateDiagram(projectId: string, diagramId: string, actorUserId: string, input: UpdateDiagramInput) {
     await this.projectService.ensureProjectMemberCanManageTeamContext(projectId, actorUserId);
-    const existing = await this.loadActiveDiagram(projectId, diagramId);
+    const existing = await this.loadActiveDiagram(projectId, diagramId, actorUserId);
     const nextDiagramType = input.diagramType ?? existing.diagramType;
     const nextMermaidSource =
       input.mermaidSource !== undefined
@@ -146,9 +170,15 @@ export class ProjectDiagramService {
     };
     await this.validateLinkedRefs(projectId, refs);
 
-    const updated = await this.prisma.projectDiagram.update({
-      where: { id: existing.id },
+    // Editing links cannot detach previously generated text from its sources.
+    const previous = diagramLineage(existing);
+    if (!previous) throw unavailableEvidence();
+    const updated = await this.prisma.$transaction(async tx => {
+      const __lineage = await sealLineage(tx, projectId, actorUserId, [...previous, ...directLinks(refs)]);
+      return tx.projectDiagram.update({
+      where: { id: existing.id, projectId, status: "active", deletedAt: null, updatedAt: existing.updatedAt },
       data: {
+        lineageJson: { __lineage },
         ...(input.title !== undefined ? { title: input.title } : {}),
         ...(input.description !== undefined ? { description: input.description } : {}),
         ...(input.diagramType !== undefined ? { diagramType: input.diagramType } : {}),
@@ -163,7 +193,8 @@ export class ProjectDiagramService {
           : {}),
         updatedByUserId: actorUserId
       },
-      include: { liveDocEmbeds: true }
+      include: { liveDocEmbeds: { where: { projectId } } }
+      });
     });
 
     await this.recordAudit(updated.orgId, projectId, actorUserId, "project_diagram_updated", updated.id, {
@@ -176,11 +207,11 @@ export class ProjectDiagramService {
 
   async deleteDiagram(projectId: string, diagramId: string, actorUserId: string) {
     await this.projectService.ensureProjectMemberCanManageTeamContext(projectId, actorUserId);
-    const existing = await this.loadActiveDiagram(projectId, diagramId);
+    const existing = await this.loadActiveDiagram(projectId, diagramId, actorUserId);
     const deleted = await this.prisma.$transaction(async (tx) => {
       await tx.liveDocSectionDiagram.deleteMany({ where: { projectId, diagramId } });
       return tx.projectDiagram.update({
-        where: { id: diagramId },
+        where: { id: diagramId, projectId, status: "active", updatedAt: existing.updatedAt },
         data: {
           status: "deleted",
           deletedAt: new Date(),
@@ -198,41 +229,49 @@ export class ProjectDiagramService {
     return { ok: true, deletedId: deleted.id };
   }
 
-  async generateDiagram(projectId: string, actorUserId: string, input: GenerateDiagramInput) {
+  async generateDiagram(projectId: string, actorUserId: string, input: GenerateDiagramInput, origin?: DiagramOrigin) {
     if (input.save) {
       await this.projectService.ensureProjectMemberCanManageTeamContext(projectId, actorUserId);
     } else {
       await this.projectService.ensureProjectMemberCanUseSocrates(projectId, actorUserId);
     }
+    if (input.sourceRefs.filter(ref => ref.type === "artifact_version").length > 1)
+      throw new AppError(422, "Only one artifact_version source reference can be linked to a diagram", "invalid_diagram_reference");
+    const lineage = await sealLineage(this.prisma, projectId, actorUserId, [
+      ...(origin?.lineage.refs ?? []), { kind: "project", id: projectId },
+      ...input.sourceRefs.map(ref => ({ kind: ref.type === "artifact_version" ? "artifact" : ref.type, id: ref.id }))
+    ]);
     const project = await this.loadProject(projectId);
     const linkedRefs = await this.resolveSourceRefs(projectId, input.sourceRefs);
+    await sealLineage(this.prisma, projectId, actorUserId, lineage.refs);
     const fallback = buildFallbackDiagram(input.diagramType, input.title ?? "Generated Diagram");
-    const result = await this.generationProvider.generateObject({
-      task: "project_diagram_generation",
-      systemPrompt: [
-        "Generate safe Mermaid source for an internal product diagram.",
-        "Return Mermaid source only in mermaidSource; do not use markdown fences.",
-        "Do not include HTML, scripts, links, Mermaid init/config directives, or external URLs.",
-        "The diagram type must match the requested type."
-      ].join("\n"),
-      prompt: [
-        `Project: ${project.name}`,
-        `Diagram type: ${input.diagramType}`,
-        `Requested title: ${input.title ?? "Generated Diagram"}`,
-        `User prompt: ${input.prompt}`,
-        linkedRefs.context.length
-          ? `Grounding source refs:\n${linkedRefs.context.join("\n\n")}`
-          : "No validated grounding refs were supplied. Use only the user's prompt and keep assumptions explicit in description."
-      ].join("\n\n"),
-      schema: generatedDiagramSchema,
-      fallback: () => fallback,
-      maxOutputTokens: 2500,
-      telemetry: {
-        projectId,
-        diagramType: input.diagramType,
-        save: input.save
-      }
-    });
+    const result = await withAiDispatch(() => sealLineage(this.prisma, projectId, actorUserId, lineage.refs), () =>
+      this.generationProvider.generateObject({
+        task: "project_diagram_generation",
+        systemPrompt: [
+          "Generate safe Mermaid source for an internal product diagram.",
+          "Return Mermaid source only in mermaidSource; do not use markdown fences.",
+          "Do not include HTML, scripts, links, Mermaid init/config directives, or external URLs.",
+          "The diagram type must match the requested type."
+        ].join("\n"),
+        prompt: [
+          `Project: ${project.name}`,
+          `Diagram type: ${input.diagramType}`,
+          `Requested title: ${input.title ?? "Generated Diagram"}`,
+          `User prompt: ${input.prompt}`,
+          linkedRefs.context.length
+            ? `Grounding source refs:\n${linkedRefs.context.join("\n\n")}`
+            : "No validated grounding refs were supplied. Use only the user's prompt and keep assumptions explicit in description."
+        ].join("\n\n"),
+        schema: generatedDiagramSchema,
+        fallback: () => fallback,
+        maxOutputTokens: 2500,
+        telemetry: {
+          projectId,
+          diagramType: input.diagramType,
+          save: input.save
+        }
+      }));
 
     const mermaidSource = validateMermaidSource({
       diagramType: input.diagramType,
@@ -247,6 +286,7 @@ export class ProjectDiagramService {
         : "Generated from the prompt only; validate assumptions before treating this as product truth.");
 
     if (!input.save) {
+      await sealLineage(this.prisma, projectId, actorUserId, lineage.refs);
       return {
         proposed: {
           title,
@@ -271,10 +311,9 @@ export class ProjectDiagramService {
       linkedBrainNodeIds: linkedRefs.linkedBrainNodeIds,
       linkedContextEntryIds: linkedRefs.linkedContextEntryIds,
       linkedArtifactVersionId: linkedRefs.linkedArtifactVersionId
-    });
+    }, { lineage });
     await this.recordAudit(project.orgId, projectId, actorUserId, "project_diagram_generated", created.id, {
       diagramId: created.id,
-      title: created.title,
       diagramType: created.diagramType,
       sourceRefCount: input.sourceRefs.length,
       mermaidLength: mermaidSource.length,
@@ -291,8 +330,9 @@ export class ProjectDiagramService {
     input: EmbedDiagramInput
   ) {
     await this.projectService.ensureProjectMemberCanManageTeamContext(projectId, actorUserId);
-    const [project, diagram] = await Promise.all([this.loadProject(projectId), this.loadActiveDiagram(projectId, diagramId)]);
-    await this.ensureLiveDocSectionExists(projectId, sectionKey);
+    const [project, diagram] = await Promise.all([this.loadProject(projectId), this.loadActiveDiagram(projectId, diagramId, actorUserId)]);
+    await this.ensureLiveDocSectionExists(projectId, sectionKey, actorUserId);
+    if (!(await authorizeProjectLineage(this.prisma, projectId, [diagramLineage(diagram)]))[0]) throw unavailableEvidence();
     const embed = await this.prisma.liveDocSectionDiagram.upsert({
       where: {
         projectId_sectionKey_diagramId: {
@@ -318,7 +358,6 @@ export class ProjectDiagramService {
 
     await this.recordAudit(project.orgId, projectId, actorUserId, "live_doc_diagram_embedded", diagramId, {
       diagramId,
-      title: diagram.title,
       diagramType: diagram.diagramType,
       sectionKey,
       sortOrder: embed.sortOrder
@@ -329,11 +368,10 @@ export class ProjectDiagramService {
 
   async removeDiagramFromLiveDoc(projectId: string, sectionKey: string, diagramId: string, actorUserId: string) {
     await this.projectService.ensureProjectMemberCanManageTeamContext(projectId, actorUserId);
-    const [project, diagram] = await Promise.all([this.loadProject(projectId), this.loadActiveDiagram(projectId, diagramId)]);
+    const [project, diagram] = await Promise.all([this.loadProject(projectId), this.loadActiveDiagram(projectId, diagramId, actorUserId)]);
     await this.prisma.liveDocSectionDiagram.deleteMany({ where: { projectId, sectionKey, diagramId } });
     await this.recordAudit(project.orgId, projectId, actorUserId, "live_doc_diagram_removed", diagramId, {
       diagramId,
-      title: diagram.title,
       diagramType: diagram.diagramType,
       sectionKey
     });
@@ -345,14 +383,15 @@ export class ProjectDiagramService {
     const rows = await this.prisma.projectDiagram.findMany({
       where: {
         projectId,
-        status: "active"
+        status: "active", deletedAt: null
       },
-      include: { liveDocEmbeds: true },
+      include: { liveDocEmbeds: { where: { projectId } } },
       orderBy: { updatedAt: "desc" },
       take: 100
     });
     const tokens = tokenize(query);
-    return rows
+    const visible = await authorizeProjectLineage(this.prisma, projectId, rows.map(diagramLineage));
+    return rows.filter((_, i) => visible[i])
       .map((row) => ({
         row,
         score: scoreText(tokens, `${row.title} ${row.description ?? ""} ${row.diagramType} ${row.mermaidSource}`)
@@ -376,19 +415,18 @@ export class ProjectDiagramService {
       }));
   }
 
-  async buildDiagramSummary(projectId: string) {
-    const [diagrams, embeddedCount] = await Promise.all([
-      this.prisma.projectDiagram.findMany({
-        where: { projectId, status: "active" },
-        select: { diagramType: true, createdAt: true }
-      }),
-      this.prisma.liveDocSectionDiagram.count({
-        where: {
-          projectId,
-          diagram: { status: "active" }
-        }
-      })
-    ]);
+  async buildDiagramSummary(projectId: string, actor: string | null = null, db: Prisma.TransactionClient = this.prisma) {
+    const rows = await db.projectDiagram.findMany({
+      where: { projectId, status: "active", deletedAt: null },
+      select: { diagramType: true, createdAt: true, source: true, lineageJson: true,
+        linkedDocumentSectionIdsJson: true, linkedBrainNodeIdsJson: true, linkedContextEntryIdsJson: true,
+        linkedArtifactVersionId: true, _count: { select: { liveDocEmbeds: { where: { projectId } } } } }
+    });
+    const groups = rows.map(diagramLineage);
+    const visible = actor ? await authorizeLineage(db, projectId, actor, groups)
+      : await authorizeProjectLineage(db, projectId, groups);
+    const diagrams = rows.filter((_, i) => visible[i]);
+    const embeddedCount = diagrams.reduce((count, row) => count + row._count.liveDocEmbeds, 0);
     const byType = diagrams.reduce<Record<string, number>>((acc, diagram) => {
       acc[diagram.diagramType] = (acc[diagram.diagramType] ?? 0) + 1;
       return acc;
@@ -408,11 +446,7 @@ export class ProjectDiagramService {
   }
 
   async validateDiagramOpenTarget(projectId: string, diagramId: string, sectionKey?: string) {
-    const diagram = await this.prisma.projectDiagram.findFirst({
-      where: { id: diagramId, projectId, status: "active" },
-      select: { id: true }
-    });
-    if (!diagram) return false;
+    if (!(await authorizeProjectLineage(this.prisma, projectId, [[{ kind: "diagram", id: diagramId }]]))[0]) return false;
     if (!sectionKey) return true;
     const embed = await this.prisma.liveDocSectionDiagram.findFirst({
       where: {
@@ -455,12 +489,12 @@ export class ProjectDiagramService {
     return project;
   }
 
-  private async loadActiveDiagram(projectId: string, diagramId: string) {
+  private async loadActiveDiagram(projectId: string, diagramId: string, actorUserId: string) {
     const row = await this.prisma.projectDiagram.findFirst({
-      where: { id: diagramId, projectId, status: "active" },
-      include: { liveDocEmbeds: true }
+      where: { id: diagramId, projectId, status: "active", deletedAt: null },
+      include: { liveDocEmbeds: { where: { projectId } } }
     });
-    if (!row) {
+    if (!row || !(await authorizeLineage(this.prisma, projectId, actorUserId, [diagramLineage(row)]))[0]) {
       throw new AppError(404, "Diagram not found", "project_diagram_not_found");
     }
     return row;
@@ -511,11 +545,6 @@ export class ProjectDiagramService {
   }
 
   private async resolveSourceRefs(projectId: string, refs: DiagramSourceRef[]) {
-    const artifactVersionRefCount = refs.filter((ref) => ref.type === "artifact_version").length;
-    if (artifactVersionRefCount > 1) {
-      throw new AppError(422, "Only one artifact_version source reference can be linked to a diagram", "invalid_diagram_reference");
-    }
-
     const linkedDocumentSectionIds: string[] = [];
     const linkedBrainNodeIds: string[] = [];
     const linkedContextEntryIds: string[] = [];
@@ -571,7 +600,7 @@ export class ProjectDiagramService {
           if (!row) throw new AppError(422, "Invalid diagram source reference", "invalid_diagram_reference");
           linkedArtifactVersionId = row.id;
           context.push(
-            `Artifact ${row.artifactType} v${row.versionNumber}:\n${excerpt(JSON.stringify(row.payloadJson), 1500)}`
+            `Artifact ${row.artifactType} v${row.versionNumber}:\n${excerpt(JSON.stringify(withoutLineage(row.payloadJson)), 1500)}`
           );
           break;
         }
@@ -594,7 +623,7 @@ export class ProjectDiagramService {
     };
   }
 
-  private async ensureLiveDocSectionExists(projectId: string, sectionKey: string) {
+  private async ensureLiveDocSectionExists(projectId: string, sectionKey: string, actorUserId: string) {
     if (sectionKey.startsWith("doc:")) {
       const documentSectionId = sectionKey.slice(4);
       const source = await this.prisma.projectLiveDocSource.findUnique({
@@ -612,7 +641,10 @@ export class ProjectDiagramService {
           },
           select: { id: true }
         });
-        if (prdBackedSection) return;
+        if (prdBackedSection) {
+          await sealLineage(this.prisma, projectId, actorUserId, [{ kind: "document_section", id: prdBackedSection.id }]);
+          return;
+        }
       }
     }
 
@@ -623,7 +655,8 @@ export class ProjectDiagramService {
     if (!artifact) {
       throw new AppError(409, "Live Doc must exist before embedding diagrams", "live_doc_not_ready");
     }
-    const parsed = liveDocArtifactSchema.parse(artifact.payloadJson);
+    await sealLineage(this.prisma, projectId, actorUserId, [{ kind: "artifact", id: artifact.id }]);
+    const parsed = liveDocArtifactSchema.parse(withoutLineage(artifact.payloadJson));
     if (!parsed.sections.some((section) => section.sectionKey === sectionKey)) {
       throw new AppError(422, "Live Doc section not found", "invalid_live_doc_section");
     }
@@ -689,7 +722,6 @@ export class ProjectDiagramService {
   }) {
     return {
       diagramId: row.id,
-      title: row.title,
       diagramType: row.diagramType,
       source: row.source,
       status: row.status,
@@ -697,7 +729,7 @@ export class ProjectDiagramService {
       linkedDocumentSectionCount: asStringArray(row.linkedDocumentSectionIdsJson).length,
       linkedBrainNodeCount: asStringArray(row.linkedBrainNodeIdsJson).length,
       linkedContextEntryCount: asStringArray(row.linkedContextEntryIdsJson).length,
-      linkedArtifactVersionId: row.linkedArtifactVersionId
+      hasLinkedArtifact: Boolean(row.linkedArtifactVersionId)
     };
   }
 

@@ -73,6 +73,8 @@ function createDeps() {
       findFirst: vi.fn(async () => ({ id: "session-1" }))
     },
     socratesMessage: {
+      findMany: vi.fn(async () => [{ id: "message-1", role: "assistant", content: "Assign to Ali",
+        answerPayloadJson: { __lineage: { v: 1, refs: [] } } }]),
       findFirst: vi.fn(async () => ({ id: "message-1" }))
     },
     socratesAction: {
@@ -92,7 +94,7 @@ function createDeps() {
       })
     },
     projectMember: {
-      findFirst: vi.fn(async () => ({ id: "member-1" }))
+      findFirst: vi.fn(async () => ({ id: "member-1", projectRole: "manager", project: { orgId: "org-1" } }))
     },
     projectContextEntry: {
       count: vi.fn(async ({ where }: any) => where.id?.in?.length ?? 1),
@@ -192,7 +194,8 @@ describe("SocratesActionService", () => {
     expect(deps.projectResponsibilitiesService.createResponsibility).toHaveBeenCalledWith(
       "project-1",
       "manager-1",
-      expect.objectContaining({ title: "Build authentication", source: "socrates" })
+      expect.objectContaining({ title: "Build authentication", source: "socrates" }),
+      { lineage: { v: 1, refs: [expect.objectContaining({ kind: "socrates_message", id: "message-1" })] } }
     );
     expect(deps.auditService.record).toHaveBeenCalledWith(expect.objectContaining({ eventType: "socrates_action_applied" }));
   });
@@ -347,6 +350,20 @@ describe("SocratesActionService", () => {
     expect(deps.prisma.socratesAction.create).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["generate_prd", "generate_srs"] as const)("rejects new and preexisting private %s before generation", async actionType => {
+    const deps = createDeps();
+    const input = { actionType, proposedByMessageId: "message-1", label: "Generate document",
+      payload: { prompt: "Prepare the acceptance conditions", contextIds: [], rebuildBrain: false } };
+    await expect(deps.service.createAction("project-1", "session-1", "manager-1", input))
+      .rejects.toMatchObject({ code: "socrates_private_document_origin" });
+    expect(deps.prisma.socratesAction.create).not.toHaveBeenCalled();
+    deps.actions.set("action-1", makeAction({ actionType, payloadJson: input.payload }));
+    await expect(deps.service.applyAction("project-1", "action-1", "manager-1"))
+      .rejects.toMatchObject({ code: "socrates_private_document_origin" });
+    expect(deps.documentGenerationService.generateDocument).not.toHaveBeenCalled();
+    expect(deps.prisma.socratesAction.update).not.toHaveBeenCalled();
+  });
+
   it("rejects wrong-project action references at create time", async () => {
     const deps = createDeps();
     deps.prisma.document.findFirst.mockResolvedValueOnce(null);
@@ -420,9 +437,38 @@ describe("SocratesActionService", () => {
     ] as const;
     for (const [actionType, payload, fn] of cases) {
       const id = `action-${actionType}`;
-      deps.actions.set(id, makeAction({ id, actionType, payloadJson: payload, label: actionType }));
-      await deps.service.applyAction("project-1", id, "manager-1");
-      expect(fn).toHaveBeenCalled();
+      const standalone = actionType === "generate_prd" || actionType === "generate_srs";
+      deps.actions.set(id, makeAction({ id, actionType, payloadJson: payload, label: actionType,
+        ...(standalone ? { proposedByMessageId: null } : {}) }));
+      const before = fn.mock.calls.length;
+      expect((await deps.service.applyAction("project-1", id, "manager-1")).status).toBe("applied");
+      expect(fn).toHaveBeenCalledTimes(before + 1);
     }
   });
+});
+
+it("keeps action diagnostics out of history and the audit without replacing human rejection text", async () => {
+  const deps = createDeps();
+  const marker = "private.example.invalid/action";
+  deps.actions.set("action-1", makeAction());
+  deps.projectResponsibilitiesService.createResponsibility.mockRejectedValueOnce(new AppError(400, marker, "bad_assignee/" + marker));
+  const failed = await deps.service.applyAction("project-1", "action-1", "manager-1");
+  expect(JSON.stringify([failed, deps.actions.get("action-1"), deps.auditService.record.mock.calls])).not.toContain(marker);
+  expect(failed.result).toEqual({ errorCode: "socrates_action_apply_failed" });
+  expect(failed.failureReason).toBe("The action could not be applied. Review the request and try again.");
+  const legacy = makeAction({ status: "failed", failureReason: marker, resultJson: { errorCode: marker, additional: marker } });
+  expect(JSON.stringify(deps.service["toDto"](legacy))).not.toContain(marker);
+  expect(deps.service["toDto"](legacy).result).toEqual({ errorCode: "socrates_action_apply_failed" });
+  deps.actions.set("action-1", makeAction());
+  const rejected = await deps.service.rejectAction("project-1", "action-1", "manager-1", { reason: "Owner changed" });
+  expect(rejected.failureReason).toBe("Owner changed");
+});
+it("accepts only the exact reviewed domain code for action failure details", async () => {
+  const deps = createDeps();
+  deps.actions.set("action-1", makeAction());
+  deps.projectResponsibilitiesService.createResponsibility.mockRejectedValueOnce(new AppError(422, "private.example.invalid/action", "bad_assignee"));
+  const failed = await deps.service.applyAction("project-1", "action-1", "manager-1");
+  expect(failed.failureReason).toBe("Bad assignee");
+  expect(failed.result).toEqual({ errorCode: "bad_assignee" });
+  expect(JSON.stringify(deps.auditService.record.mock.calls)).not.toContain("private.example.invalid");
 });

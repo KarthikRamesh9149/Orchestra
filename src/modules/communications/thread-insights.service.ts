@@ -1,3 +1,8 @@
+import { workerErrorCode } from "../../lib/jobs/worker-errors.js";
+import { withAiDispatch } from "../../lib/ai/dispatch.js";
+import { withCommittedWorkerRead } from "../../lib/jobs/committed-read.js";
+import { unavailableEvidence } from "../../lib/retrieval/lineage.js";
+import { assertCommunicationInputs, classifierInputs, insightRefs } from "./insight-authority.js";
 import type { PrismaClient } from "@prisma/client";
 import { Prisma } from "@prisma/client";
 import type { AppEnv } from "../../config/env.js";
@@ -143,7 +148,7 @@ export class ThreadInsightsService {
     private readonly aiLimiter?: AiLimiter
   ) {}
 
-  async classifyThread(projectId: string, threadId: string, actorUserId: string | null) {
+  async classifyThread(projectId: string, threadId: string, actorUserId: string | null, queuedKey?: string) {
     if (actorUserId) {
       await this.projectService.ensureProjectTruthApprover(projectId, actorUserId);
     }
@@ -159,6 +164,9 @@ export class ThreadInsightsService {
     }
 
     const context = await this.impactResolver.buildThreadContext(projectId, threadId);
+    if (queuedKey !== undefined && queuedKey !== jobKeys.classifyThreadInsight(threadId, context.threadStateHash)) {
+      throw unavailableEvidence();
+    }
     const existingInsight = await this.prisma.threadInsight.findUnique?.({
       where: {
         threadId_threadStateHash: {
@@ -169,6 +177,7 @@ export class ThreadInsightsService {
       include: { thread: true, generatedProposal: true, generatedDecision: true }
     });
     if (existingInsight) {
+      await assertCommunicationInputs(this.prisma, projectId, actorUserId, insightRefs("thread_insight", existingInsight));
       if (actorUserId) {
         return this.get(projectId, existingInsight.id, actorUserId);
       }
@@ -207,21 +216,24 @@ export class ThreadInsightsService {
     });
     const modelSelection = getModelForTask("thread_classification", {}, this.env);
 
-    const output = await this.generationProvider.generateObject({
-      schema: communicationInsightOutputSchema,
-      systemPrompt: buildInsightClassifierSystemPrompt(),
-      prompt,
-      model: modelSelection.model,
-      timeoutMs: this.env.SOCRATES_GENERATION_TIMEOUT_MS,
-      task: "thread_classification",
-      fallback: () =>
-        this.threadFallback(
-          context.thread.subject ?? "",
-          context.threadMessages.map((item) => item.bodyText).join("\n"),
-          context.candidateSections,
-          context.candidateBrainNodes
-        )
-    });
+    const refs = classifierInputs(context.lineage);
+    await withCommittedWorkerRead(this.prisma, fresh => assertCommunicationInputs(fresh, projectId, actorUserId, refs));
+    const output = await withAiDispatch(() => withCommittedWorkerRead(this.prisma, fresh => assertCommunicationInputs(fresh, projectId, actorUserId, refs)), () =>
+      this.generationProvider.generateObject({
+        schema: communicationInsightOutputSchema,
+        systemPrompt: buildInsightClassifierSystemPrompt(),
+        prompt,
+        model: modelSelection.model,
+        timeoutMs: this.env.SOCRATES_GENERATION_TIMEOUT_MS,
+        task: "thread_classification",
+        fallback: () =>
+          this.threadFallback(
+            context.thread.subject ?? "",
+            context.threadMessages.map((item) => item.bodyText).join("\n"),
+            context.candidateSections,
+            context.candidateBrainNodes
+          )
+      }));
 
     const policy = evaluateCommunicationTruthPolicy(output, context.candidateSections, context.candidateBrainNodes, {
       requireBrainNodeRefs: this.env.BETA_PRODUCT_BRAIN_MUTATION_FROM_COMMUNICATIONS !== false
@@ -253,6 +265,7 @@ export class ThreadInsightsService {
       classifierFallbackUsed: this.generationProvider.constructor.name.includes("Mock")
     };
 
+    await withCommittedWorkerRead(this.prisma, fresh => assertCommunicationInputs(fresh, projectId, actorUserId, refs));
     const insight = await this.prisma.threadInsight.upsert({
       where: {
         threadId_threadStateHash: {
@@ -275,7 +288,7 @@ export class ThreadInsightsService {
         proposalType: policy.proposalType,
         sourceMessageIdsJson: context.threadMessages.map((item) => item.id),
         affectedRefsJson: validatedRefs,
-        evidenceJson: { sourceMessageIds: context.threadMessages.map((item) => item.id) },
+        evidenceJson: { __lineage: context.lineage, sourceMessageIds: context.threadMessages.map((item) => item.id) },
         oldUnderstandingJson: toJsonInput(output.oldUnderstanding ?? undefined),
         newUnderstandingJson: toJsonInput(output.newUnderstanding ?? undefined),
         decisionStatement: output.decisionStatement,
@@ -302,7 +315,7 @@ export class ThreadInsightsService {
         proposalType: policy.proposalType,
         sourceMessageIdsJson: context.threadMessages.map((item) => item.id),
         affectedRefsJson: validatedRefs,
-        evidenceJson: { sourceMessageIds: context.threadMessages.map((item) => item.id) },
+        evidenceJson: { __lineage: context.lineage, sourceMessageIds: context.threadMessages.map((item) => item.id) },
         oldUnderstandingJson: toJsonInput(output.oldUnderstanding ?? undefined),
         newUnderstandingJson: toJsonInput(output.newUnderstanding ?? undefined),
         decisionStatement: output.decisionStatement,
@@ -406,6 +419,7 @@ export class ThreadInsightsService {
       return this.get(projectId, insight.id, actorUserId);
     }
 
+    await assertCommunicationInputs(this.prisma, projectId, actorUserId, insightRefs("thread_insight", insight));
     return {
       id: insight.id,
       threadId: insight.threadId,
@@ -451,7 +465,7 @@ export class ThreadInsightsService {
       });
     }
     try {
-      const result = await this.classifyThread(input.projectId, input.threadId, null);
+      const result = await this.classifyThread(input.projectId, input.threadId, null, input.idempotencyKey ?? "");
       if (input.idempotencyKey) {
         await this.prisma.jobRun.update({
           where: { idempotencyKey: input.idempotencyKey },
@@ -466,7 +480,7 @@ export class ThreadInsightsService {
           data: {
             status: "failed",
             finishedAt: new Date(),
-            lastError: error instanceof Error ? error.message : "Unknown thread insight classification error"
+            lastError: workerErrorCode(error)
           }
         });
       }
@@ -486,6 +500,7 @@ export class ThreadInsightsService {
     });
 
     const refs = (insight.affectedRefsJson ?? {}) as { documentSectionIds?: string[]; brainNodeIds?: string[] };
+    await assertCommunicationInputs(this.prisma, projectId, actorUserId, insightRefs("thread_insight", insight));
     return {
       id: insight.id,
       threadId: insight.threadId,

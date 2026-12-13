@@ -192,7 +192,7 @@ describe("hybrid retrieval independent lexical branches", () => {
         }
         return [
           {
-            message_id: "message-1",
+            message_id: "message-1", body_hash: "current", metadata_json: {sourceBodyHash: "current"},
             thread_id: "thread-1",
             content: "Client explicitly requested zephyr-gate approval wording.",
             contextual_content: "Slack thread: Approval wording / Sender: Client - zephyr-gate approval wording.",

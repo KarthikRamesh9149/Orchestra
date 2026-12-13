@@ -23,7 +23,7 @@ import {
   projectSectionForClient,
   buildClientProjectSummary
 } from "../src/modules/client-view/client-view.projections.js";
-import { defaultClientShareConfig } from "../src/modules/client-view/client-view.schemas.js";
+import { defaultClientShareConfig, updateClientShareBodySchema } from "../src/modules/client-view/client-view.schemas.js";
 
 const SECRET = "test_secret_for_client_share_tokens_32bytes";
 
@@ -77,6 +77,13 @@ describe("client-share-token", () => {
 
 // ─── 2. ClientSharesService ──────────────────────────────────────────────────
 
+function accessDb() {
+  return {
+    $queryRaw: vi.fn().mockResolvedValue([{ id: "share-1", snapshot: "stable" }]),
+    $transaction: vi.fn(async function(this: unknown, fn: (tx: unknown) => Promise<unknown>) { return fn(this); })
+  };
+}
+
 function makeSharePrisma(overrides: Record<string, unknown> = {}) {
   const share = {
     id: "share-1",
@@ -98,7 +105,13 @@ function makeSharePrisma(overrides: Record<string, unknown> = {}) {
   };
 
   return {
+    ...accessDb(),
+    $queryRaw: vi.fn(async (sql: TemplateStringsArray) => sql.join(" ").includes("FROM project_members")
+      ? [{ id: "member", projectRole: "manager", canApproveTruthChanges: false }]
+      : [{ id: "share-1", snapshot: "stable" }]),
     projectClientShare: {
+      updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+      findFirstOrThrow: vi.fn().mockResolvedValue(share),
       create: vi.fn().mockResolvedValue(share),
       findMany: vi.fn().mockResolvedValue([share]),
       findFirst: vi.fn().mockResolvedValue(share),
@@ -126,17 +139,65 @@ function makeSharePrisma(overrides: Record<string, unknown> = {}) {
 
 function makeProjectService(overrides = {}) {
   return {
-    ensureProjectManager: vi.fn().mockResolvedValue({ projectRole: "manager" }),
+    ensureProjectManager: vi.fn().mockResolvedValue({ id: "member", projectRole: "manager",
+      canApproveTruthChanges: false, project: { orgId: "org-1" } }),
     ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager" }),
     ...overrides
   };
 }
 
 function makeAuditService() {
-  return { record: vi.fn().mockResolvedValue(undefined) };
+  return { record: vi.fn().mockResolvedValue(undefined), recordWithClient: vi.fn().mockResolvedValue(undefined) };
 }
 
 describe("ClientSharesService", () => {
+  it("does not reset document scope or disabled capabilities when editing a single flag", () => {
+    expect(updateClientShareBodySchema.parse({ config: { showGraph: false } })).toEqual({ config: { showGraph: false } });
+    expect(updateClientShareBodySchema.safeParse({ config: { showDocments: true } }).success).toBe(false);
+  });
+
+  it.each(["old tenant", "archived", "damaged grant", "revoked stamp", "malformed policy"])(
+    "denies an active token with %s", async reason => {
+      const { rawToken, shareRecord } = makeShareRecord();
+      const prisma = makeSharePrisma() as any;
+      if (reason === "old tenant") shareRecord.project.orgId = "different";
+      if (reason === "archived") shareRecord.project.status = "archived";
+      if (reason === "damaged grant") shareRecord.project.id = "different";
+      if (reason === "revoked stamp") Object.assign(shareRecord, { revokedAt: new Date() });
+      if (reason === "malformed policy") Object.assign(shareRecord, { configJson: null });
+      prisma.projectClientShare.findUnique.mockResolvedValue(shareRecord);
+      const access = new ClientSharesService(prisma, makeProjectService() as any, makeAuditService() as any, SECRET, "");
+      await expect(access.resolveShareByToken(rawToken)).rejects.toMatchObject({ statusCode: expect.any(Number) });
+      expect(prisma.projectClientShare.update).not.toHaveBeenCalled();
+    });
+
+  it.each(["enableSocrates", "showCommunicationEvidence", "showAcceptedDecisionSummaries"])(
+    "rejects unsupported %s and keeps the supported parts of an older share", async feature => {
+      const { rawToken, shareRecord } = makeShareRecord();
+      const config = { ...defaultClientShareConfig, [feature]: true };
+      const prisma = makeSharePrisma() as any;
+      prisma.projectClientShare.findUnique.mockResolvedValue({ ...shareRecord, configJson: config });
+      const audit = makeAuditService() as any;
+      const access = new ClientSharesService(prisma, makeProjectService() as any, audit, SECRET, "");
+      await expect(access.createShare("project-1", "user-manager", { name: "Share", config }))
+        .rejects.toMatchObject({ code: "client_share_feature_unavailable" });
+      await expect(access.updateShare("project-1", "share-1", "user-manager", { config }))
+        .rejects.toMatchObject({ code: "client_share_feature_unavailable" });
+      expect(prisma.projectClientShare.create).not.toHaveBeenCalled();
+      const portal = new ClientViewService(prisma, {} as any, access, audit);
+      const bootstrap = await portal.getBootstrap(rawToken);
+      expect(bootstrap.capabilities).toMatchObject({ socrates: false, documents: true });
+      expect(bootstrap.navigation.some(item => item.key === "ask")).toBe(false);
+      expect(bootstrap.limitations).toHaveLength(1);
+    });
+
+  it("prevents a token rotation from resurrecting a revoked share", async () => {
+    const prisma = makeSharePrisma({ status: "revoked", revokedAt: new Date(), revokedBy: "user-manager" }) as any;
+    const access = new ClientSharesService(prisma, makeProjectService() as any, makeAuditService() as any, SECRET, "");
+    await expect(access.rotateToken("project-1", "share-1", "user-manager")).rejects.toMatchObject({ statusCode: 410 });
+    expect(prisma.projectClientShare.update).not.toHaveBeenCalled();
+  });
+
   it("createShare returns rawToken and clientUrl only on creation", async () => {
     const prisma = makeSharePrisma() as any;
     const service = new ClientSharesService(
@@ -473,10 +534,24 @@ function makeShareRecord(tokenOverride?: string) {
 }
 
 describe("ClientViewService.getBootstrap", () => {
+  it("withholds an already hydrated response after a late token withdrawal", async () => {
+    const { rawToken, shareRecord } = makeShareRecord();
+    const prisma = makeSharePrisma() as any;
+    prisma.projectClientShare.findUnique.mockResolvedValue(shareRecord);
+    prisma.$queryRaw = vi.fn().mockResolvedValueOnce([{ id: shareRecord.id, snapshot: "a" }]).mockResolvedValue([]);
+    const audit = makeAuditService() as any;
+    const access = new ClientSharesService(prisma, makeProjectService() as any, audit, SECRET, "");
+    const service = new ClientViewService(prisma, {} as any, access, audit);
+    await expect(service.getBootstrap(rawToken)).rejects.toMatchObject({ code: "client_share_not_found" });
+    expect(prisma.$queryRaw).toHaveBeenCalledTimes(2);
+  });
+
   it("returns correct navigation for default config", async () => {
     const { rawToken, shareRecord } = makeShareRecord();
     const prisma = {
+      ...accessDb(),
       projectClientShare: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
         findUnique: vi.fn().mockResolvedValue(shareRecord),
         update: vi.fn().mockResolvedValue(shareRecord)
       },
@@ -499,7 +574,9 @@ describe("ClientViewService.getBootstrap", () => {
     const { rawToken, shareRecord } = makeShareRecord();
     shareRecord.configJson = { ...defaultClientShareConfig, showPreview: false };
     const prisma = {
+      ...accessDb(),
       projectClientShare: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
         findUnique: vi.fn().mockResolvedValue(shareRecord),
         update: vi.fn().mockResolvedValue(shareRecord)
       },
@@ -519,9 +596,15 @@ describe("ClientViewService.listDocuments", () => {
   it("returns only shared_with_client documents", async () => {
     const { rawToken, shareRecord } = makeShareRecord();
     const prisma = {
+      ...accessDb(),
       projectClientShare: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
         findUnique: vi.fn().mockResolvedValue(shareRecord),
         update: vi.fn().mockResolvedValue(shareRecord)
+      },
+      documentVersion: {
+        findMany: vi.fn().mockResolvedValue([{ id: "ver-1", documentId: "doc-1", parseRevision: 1,
+          document: { currentVersionId: "ver-1" } }])
       },
       document: {
         findMany: vi.fn().mockResolvedValue([
@@ -547,7 +630,9 @@ describe("ClientViewService.listDocuments", () => {
     const { rawToken, shareRecord } = makeShareRecord();
     shareRecord.configJson = { ...defaultClientShareConfig, showDocuments: false };
     const prisma = {
+      ...accessDb(),
       projectClientShare: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
         findUnique: vi.fn().mockResolvedValue(shareRecord),
         update: vi.fn().mockResolvedValue(shareRecord)
       },
@@ -567,7 +652,9 @@ describe("ClientViewService.getDocumentView", () => {
   it("rejects unshared document (internal doc) without revealing its existence", async () => {
     const { rawToken, shareRecord } = makeShareRecord();
     const prisma = {
+      ...accessDb(),
       projectClientShare: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
         findUnique: vi.fn().mockResolvedValue(shareRecord),
         update: vi.fn().mockResolvedValue(shareRecord)
       },
@@ -588,7 +675,9 @@ describe("ClientViewService.getDocumentView", () => {
   it("rejects shared documents whose current version is not parsed/viewable", async () => {
     const { rawToken, shareRecord } = makeShareRecord();
     const prisma = {
+      ...accessDb(),
       projectClientShare: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
         findUnique: vi.fn().mockResolvedValue(shareRecord),
         update: vi.fn().mockResolvedValue(shareRecord)
       },
@@ -633,7 +722,9 @@ describe("ClientViewService.getDocumentView", () => {
   it("pins client anchor lookup to the shared document current parsed version", async () => {
     const { rawToken, shareRecord } = makeShareRecord();
     const prisma = {
+      ...accessDb(),
       projectClientShare: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
         findUnique: vi.fn().mockResolvedValue(shareRecord),
         update: vi.fn().mockResolvedValue(shareRecord)
       },
@@ -652,6 +743,8 @@ describe("ClientViewService.getDocumentView", () => {
         })
       },
       documentVersion: {
+        findMany: vi.fn().mockResolvedValue([{ id: "ver-current", documentId: "doc-1",
+          document: { currentVersionId: "ver-current" }, parseRevision: 3 }]),
         findUnique: vi.fn().mockResolvedValue({
           id: "ver-current",
           documentId: "doc-1",
@@ -690,7 +783,9 @@ describe("ClientViewService.getDocumentView", () => {
   it("pins client document search to the current parsed version and parse revision", async () => {
     const { rawToken, shareRecord } = makeShareRecord();
     const prisma = {
+      ...accessDb(),
       projectClientShare: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
         findUnique: vi.fn().mockResolvedValue(shareRecord),
         update: vi.fn().mockResolvedValue(shareRecord)
       },
@@ -709,6 +804,8 @@ describe("ClientViewService.getDocumentView", () => {
         })
       },
       documentVersion: {
+        findMany: vi.fn().mockResolvedValue([{ id: "ver-current", documentId: "doc-1",
+          document: { currentVersionId: "ver-current" }, parseRevision: 4 }]),
         findUnique: vi.fn().mockResolvedValue({
           id: "ver-current",
           documentId: "doc-1",
@@ -743,7 +840,9 @@ describe("ClientViewService.getDocumentView", () => {
   it("returns viewer-openable document section targets from client document search", async () => {
     const { rawToken, shareRecord } = makeShareRecord();
     const prisma = {
+      ...accessDb(),
       projectClientShare: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
         findUnique: vi.fn().mockResolvedValue(shareRecord),
         update: vi.fn().mockResolvedValue(shareRecord)
       },
@@ -756,6 +855,8 @@ describe("ClientViewService.getDocumentView", () => {
         })
       },
       documentVersion: {
+        findMany: vi.fn().mockResolvedValue([{ id: "ver-current", documentId: "doc-1",
+          document: { currentVersionId: "ver-current" }, parseRevision: 4 }]),
         findUnique: vi.fn().mockResolvedValue({
           id: "ver-current",
           documentId: "doc-1",
@@ -804,10 +905,26 @@ describe("ClientViewService.getDocumentView", () => {
 });
 
 describe("ClientViewService.getBrain", () => {
+  it("withholds unbound internal summaries when the token exposes only shared documents", async () => {
+    const { rawToken, shareRecord } = makeShareRecord();
+    const prisma = makeSharePrisma() as any;
+    prisma.projectClientShare.findUnique.mockResolvedValue(shareRecord);
+    prisma.artifactVersion = { findFirst: vi.fn().mockResolvedValue({
+      id: "brain", projectId: "project-1", versionNumber: 3, acceptedAt: new Date(),
+      payloadJson: { executiveSummary: "Private acquisition details", evidenceRefs: [] }
+    }) };
+    const audit = makeAuditService() as any;
+    const access = new ClientSharesService(prisma, makeProjectService() as any, audit, SECRET, "");
+    const service = new ClientViewService(prisma, {} as any, access, audit);
+    await expect(service.getBrain(rawToken)).rejects.toMatchObject({ code: "brain_not_ready" });
+  });
+
   it("returns client-safe brain without internal message refs or decision ids", async () => {
     const { rawToken, shareRecord } = makeShareRecord();
     const prisma = {
+      ...accessDb(),
       projectClientShare: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
         findUnique: vi.fn().mockResolvedValue(shareRecord),
         update: vi.fn().mockResolvedValue(shareRecord)
       },
@@ -816,7 +933,7 @@ describe("ClientViewService.getBrain", () => {
           id: "art-1", projectId: "project-1", versionNumber: 3,
           acceptedAt: new Date("2026-02-01"),
           payloadJson: {
-            executiveSummary: "A great product",
+            executiveSummary: "Hidden internal passage",
             targetAudience: "PMs",
             mainFlows: ["Ingest docs"],
             modules: ["Upload"],
@@ -825,6 +942,7 @@ describe("ClientViewService.getBrain", () => {
             unresolvedAreas: [],
             acceptedDecisions: [{ id: "dec-internal", title: "private decision" }],
             evidenceRefs: [
+              { documentId: "shared", documentVersionId: "published", sectionId: "visible", excerpt: "A great product" },
               { messageId: "msg-internal-id", body: "private message body" },
               {
                 provider: "fireflies_ai",
@@ -840,6 +958,14 @@ describe("ClientViewService.getBrain", () => {
           }
         })
       },
+      documentSection: {
+        findMany: vi.fn().mockResolvedValue([{ id: "visible", documentVersionId: "published", parseRevision: 1,
+          documentVersion: { documentId: "shared" }, normalizedText: "A great product" }])
+      },
+      documentVersion: {
+        findMany: vi.fn().mockResolvedValue([{ id: "published", documentId: "shared", parseRevision: 1,
+          document: { currentVersionId: "published" } }])
+      },
       specChangeProposal: {
         findMany: vi.fn().mockResolvedValue([])
       },
@@ -853,6 +979,7 @@ describe("ClientViewService.getBrain", () => {
     const result = await service.getBrain(rawToken);
     const json = JSON.stringify(result);
     expect(json).not.toContain("dec-internal");
+    expect(json).not.toContain("Hidden internal passage");
     expect(json).not.toContain("msg-internal-id");
     expect(json).not.toContain("private message body");
     expect(json).not.toContain("private decision");
@@ -911,19 +1038,28 @@ describe("ClientViewService.getGraph", () => {
       ...defaultClientShareConfig,
       allowedDocumentIds: [allowedDocId]
     };
+    const graph = { id: "graph-1", projectId: "project-1", artifactType: "brain_graph", status: "accepted",
+      versionNumber: 2, acceptedAt: new Date(), payloadJson: {
+        __lineage: { v: 1, refs: [{ kind: "document_version", id: currentAllowedVersionId, hash: "current", revision: 3 }] },
+        nodes: [
+          { nodeKey: "current", nodeType: "module", title: "Current allowed node", summary: "Safe",
+            status: "active", linkedSectionIds: ["section-current-allowed"] },
+          { nodeKey: "old", nodeType: "module", title: "Old allowed node", summary: "Stale",
+            status: "active", linkedSectionIds: ["section-old-allowed"] },
+          { nodeKey: "other", nodeType: "module", title: "Other shared node", summary: "Not allowed",
+            status: "active", linkedSectionIds: ["section-current-other"] }
+        ], edges: [], criticalPaths: [], riskyAreas: [], unresolvedAreas: []
+      } };
     const prisma = {
+      ...accessDb(),
       projectClientShare: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
         findUnique: vi.fn().mockResolvedValue(shareRecord),
         update: vi.fn().mockResolvedValue(shareRecord)
       },
       artifactVersion: {
-        findFirst: vi.fn().mockResolvedValue({
-          id: "graph-1",
-          projectId: "project-1",
-          artifactType: "brain_graph",
-          status: "accepted",
-          versionNumber: 2
-        })
+        findFirst: vi.fn().mockResolvedValue(graph),
+        findMany: vi.fn().mockResolvedValue([graph])
       },
       brainNode: {
         findMany: vi.fn().mockResolvedValue([
@@ -978,6 +1114,7 @@ describe("ClientViewService.getGraph", () => {
               id: currentAllowedVersionId,
               documentId: allowedDocId,
               status: "ready",
+              checksumSha256: "current",
               parseRevision: 3,
               document: { currentVersionId: currentAllowedVersionId }
             },
@@ -1060,13 +1197,24 @@ describe("ClientViewService.getGraph", () => {
 
   it("does not expose graph nodes that also depend on internal evidence", async () => {
     const { rawToken, shareRecord } = makeShareRecord();
+    const graph = { id: "graph-1", projectId: "project-1", artifactType: "brain_graph", status: "accepted",
+      versionNumber: 2, acceptedAt: new Date(), payloadJson: {
+        __lineage: { v: 1, refs: [{ kind: "document_version", id: "shared-version", hash: "shared", revision: 1 }] },
+        nodes: [{ nodeKey: "mixed", nodeType: "module", title: "Mixed evidence node",
+          summary: "Contains transcript-derived internal detail", status: "active",
+          linkedSectionIds: ["shared-section", "internal-section"] }],
+        edges: [], criticalPaths: [], riskyAreas: [], unresolvedAreas: []
+      } };
     const prisma = {
+      ...accessDb(),
       projectClientShare: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
         findUnique: vi.fn().mockResolvedValue(shareRecord),
         update: vi.fn().mockResolvedValue(shareRecord)
       },
       artifactVersion: {
-        findFirst: vi.fn().mockResolvedValue({ id: "graph-1", projectId: "project-1", versionNumber: 2 })
+        findFirst: vi.fn().mockResolvedValue(graph),
+        findMany: vi.fn().mockResolvedValue([graph])
       },
       brainNode: {
         findMany: vi.fn().mockResolvedValue([
@@ -1085,7 +1233,8 @@ describe("ClientViewService.getGraph", () => {
         findMany: vi.fn().mockResolvedValue([{ id: "shared-doc", currentVersionId: "shared-version" }])
       },
       documentVersion: {
-        findMany: vi.fn().mockResolvedValue([{ id: "shared-version", parseRevision: 1 }])
+        findMany: vi.fn().mockResolvedValue([{ id: "shared-version", documentId: "shared-doc", checksumSha256: "shared",
+          parseRevision: 1, document: { currentVersionId: "shared-version" } }])
       },
       documentSection: {
         findMany: vi.fn().mockResolvedValue([{ id: "shared-section" }])
@@ -1108,6 +1257,7 @@ describe("ClientViewService.getGraph", () => {
     const result = await service.getGraph(rawToken);
 
     expect(result.nodes).toEqual([]);
+    expect(prisma.brainSectionLink.findMany).toHaveBeenCalled();
     expect(JSON.stringify(result)).not.toContain("transcript-derived");
   });
 });

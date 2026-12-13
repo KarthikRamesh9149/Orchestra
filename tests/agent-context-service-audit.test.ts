@@ -1,3 +1,5 @@
+import { lineageDigest, runIdentity, selectedDigest } from "../src/lib/retrieval/lineage-digest.js";
+import { activeAgentMember } from "./agent-lineage.fixture.js";
 import { describe, expect, it, vi } from "vitest";
 import { AgentContextPackService } from "../src/modules/agent-context/service.js";
 import { AgentRunMemoryService } from "../src/modules/agent-context/agent-runs.service.js";
@@ -250,6 +252,10 @@ describe("AgentRunMemoryService audit hardening", () => {
       project: {
         findUnique: vi.fn(async () => ({ id: projectId, orgId: "33333333-3333-4333-8333-333333333333" }))
       },
+      projectMember: activeAgentMember(run.orgId),
+      $transaction: vi.fn(async (change: (tx: unknown) => Promise<unknown>) => change(prisma)),
+      $queryRaw: vi.fn(async (sql: TemplateStringsArray) => sql.join("").includes("FROM agent_runs")
+        ? [{ id: run.id }] : [{ id: "grant", projectRole: "manager", isActive: true }]),
       agentRun: {
         findFirst: vi.fn(async () => run),
         update: vi.fn(async ({ data }) => ({ ...run, ...data, status: data.status, updatedAt: now }))
@@ -257,17 +263,24 @@ describe("AgentRunMemoryService audit hardening", () => {
     };
     const projectService = {
       ensureProjectAccess: vi.fn(async () => ({ id: projectId })),
-      ensureProjectTruthApprover: vi.fn(async () => ({ authority: "manager" }))
+      ensureProjectTruthApprover: vi.fn(async () => ({ authority: "manager",
+        member: { id: "grant", projectRole: "manager", project: { orgId: run.orgId } } }))
     };
-    const auditService = { record: vi.fn() };
+    const auditService = { record: vi.fn(), recordWithClient: vi.fn() };
     const service = new AgentRunMemoryService(prisma as any, projectService as any, auditService as any);
 
+    const reviewedDigest = lineageDigest(run);
     await expect(service.reviewRun(projectId, run.id, userId, {
-      reviewResult: "accepted"
+      reviewedDigest, reviewResult: "accepted"
     })).rejects.toMatchObject({ code: "agent_run_self_review_forbidden", statusCode: 409 });
 
+    await expect(service.reviewRun(projectId, run.id, reviewerId, {
+      reviewedDigest: "a".repeat(64), reviewResult: "accepted"
+    })).rejects.toMatchObject({ code: "agent_run_changed", statusCode: 409 });
+    expect(prisma.agentRun.update).not.toHaveBeenCalled();
+
     const result = await service.reviewRun(projectId, run.id, reviewerId, {
-      reviewResult: "accepted",
+      reviewedDigest, reviewResult: "accepted",
       humanReviewNotes: "Human reviewed; github_pat_abcdefghijklmnopqrstuvwxyz123456 was pasted and must redact."
     });
 
@@ -282,10 +295,19 @@ describe("AgentRunMemoryService audit hardening", () => {
         humanReviewNotes: expect.stringContaining("[redacted]")
       })
     }));
-    expect(auditService.record).toHaveBeenCalledWith(expect.objectContaining({
+    expect(prisma.$transaction).toHaveBeenCalledOnce();
+    expect(auditService.record).not.toHaveBeenCalled();
+    const terminal = await prisma.agentRun.update.mock.results[0].value;
+    const resultDigest = selectedDigest(terminal, runIdentity);
+    expect(auditService.recordWithClient).toHaveBeenCalledWith(prisma, expect.objectContaining({
       eventType: "agent_run_accepted",
-      payload: expect.objectContaining({ previousStatus: "completed", newStatus: "accepted", reviewResult: "accepted" })
+      payload: expect.objectContaining({ previousStatus: "completed", newStatus: "accepted", reviewResult: "accepted",
+        reviewedDigest, resultDigest })
     }));
+    for (const patch of [{ reviewedAt: null }, { reviewedByUserId: null }, { createdByUserId: reviewerId },
+      { commitSha: "a".repeat(40) }, { unverifiedClaims: true }, { requiresHumanReview: true }]) {
+      expect(selectedDigest({ ...terminal, ...patch }, runIdentity)).not.toBe(resultDigest);
+    }
     expect(projectService.ensureProjectTruthApprover).toHaveBeenCalledWith(projectId, reviewerId);
     expect(result.humanReviewResult).toBe("accepted");
   });

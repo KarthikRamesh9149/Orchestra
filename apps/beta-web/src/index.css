@@ -209,7 +209,7 @@ body, [data-theme] {
 }
 
 :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
-  outline: 2px solid var(--terracotta);
+  outline: 2px solid var(--terracotta-text);
   outline-offset: 3px;
 }
 
@@ -320,6 +320,11 @@ body, [data-theme] {
   border-color: var(--border-soft);
 }
 
+/* The name field needs a visible boundary against the workspace card. */
+[data-theme="dark"] input#workspace-name:not(:focus) {
+  border-color: var(--text-faint);
+}
+
 /* Diff blocks (timeline strikethrough text) */
 [data-theme="dark"] .line-through { color: var(--text-faint) !important; }
 
@@ -373,7 +378,7 @@ input:focus-visible,
 textarea:focus-visible,
 select:focus-visible,
 button:focus-visible {
-  outline: 2px solid rgba(184, 84, 61, 0.4);
+  outline: 2px solid var(--terracotta-text);
   outline-offset: 2px;
 }
 

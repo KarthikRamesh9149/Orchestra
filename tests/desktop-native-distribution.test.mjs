@@ -4,7 +4,7 @@ import {mkdtemp,mkdir,writeFile,readFile,unlink,symlink,rm} from 'node:fs/promis
 import {tmpdir} from 'node:os';
 import {join,dirname} from 'node:path';
 import {assertNativePostgresDistribution,requiredPostgresDistributionFiles} from '../scripts/desktop/native-distribution.mjs';
-import {assertNativeBuildPins,assertNativePackagePins,nativeSources,nativeVersions} from '../scripts/desktop/native-pins.mjs';
+import {assertNativeBuildPins,assertNativePackagePins,nativeBuildRecipe,nativeSources,nativeVersions,nodeArchiveSha256} from '../scripts/desktop/native-pins.mjs';
 
 async function fixture(run){
   const root=await mkdtemp(join(tmpdir(),'orchestra-native-distribution-test-'));
@@ -39,16 +39,42 @@ test('old pgvector control file cannot be shipped with the new binaries',async()
 
 test('assembly checks source before downloads and checks staged copy before publication',async()=>{
   const source=await readFile(new URL('../scripts/desktop/prepare-native.mjs',import.meta.url),'utf8');
-  const first=source.indexOf("await assertNativePostgresDistribution(join(native,'pgsql'))");
+  const first=source.indexOf('await copyNativeInstall(native,runtime)');
   assert(first>0&&first<source.indexOf('await fetch('));
-  const pins=source.indexOf('assertNativeBuildPins(JSON.parse');
-  assert(pins>0&&pins<first);
-  const staged=source.indexOf("await assertNativePostgresDistribution(join(runtime,'native/pgsql'))");
+  const staged=source.indexOf('await relocateNativeInstall(pg)');
   assert(staged>first&&staged<source.indexOf("await writeFile(join(runtime,'native-manifest.json')"));
+  const stage=await readFile(new URL('../scripts/desktop/native-stage.mjs',import.meta.url),'utf8');
+  assert.match(stage,/assertNativeBuildPins\(provenance\)[\s\S]*await verifyInstall\(join\(native, 'pgsql'\)/);
+  assert.match(stage,/await verifyNativeBuild\(native\)[\s\S]*await cp\([\s\S]*await verifyInstall\(pg, inventory\)/);
+});
+
+test('assembly checks native aliases before normalization, relocation and promotion',async()=>{
+  const prepare=await readFile(new URL('../scripts/desktop/prepare-native.mjs',import.meta.url),'utf8');
+  const pack=await readFile(new URL('../apps/desktop/scripts/package.mjs',import.meta.url),'utf8');
+  const relocate=await readFile(new URL('../scripts/desktop/native-relocation.mjs',import.meta.url),'utf8');
+  function inOrder(source,steps) {
+    let cursor=-1;
+    for(const step of steps){
+      const next=source.indexOf(step,cursor+1);
+      assert(next>cursor,`Expected assembly step in order: ${step}`);
+      cursor=next;
+    }
+  }
+  inOrder(relocate,['await inspectPostgresTree(pg)','loadCommands(file, execute)',"'/usr/bin/install_name_tool'",
+    "'/usr/bin/codesign'",'loadCommands(file, execute)','await assertNativePostgresDistribution(pg)']);
+  inOrder(prepare,['await copyNativeInstall(native,runtime)','await relocateNativeInstall(pg)','await fetch(',
+    'await createNativeInventory(runtime)','await normalizeRuntimeLinks(runtime)','await verifyNativeBuild(native)',"await writeFile(join(runtime,'native-manifest.json')",
+    'await verifyNativeBundle(runtime)',"await publishPreparedRuntime(join(root,'.desktop'),runtime)"]);
+  inOrder(pack,['await verifyNativeBundle(runtime)','await verifyNativeBuild(','assertNativePackagePins(manifest,buildProvenanceSha256)',
+    'await normalizeRuntimeLinks(runtime)','await packager(','await cp(runtime,destination,{recursive:true,verbatimSymlinks:true})',
+    'await verifyNativeBundle(destination)','await normalizeRuntimeLinks(destination)','await sealDevelopmentResources(',
+    'await verifyNativeBundle(packagedRuntime)','packagedManifest.equals(manifestBytes)']);
 });
 
 test('native assembly and packaging reject earlier builds and mismatched source pins',()=>{
-  const valid={platform:'darwin-arm64',...nativeVersions,inputPolicy:'fresh-extraction-no-built-cache',sources:nativeSources};
+  const valid={platform:'darwin-arm64',...nativeVersions,inputPolicy:'fresh-extraction-no-built-cache',sources:nativeSources,
+    stage:'native-install-before-relocation',recipe:nativeBuildRecipe(),inventory:[{path:'bin/postgres',mode:0o755,sha256:'1'.repeat(64)}],
+    nodeArchiveSha256,buildProvenanceSha256:'2'.repeat(64)};
   assert.doesNotThrow(()=>assertNativeBuildPins(valid));
   assert.doesNotThrow(()=>assertNativePackagePins(valid));
   assert.throws(()=>assertNativeBuildPins({...valid,postgres:'17.11'}),/provenance/);

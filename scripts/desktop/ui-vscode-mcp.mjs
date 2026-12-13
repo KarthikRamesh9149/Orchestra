@@ -17,7 +17,11 @@ try{
  await app.evaluate(({dialog})=>{dialog.showMessageBox=async()=>({response:1,checkboxChecked:false});});
  const paired=await page.evaluate(input=>window.orchestra.mcp.pair(input),{projectId,packId:pack.id,client:'vscode'});assert(paired.ok);pairing=paired.data;
  const folder=await mkdtemp(join(profile,'vscode-qualification-'));await mkdir(join(folder,'.vscode'));
- await writeFile(join(folder,'.vscode','mcp.json'),pairing.setup,{mode:0o600});
+ const inspected=await page.evaluate(input=>window.orchestra.mcp.inspect(input),{actorUserId:boot.data.user.id,projectId,packId:pack.id,client:'vscode'});
+ assert(inspected.ok);
+ const verified=inspected.data.pairings.find(row=>row.id===pairing.id);
+ assert(verified?.status==='active'&&verified.setup.includes(pairing.id));
+ await writeFile(join(folder,'.vscode','mcp.json'),verified.setup,{mode:0o600});
  await writeFile(join(folder,'qualification.json'),JSON.stringify({projectId,packId:pack.id}),{mode:0o600});
  const userData=await mkdtemp(join(profile,'vscode-profile-'));
  const fixture=join(repo,'scripts/desktop/vscode-qualification');

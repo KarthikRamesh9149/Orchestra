@@ -15,7 +15,12 @@ covers an **internal Mac ARM candidate**, not public installer qualification.
    new package path from the packager. Record SHA-256 for
    `Contents/Resources/app.asar` and
    `Contents/Resources/runtime/native-manifest.json` in that app, and for
-   `.desktop/native/darwin-arm64/build-provenance.json`. Record the Mac and OS
+   `.desktop/native/darwin-arm64/build-provenance.json`. Confirm that this
+   last digest matches `buildProvenanceSha256` inside the packaged manifest
+   and the value logged by both build and preparation. Retain the receipt
+   with its pre-relocation inventory. Verify it against the original install.
+   Runtime file hashes refer to the separately relocated and signed copy.
+   Stage or recipe drift requires a rebuild. Record the Mac and OS
    used and the source revision alongside those digests. Build the final
    package from that exact `main` revision; rerun the affected checks if
    source, lockfiles or native inputs change.
@@ -52,12 +57,14 @@ existing user profile. The runs cover dark-first onboarding, exact document
 passages, chat drafts, approval persistence, both themes and crash recovery.
 They do not exercise live model providers.
 
-For a populated upgrade use
-`node scripts/desktop/qualify-manual-upgrade.mjs <old-package> <candidate-package> <synthetic-profile> <old-version> <candidate-version>`.
-The script copies the profile before making changes and restores the *whole*
-backup with the prior app. Do not point a prior binary at a migrated production
-profile. A successful run is an internal upgrade check, not notarization or
-independent installation evidence.
+For a populated upgrade follow the
+[manual qualification command and evidence checklist](../INTERNAL-UPDATE-RECOVERY.md#reproducible-qualification).
+Supply independent executable, resource seal, dependency proof and native
+provenance digests for both packages, including same-version pairs. Use a
+stopped synthetic profile from the prior build. The script restores the
+*whole* backup with the prior app. Its visible history check samples up to
+30 fixture sessions. Never point a prior binary at a migrated production
+profile. Notarization and independent installation require separate evidence.
 
 ## Advisory cadence
 
@@ -88,3 +95,64 @@ For an internal rollback, preserve the affected profile and diagnostic logs
 without secrets. Restore a verified **complete** backup to an isolated target
 and test it with the matching prior application before reselecting it. See the
 [user recovery guide](USER-GUIDE.md) for the supported recovery flows.
+
+## Local publication recovery check
+
+After the [Mac build](BUILD.md), run this optional drill once from the root
+of a clean checkout. It checks the bundled runtime and compares every
+packaged backend file against a fresh TypeScript compilation and the local
+build. It then interrupts one worker in a disposable profile and checks the
+committed state after restart. The files in `artifacts/` stay private.
+Existing receipts are never overwritten. Use a fresh checkout for a new run.
+
+```sh
+set -eu
+umask 077
+test -z "$(git status --porcelain)"
+node --import tsx --input-type=module <<'NODE'
+import assert from 'node:assert/strict'
+import {createHash} from 'node:crypto'
+import {execFileSync} from 'node:child_process'
+import {mkdirSync,readFileSync,readdirSync,realpathSync,writeFileSync} from 'node:fs'
+import {join,resolve} from 'node:path'
+import {verifyPackagedBackend} from './scripts/desktop/verify-backend-emit.mjs'
+import {verifyNativeBundle} from './apps/desktop/src/integrity.ts'
+const candidate=execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim()
+const name=candidate.slice(0,12)
+const pkg=readFileSync('.desktop/latest-package.txt','utf8').trim()
+assert.equal(realpathSync(pkg),pkg)
+assert.equal(resolve(pkg,'../..'),resolve('.desktop/packages'))
+const bundle=join(pkg,'Orchestra Desktop Internal.app/Contents/Resources/runtime')
+const dist=join(bundle,'backend/dist')
+await verifyNativeBundle(bundle)
+const digest=bytes=>createHash('sha256').update(bytes).digest('hex')
+const fileHash=file=>digest(readFileSync(file))
+const packaged=fileHash(join(bundle,'native-manifest.json'))
+assert.equal(packaged,fileHash('.desktop/runtime/native-manifest.json'))
+const proof=await verifyPackagedBackend(process.cwd(),dist)
+const files=readdirSync(dist,{recursive:true,withFileTypes:true})
+  .filter(item=>item.isFile()).map(item=>join(item.parentPath,item.name).slice(dist.length+1)).sort()
+const manifest=files.map(file=>fileHash(join(dist,file))+'  dist/'+file+'\n').join('')
+assert.equal(files.length,proof.files)
+assert.equal(digest(manifest),proof.sha256)
+for(const file of files) assert.equal(fileHash(join('dist',file)),fileHash(join(dist,file)))
+const base='artifacts/mission/ten'
+const out=join(base,'qualification',name)
+const ref=join(base,'restore','frozen-'+name)
+for(const dir of [out,ref]) {
+  mkdirSync(dir,{recursive:true,mode:0o700})
+  assert.equal(realpathSync(dir),resolve(dir))
+}
+const save=(path,text)=>writeFileSync(path,text,{flag:'wx',mode:0o600})
+save(join(ref,'dist-sha256.txt'),manifest)
+save(join(out,'package.txt'),pkg+'\n')
+save(join(out,'packaged-backend.sha256'),manifest)
+save(join(out,'backend-byte-check.json'),JSON.stringify({candidate,equal:true,packaged:proof.sha256}))
+save(join(out,'final-native.json'),JSON.stringify({packaged}))
+NODE
+node --import tsx scripts/desktop/publication-interrupt.mjs package "$(git rev-parse HEAD)"
+```
+
+For the emitted backend, run
+`node --import tsx scripts/desktop/publication-interrupt.mjs emit "$(git rev-parse HEAD)"`
+in the same checkout after generating these receipts.

@@ -48,6 +48,13 @@ test('database migration and recovery checks use only the isolated development f
   assert.doesNotMatch(workflow,/dev-db\.mjs.*(?:reset|down)|docker.*(?:volume rm|system prune)/);
 });
 
+test('source checks enforce current mission coverage and run all Chromium projects without retries',()=>{
+  const source=workflow.split(/^  dependency-audit:/m)[0];
+  assert.match(source,/^          node scripts\/desktop\/mission-trace\.mjs --check$/m);
+  assert.match(source,/^        run: npm --prefix apps\/beta-web run test:e2e -- --retries=0 --workers=2$/m);
+  assert.doesNotMatch(source,/--update-snapshots|--ignore-snapshots|--pass-with-no-tests/);
+});
+
 test('all four dependency trees and source security checks run independently without masking failure',()=>{
   const audit='audit --package-lock-only --include=dev --audit-level=info';
   for(const command of [`npm ${audit}`,...['apps/desktop','apps/beta-web','apps/vscode-extension'].map(path=>`npm --prefix ${path} ${audit}`),'npm run security:scan:local','npm run beta:web:no-prod-mocks']){

@@ -10,3 +10,10 @@ export function authorizePairedRpc(rpc:z.infer<typeof pairedRpcSchema>,pairing:{
  if(rpc.params?.name==='orchestra.record_agent_run'&&args.contextPackId===pairing.packId)return;
  throw new Error('Tool or pack not paired');
 }
+
+// Only current native pairings have a verified server-side pack binding.
+// Old entries remain visible so the owner can revoke them.
+export function pairingStatus(pairing:{expiresAt:string;bindingVersion?:number}){
+ if(!(Date.parse(pairing.expiresAt)>Date.now()))return 'expired';
+ return pairing.bindingVersion===1?'active':'pair_again';
+}

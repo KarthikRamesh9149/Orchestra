@@ -13,25 +13,27 @@ export const commandSchema=z.discriminatedUnion('operation',[
 export type Command=z.infer<typeof commandSchema>;
 export type StartupTiming={
  mainReadyMs?:number; rendererLoadedMs?:number; nativeBundleVerifiedMs?:number;
+ hostSpawnedMs?:number; runtimeReadyMs?:number; engineModulesLoadedMs?:number; grantsReadyMs?:number;
  databaseReadyMs?:number; migrationsReadyMs?:number; engineReadyMs?:number; usedMigrationFastPath?:boolean;
 };
-export type RuntimeStatus={state:'starting'|'ready'|'failed'|'stopping';message:string;startup?:StartupTiming};
+export type RuntimeStatus={state:'starting'|'ready'|'failed'|'stopping';message:string;recovery?:'mac-keychain'|'system-credentials';startup?:StartupTiming};
 export type OperationResult={ok:true;data:unknown}|{ok:false;error:{code:string;message:string}};
 export interface DesktopBridge {
- transfer:{export(projectId:string):Promise<OperationResult>;preview(projectId:string):Promise<OperationResult>;commit(input:unknown):Promise<OperationResult>};
+ transfer:{onRetired(notify:(previewId:string)=>void):()=>void;export(projectId:string):Promise<OperationResult>;preview(projectId:string):Promise<OperationResult>;commit(input:unknown):Promise<OperationResult>};
  shared:{list():Promise<OperationResult>;connect(input:{name:string;origin:string}):Promise<OperationResult>;open(id:string):Promise<OperationResult>;remove(id:string):Promise<OperationResult>};
  sync:{inspect():Promise<OperationResult>;update(input:{id:string;action:'enable'|'pause'|'remove'|'refresh'}):Promise<OperationResult>;cancel():Promise<OperationResult>};
  drive:{inspect():Promise<OperationResult>;configure():Promise<OperationResult>;connect():Promise<OperationResult>;cancel():Promise<OperationResult>;revoke():Promise<OperationResult>;importFiles(projectId:string):Promise<OperationResult>};
  github:{inspect():Promise<OperationResult>;connect():Promise<OperationResult>;cancel():Promise<OperationResult>;repositories():Promise<OperationResult>;disconnect():Promise<OperationResult>;importRepository(input:{projectId:string;repositoryId:number}):Promise<OperationResult>};
  slack:{inspect():Promise<OperationResult>;connect():Promise<OperationResult>;cancel():Promise<OperationResult>;revoke():Promise<OperationResult>;channels():Promise<OperationResult>;importChannel(input:{projectId:string;channelId:string}):Promise<OperationResult>};
- mcp:{inspect():Promise<OperationResult>;pair(input:unknown):Promise<OperationResult>;revoke(id:string):Promise<OperationResult>};
+ mcp:{inspect(input:{projectId:string;actorUserId:string;packId?:string;client?:string}):Promise<OperationResult>;pair(input:unknown):Promise<OperationResult>;revoke(id:string):Promise<OperationResult>};
  ai:{inspect():Promise<OperationResult>;importKey(input:{target:'generation'|'embedding';preferences:unknown}):Promise<OperationResult>;test(preferences:unknown):Promise<OperationResult>;discardDraft(target?:'generation'|'embedding'):Promise<OperationResult>;configure(preferences:unknown):Promise<OperationResult>;revoke():Promise<OperationResult>};
  bootstrap():Promise<OperationResult>;
  completeOnboarding():Promise<OperationResult>;
  copyText(text:string):Promise<OperationResult>;
- downloadDocument(projectId:string,documentId:string):Promise<OperationResult>;
- downloadPreflight(projectId:string,packId:string):Promise<OperationResult>;
+ downloadDocument(projectId:string,documentId:string,versionId:string):Promise<OperationResult>;
+ downloadPreflight(projectId:string,packId:string,bodySha256:string):Promise<OperationResult>;
  status():Promise<RuntimeStatus>;
+ waitForRuntime():Promise<RuntimeStatus>;
  workspaces:{list():Promise<OperationResult>;create(name:string):Promise<OperationResult>;select(projectId:string):Promise<OperationResult>};
  chooseEvidence():Promise<OperationResult>;
  chooseFolder():Promise<OperationResult>;

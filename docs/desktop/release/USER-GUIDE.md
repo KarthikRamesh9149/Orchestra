@@ -85,12 +85,11 @@ No new analytics or automatic diagnostic upload is introduced by Step 8. No
 public diagnostics service is configured here. Do not attach raw profiles,
 tokens, provider responses, source text or private screenshots to public issues.
 
-The current web HTML also references Google Fonts (Geist and Geist Mono).
-Geist is copyright 2023 Vercel, in collaboration with basement.studio, under
-[SIL Open Font License 1.1](https://github.com/vercel/geist-font/blob/main/LICENSE.txt).
-The font files are externally referenced, not included in the source snapshot;
-do not describe this candidate as making no network requests. Any future bundled
-font delivery must include its corresponding copyright and full license notice.
+The web and desktop interfaces load the bundled Latin subsets of Geist and
+Geist Mono locally. Other characters use the system fallback fonts. These font
+files are copyright 2024 The Geist Project Authors. See the
+[font notices and SIL Open Font License 1.1](../../../apps/beta-web/src/fonts/OFL.txt).
+Shared workspaces and configured integrations can still make network requests.
 
 ## Update, backup and uninstall
 

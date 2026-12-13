@@ -1,4 +1,12 @@
+export type DashboardSource = "github" | "slack" | "google_drive";
+export type SourceCoverage = {
+  state: "ready" | "empty" | "not_connected" | "not_configured" | "unavailable" | "stale" | "unknown" | "retained" | "degraded";
+  lastSyncedAt: string | null;
+  repositoryScope?: string;
+};
+
 export type DashboardStat = {
+  source?: DashboardSource | "team" | "system";
   id: string;
   label: string;
   value: string;
@@ -29,7 +37,11 @@ export type CalendarEvent = {
 export type RecentChange = {
   id: string;
   title: string;
-  status: "accepted" | "pending" | "rejected" | "needs_review";
+  status: "accepted" | "pending" | "rejected" | "needs_review" | "draft" | "revision" | "unverified" | "proposed" | "superseded";
+  isReviewAction?: boolean;
+  route: string | null;
+  acceptedBy?: string;
+  acceptedAt?: string;
   timeAgo: string;
 };
 

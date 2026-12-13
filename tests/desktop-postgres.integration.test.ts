@@ -40,6 +40,29 @@ describe.skipIf(!enabled)('isolated plain PostgreSQL durable jobs',()=>{
   expect(await queue.complete(job)).toBe(true);
   expect(await queue.complete(job)).toBe(false);
  });
+ it('finishes a local publication before replacing its source and permits work for another project',async()=>{
+  const dispatcher=new PostgresJobDispatcher(db,30000);
+  const projectId=randomUUID(), other=randomUUID();
+  await dispatcher.enqueue('generate_source_package',{projectId},prefix+'-next');
+  await dispatcher.enqueue('generate_source_package',{projectId},prefix+'-last');
+  await dispatcher.enqueue('generate_live_doc',{projectId},prefix+'-live');
+  await dispatcher.enqueue('generate_source_package',{projectId:other},prefix+'-other');
+  const jobs=(await Promise.all([dispatcher.claim(),dispatcher.claim(),dispatcher.claim()])).filter(job=>job!==null);
+  expect(jobs).toHaveLength(2);
+  expect(jobs).toEqual(expect.arrayContaining([
+    expect.objectContaining({name:'generate_live_doc',payload:{projectId}}),
+    expect.objectContaining({name:'generate_source_package',payload:{projectId:other}})
+  ]));
+  expect(await dispatcher.claim()).toBeNull();
+  for(const job of jobs)expect(await dispatcher.complete(job)).toBe(true);
+  const first=(await dispatcher.claim())!;
+  expect(first.payload).toEqual({projectId});
+  expect(await dispatcher.claim()).toBeNull();
+  expect(await dispatcher.complete(first)).toBe(true);
+  const last=(await dispatcher.claim())!;
+  expect(last.id).not.toBe(first.id);
+  expect(await dispatcher.complete(last)).toBe(true);
+ });
  it('invalidates completion after cancellation',async()=>{
   await queue.enqueue('refresh_dashboard_snapshot',{test:true},prefix+'-cancel');const job=(await queue.claim())!;
   expect(await queue.cancel(job.id)).toBe(true);expect(await queue.complete(job)).toBe(false);expect(await queue.heartbeat(job)).toBe(false);

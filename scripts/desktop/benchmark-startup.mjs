@@ -1,6 +1,6 @@
 // Content-free timings from one already populated, isolated Mac profile.
 import { _electron } from '../../apps/beta-web/node_modules/playwright/index.mjs';
-import { access } from 'node:fs/promises';
+import { lstat } from 'node:fs/promises';
 import { cpus } from 'node:os';
 import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
@@ -9,10 +9,12 @@ const [packagePath, profile, count = '20'] = process.argv.slice(2);
 assert(packagePath?.endsWith('/Orchestra Desktop Internal.app'));
 assert(/^\/private\/tmp\/orchestra-packaged-ai-[A-Za-z0-9]+\/profile$/.test(profile ?? ''), 'Use only the synthetic qualification profile.');
 assert(/^[1-9]\d?$/.test(count) && +count <= 20);
-await assert.rejects(access(join(profile, 'local-runtime/provider-settings.enc')), { code: 'ENOENT' });
 const samples = [], routes = [];
 const p95 = measurements => [...measurements].sort((a, b) => a - b)[Math.ceil(measurements.length * .95) - 1];
 for (let n = 0; n < +count; n++) {
+  for (const name of ['provider-settings.enc', 'provider-change.enc']) {
+    await assert.rejects(lstat(join(profile, 'local-runtime', name)), { code: 'ENOENT' });
+  }
   const start = performance.now();
   const app = await _electron.launch({
     executablePath: join(resolve(packagePath), 'Contents/MacOS/Orchestra Desktop Internal'),

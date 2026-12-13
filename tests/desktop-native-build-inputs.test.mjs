@@ -163,3 +163,56 @@ test('Mac recipe builds OpenSSL unconditionally from fresh inputs and publishes 
   assert(recipe.indexOf('publishNativeBuild(')>recipe.indexOf("'OPENSSL-LICENSE'"));
   assert.match(recipe,/fresh-extraction-no-built-cache/);
 });
+
+for (const scenario of ['first install','replace','fail first rename','fail promotion','fail rollback','prior link','stage link']) {
+  test('prepared runtime publication preserves the last verified assembly — '+scenario, async()=>fixture(async({desktop,root})=>{
+    const {publishPreparedRuntime}=await import('../scripts/desktop/native-build-inputs.mjs');
+    const old=join(desktop,'runtime'),stage=join(desktop,'runtime-build-Qy0Pz9');
+    const outside=join(root,'outside');
+    await mkdir(outside);
+    await writeFile(join(outside,'sentinel'),'untouched');
+    if(scenario==='prior link')await symlink(outside,old);
+    else if(scenario!=='first install'){
+      await mkdir(old);
+      await writeFile(join(old,'native-manifest.json'),'prior');
+    }
+    if(scenario==='stage link')await symlink(outside,stage);
+    else{
+      await mkdir(stage);
+      await writeFile(join(stage,'native-manifest.json'),'verified');
+    }
+    const calls=[];
+    const publish=()=>publishPreparedRuntime(desktop,stage,{renamePath:async(from,to)=>{
+      calls.push([from,to]);
+      if((scenario==='fail promotion'||scenario==='fail rollback')&&calls.length===2)throw Error('promotion failed');
+      if(scenario==='fail first rename'&&calls.length===1)throw Error('prior busy');
+      if(scenario==='fail rollback'&&calls.length===3)throw Error('rollback failed');
+      return rename(from,to);
+    }});
+    const read=path=>readFile(join(path,'native-manifest.json'),'utf8');
+    if(scenario.endsWith('link')){
+      await assert.rejects(publish,/symlink/);
+      assert.equal(calls.length,0);
+    }else if(scenario==='fail rollback'){
+      await assert.rejects(publish,error=>{
+        assert(error instanceof AggregateError);
+        assert.deepEqual(error.errors.map(item=>item.message),['promotion failed','rollback failed']);
+        assert(error.message.includes(calls[0][1]));
+        return true;
+      });
+      assert.equal(await read(calls[0][1]),'prior');
+      assert.equal(await read(stage),'verified');
+    }else if(scenario.startsWith('fail')){
+      await assert.rejects(publish,scenario==='fail promotion'?/promotion failed/:/prior busy/);
+      assert.equal(await read(old),'prior');
+      assert.equal(await read(stage),'verified');
+      assert.deepEqual((await readdir(desktop)).filter(name=>name.startsWith('runtime-previous-')),[]);
+    }else{
+      const result=await publish();
+      assert.equal(await read(old),'verified');
+      if(scenario==='first install')assert.equal(result.previous,null);
+      else assert.equal(await read(result.previous),'prior');
+    }
+    assert.equal(await readFile(join(outside,'sentinel'),'utf8'),'untouched');
+  }));
+}

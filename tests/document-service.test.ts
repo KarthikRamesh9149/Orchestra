@@ -1,25 +1,177 @@
+import { Readable } from "node:stream";
+import { once } from "node:events";
+import { buffer as readBytes } from "node:stream/consumers";
 import { createHash } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { clearAggregateCachesForTests } from "../src/lib/dashboard/aggregate-cache.js";
 import { buildDocumentStorageKey, DocumentService } from "../src/modules/documents/service.js";
 import { AppError } from "../src/app/errors.js";
+import { withAuthenticatedRequest } from "../src/lib/auth/request-context.js";
+import { lockUploadAuthority } from "../src/modules/documents/upload-authority.js";
+import { MAX_DOCUMENT_PARSE_BYTES } from "../src/lib/parsers/file-safety.js";
+
+// The viewer fixtures below exercise projections from explicitly granted rows.
+// The PostgreSQL suite exercises the complete relation graph and revocations.
+function withViewerGrants(db: any, role = "manager") {
+  db.project ??= {};
+  db.project.findUnique = vi.fn(async () => ({ orgId: "org-1" }));
+  db.projectMember = { findFirst: vi.fn(async () => ({ projectRole: role, project: { orgId: "org-1" } })) };
+  db.specChangeProposal = { findMany: vi.fn(async () => [{ id: "proposal-1", links: [], sourceMessageCount: 0 }]) };
+  db.decisionRecord = { findMany: vi.fn(async () => [
+    { id: "decision-1", status: "accepted", acceptedBy: "manager-1", acceptedAt: new Date(0) }
+  ]) };
+  db.brainNode = { findMany: vi.fn(async () => ["node-1", "node-2"].map(id =>
+    ({ id, artifactVersionId: "graph-1", sectionLinks: [] }))) };
+  db.artifactVersion ??= {};
+  db.artifactVersion.findMany = vi.fn(async () => [{ id: "graph-1", payloadJson: { __lineage: { v: 1, refs: [] } }, status: "accepted" }]);
+  if (db.communicationMessage?.findFirstOrThrow) {
+    db.communicationMessage.findMany = vi.fn(async () => ["msg-1", "msg-orphan"].map(id =>
+      ({ id, projectId: "project-1", provider: "slack", isDeletedByProvider: false, connectorId: "slack",
+        connector: { projectId: "project-1", status: "connected", provider: "slack" },
+        thread: { projectId: "project-1", provider: "slack", connectorId: "slack" } })));
+    db.communicationThread = { findMany: vi.fn(async () => ["1", "orphan"].map(suffix =>
+      ({ id: "thread-" + suffix, connectorId: "slack", messages: [{ id: "msg-" + suffix, connectorId: "slack" }] }))) };
+    const originalSections = db.documentSection?.findMany;
+    if (originalSections) {
+      db.documentSection.findMany = vi.fn((args: any) => args.select
+        ? [{ id: "sec-1", documentVersionId: "ver-1", parseRevision: 1 }] : originalSections(args));
+      db.documentVersion = { findMany: vi.fn(async () => [{ id: "ver-1", parseRevision: 1, document: { currentVersionId: "ver-1" } }]) };
+    }
+  }
+  return db;
+}
+
+function originalFixture(bytes = Buffer.from("saved-source"), profile = "desktop-local") {
+  const access = vi.fn().mockResolvedValue({ id: "member", projectRole: "manager", updatedAt: new Date(0) });
+  const document = { id: "doc", title: "Synthetic", currentVersionId: "new" };
+  const version = { id: "new", status: profile === "desktop-local" ? "failed" : "ready",
+    fileKey: "private/key", mimeType: "text/plain", fileSize: BigInt(bytes.byteLength),
+    checksumSha256: createHash("sha256").update(bytes).digest("hex"), parseRevision: 1 };
+  const prisma = withViewerGrants({
+    document: { findFirstOrThrow: vi.fn(async () => ({ ...document })) },
+    documentVersion: { findFirstOrThrow: vi.fn(async () => ({ ...version })) }
+  });
+  const storage = { getObjectStream: vi.fn(async (): Promise<{ stream: Readable; size?: number }> =>
+    ({ stream: Readable.from([bytes]), size: bytes.byteLength })) };
+  const service = new DocumentService(prisma, storage as any, {} as any, {} as any, {} as any,
+    { ensureProjectAccess: access } as any, {} as any, {} as any, { RUNTIME_PROFILE: profile } as any);
+  const download = (signal?: AbortSignal) => service.getOriginalFile("project", "doc", "actor", signal);
+  return { download, access, document, version, storage, service, prisma, bytes };
+}
 
 describe("DocumentService", () => {
-  it('keeps a desktop original downloadable before optional semantic indexing succeeds', async()=>{
-    const access=vi.fn().mockResolvedValue({projectRole:'manager'});
-    const storage={getObjectStream:vi.fn().mockResolvedValue({stream:'saved-source',size:42})};
-    const prisma={document:{findFirstOrThrow:vi.fn().mockResolvedValue({id:'doc',title:'Synthetic',currentVersionId:'new'})},documentVersion:{findFirstOrThrow:vi.fn().mockResolvedValue({id:'new',status:'failed',fileKey:'private/key',mimeType:'text/plain',fileSize:42})}};
-    const service=new DocumentService(prisma as any,storage as any,{} as any,{} as any,{} as any,{ensureProjectAccess:access} as any,{} as any,{} as any,{RUNTIME_PROFILE:'desktop-local'} as any);
-    expect((await service.getOriginalFile('project','doc','actor')).stream).toBe('saved-source');
-    expect(access).toHaveBeenCalledWith('project','actor');
-    expect(prisma.documentVersion.findFirstOrThrow).toHaveBeenCalledWith({where:{id:'new',documentId:'doc',projectId:'project'}});
-    access.mockRejectedValueOnce(new Error('forbidden'));storage.getObjectStream.mockClear();
-    await expect(service.getOriginalFile('project','doc','other')).rejects.toThrow('forbidden');
+  it("bounds simultaneous full-size originals and releases capacity on cancellation", async () => {
+    const { download, storage, version } = originalFixture();
+    const parts = Array<Buffer>(1024).fill(Buffer.alloc(MAX_DOCUMENT_PARSE_BYTES / 1024, 0x61));
+    const expected = createHash("sha256");
+    for (const part of parts) expected.update(part);
+    version.fileSize = BigInt(MAX_DOCUMENT_PARSE_BYTES);
+    version.checksumSha256 = expected.digest("hex");
+    storage.getObjectStream.mockImplementation(async () => ({ stream: Readable.from(parts), size: MAX_DOCUMENT_PARSE_BYTES }));
+    const small = originalFixture();
+    const active: Readable[] = [];
+    try {
+      active.push((await download()).stream);
+      active.push((await download()).stream);
+      await expect(small.download()).rejects.toMatchObject({ code: "document_bytes_unavailable" });
+      expect(small.storage.getObjectStream).not.toHaveBeenCalled();
+      const closed = once(active[0], "close");
+      active[0].destroy();
+      await closed;
+      expect(await readBytes((await small.download()).stream)).toEqual(small.bytes);
+      const received = createHash("sha256");
+      for await (const chunk of active[1]) received.update(chunk);
+      expect(received.digest("hex")).toBe(version.checksumSha256);
+    } finally {
+      for (const stream of active) stream.destroy();
+    }
+  });
+
+  it("keeps a desktop original downloadable before optional semantic indexing succeeds", async () => {
+    const { access, bytes, storage, service, prisma, download } = originalFixture();
+    const file = await download();
+    expect(await readBytes(file.stream)).toEqual(bytes);
+    expect(access).toHaveBeenCalledWith("project", "actor");
+    expect(prisma.documentVersion.findFirstOrThrow).toHaveBeenCalledWith({ where: { id: "new", documentId: "doc", projectId: "project" } });
+    access.mockRejectedValueOnce(new Error("forbidden"));
+    storage.getObjectStream.mockClear();
+    await expect(service.getOriginalFile("project", "doc", "other")).rejects.toThrow("forbidden");
     expect(storage.getObjectStream).not.toHaveBeenCalled();
   });
 
+  it.each(["hosted", "self-hosted"])("returns a verified snapshot from one %s storage read", async profile => {
+    const expected = Buffer.alloc(1024 * 1024 + 17, 0xab);
+    const { download, storage, version } = originalFixture(expected, profile);
+    const source = Buffer.from(expected);
+    const stream = Readable.from([source.subarray(0, 17), source.subarray(17)]);
+    storage.getObjectStream.mockResolvedValueOnce({ stream });
+    const file = await download();
+    expect(file).toMatchObject({ versionId: version.id, checksumSha256: version.checksumSha256, size: expected.length });
+    expect(stream.destroyed).toBe(true);
+    source.fill(0);
+    expect((await readBytes(file.stream)).equals(expected)).toBe(true);
+    expect(storage.getObjectStream).toHaveBeenCalledTimes(1);
+    version.status = "failed";
+    await expect(download()).rejects.toMatchObject({ code: "document_version_not_viewable" });
+    expect(storage.getObjectStream).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["over limit", "negative", "invalid checksum"])("rejects %s metadata before opening storage", async fault => {
+    const { download, storage, version } = originalFixture();
+    if (fault === "over limit") version.fileSize = BigInt(MAX_DOCUMENT_PARSE_BYTES + 1);
+    if (fault === "negative") version.fileSize = -1n;
+    if (fault === "invalid checksum") version.checksumSha256 = "";
+    await expect(download()).rejects.toMatchObject({ code: "document_bytes_changed" });
+    expect(storage.getObjectStream).not.toHaveBeenCalled();
+  });
+
+  it.each(["replaced", "short", "long", "reported length"])(
+    "withholds malformed originals and closes the storage stream (%s)", async fault => {
+      const { bytes, download, storage } = originalFixture();
+      const chunk = Buffer.from(bytes);
+      if (fault === "replaced") chunk[0] ^= 1;
+      const stream = Readable.from(fault === "long" ? [chunk, Buffer.from("x")] :
+        [fault === "short" ? chunk.subarray(1) : chunk]);
+      storage.getObjectStream.mockResolvedValueOnce({ stream, size: fault === "reported length" ? 42 : undefined });
+      await expect(download()).rejects.toMatchObject({ code: "document_bytes_changed" });
+      expect(stream.destroyed).toBe(true);
+      if (fault === "reported length") expect(stream.readableDidRead).toBe(false);
+    });
+
+  it.each(["open", "read", "abort"])("fails closed and hides storage errors on %s", async fault => {
+    const { bytes, download, storage } = originalFixture();
+    const controller = new AbortController();
+    const error = Object.assign(new Error("/private/fixture sensitive diagnostic"), { statusCode: 403 });
+    const stream = Readable.from((async function* () {
+      yield bytes.subarray(0, 1);
+      if (fault === "abort") controller.abort();
+      else throw error;
+      yield bytes.subarray(1);
+    })());
+    if (fault === "open") storage.getObjectStream.mockRejectedValueOnce(error);
+    else storage.getObjectStream.mockResolvedValueOnce({ stream });
+    await expect(download(controller.signal)).rejects.toMatchObject({
+      code: "document_bytes_unavailable", message: "The original file is unavailable."
+    });
+    if (fault !== "open") expect(stream.destroyed).toBe(true);
+  });
+
+  it.each(["grant", "version", "revision", "digest"])("rechecks %s after snapshotting the last bytes", async fault => {
+    const { bytes, download, storage, document, version, prisma } = originalFixture();
+    const stream = Readable.from((async function* () {
+      yield bytes;
+      if (fault === "grant") prisma.projectMember.findFirst.mockResolvedValue(null);
+      if (fault === "version") document.currentVersionId = "replacement";
+      if (fault === "revision") version.parseRevision++;
+      if (fault === "digest") version.checksumSha256 = "0".repeat(64);
+    })());
+    storage.getObjectStream.mockResolvedValueOnce({ stream });
+    await expect(download()).rejects.toMatchObject({ code: "source_access_changed" });
+    expect(stream.destroyed).toBe(true);
+  });
+
   it.each(['ai_request_budget_exceeded','embedding_not_configured','ai_provider_failed','ai_revoked','ai_busy'])('retains lexical evidence on desktop embedding unavailability: %s',async code=>{
-    const prisma={project:{findUnique:vi.fn().mockResolvedValue(null)},document:{findMany:vi.fn().mockResolvedValue([])},documentVersion:{findUniqueOrThrow:vi.fn().mockResolvedValue({id:'v',projectId:'p',parseRevision:1}),updateMany:vi.fn()},documentChunk:{findMany:vi.fn().mockResolvedValue([{id:'c',content:'Synthetic evidence'}])},projectDriveFile:{updateMany:vi.fn()},socratesSuggestion:{deleteMany:vi.fn()},jobRun:{upsert:vi.fn()},$executeRawUnsafe:vi.fn()};
+    const prisma={$queryRaw:vi.fn().mockResolvedValue([{signature:"6895ba7dd66c4015"}]),project:{findUnique:vi.fn().mockResolvedValue({ id: "p" })},document:{findMany:vi.fn().mockResolvedValue([])},documentVersion:{findUniqueOrThrow:vi.fn().mockResolvedValue({id:'v',projectId:'p',parseRevision:1,document:{projectId:'p',currentVersionId:'v'}}),updateMany:vi.fn()},documentChunk:{findMany:vi.fn().mockResolvedValue([{id:'c',content:'Synthetic evidence'}])},projectDriveFile:{findMany:vi.fn().mockResolvedValue([]),updateMany:vi.fn()},socratesSuggestion:{deleteMany:vi.fn()},jobRun:{upsert:vi.fn()},$executeRawUnsafe:vi.fn()};
     const service=new DocumentService(prisma as any,{} as any,{enqueue:vi.fn()} as any,{embedText:vi.fn().mockRejectedValue(new AppError(429,'Unavailable',code))} as any,{} as any,{} as any,{} as any,{} as any,{RUNTIME_PROFILE:'desktop-local',MVP_BETA_MODE:true} as any);
     await expect(service.embedDocumentChunks('v',1)).resolves.toEqual({skipped:false});
     expect(prisma.documentVersion.updateMany).toHaveBeenCalledWith({where:{id:'v',parseRevision:1},data:{status:'partial'}});
@@ -50,7 +202,7 @@ describe("DocumentService", () => {
     expect(key).not.toContain("..");
   });
 
-  it("caches document list payloads after checking project access", async () => {
+  it("rechecks document sources and withholds revoked cached titles and counts", async () => {
     const document = {
       id: "document-1",
       projectId: "project-1",
@@ -62,7 +214,7 @@ describe("DocumentService", () => {
       updatedAt: new Date("2026-05-02T00:00:00.000Z")
     };
     const version = {
-      id: "version-1",
+      id: "version-1", documentId: "document-1",
       status: "ready",
       parseRevision: 1,
       parseConfidence: null,
@@ -83,8 +235,9 @@ describe("DocumentService", () => {
       }
     } as any;
     const ensureProjectAccess = vi.fn().mockResolvedValue({ projectRole: "manager" });
+    prisma.$transaction = (read: (db: unknown) => unknown) => read(prisma);
     const service = new DocumentService(
-      prisma,
+      withViewerGrants(prisma, "manager"),
       { putObject: vi.fn(), getObject: vi.fn() } as any,
       { enqueue: vi.fn() } as any,
       { embedText: vi.fn() } as any,
@@ -95,14 +248,16 @@ describe("DocumentService", () => {
     );
 
     const first = await service.listDocuments("project-1", "manager-1", { page: 1, pageSize: 25 });
+    prisma.documentVersion.findMany.mockResolvedValue([{ ...version, sourceLabel: "notion" }]);
     const second = await service.listDocuments("project-1", "manager-1", { page: 1, pageSize: 25 });
 
-    expect(first).toEqual(second);
+    expect(first.items).toHaveLength(1);
+    expect(second.items).toEqual([]);
+    expect(second.meta.totalCount).toBe(0);
     expect(ensureProjectAccess).toHaveBeenCalledTimes(2);
-    expect(prisma.document.count).toHaveBeenCalledTimes(1);
-    expect(prisma.document.findMany).toHaveBeenCalledTimes(1);
-    expect(prisma.documentVersion.findMany).toHaveBeenCalledTimes(1);
-    expect(prisma.projectNotionResource.findMany).toHaveBeenCalledTimes(1);
+    expect(prisma.document.findMany).toHaveBeenCalledTimes(4);
+    expect(prisma.documentVersion.findMany).toHaveBeenCalledTimes(4);
+    expect(prisma.projectNotionResource.findMany).toHaveBeenCalled();
   });
 
   it("rejects unsupported document uploads before storage writes", async () => {
@@ -207,17 +362,15 @@ describe("DocumentService", () => {
   });
 
   it("[R03] records the client upload operation on a deduplicated retry", async () => {
-    const audit = { record: vi.fn().mockResolvedValue(undefined) };
+    const audit = { recordWithClient: vi.fn().mockResolvedValue(undefined) };
+    const saved = { documentId: "document-1", id: "version-1", status: "ready", parseRevision: 1 };
+    const tx = { documentVersion: { findUniqueOrThrow: vi.fn().mockResolvedValue(saved) } };
     const service = new DocumentService(
       {
         project: { findUniqueOrThrow: vi.fn().mockResolvedValue({ id: "project-1", orgId: "org-1" }) },
-      document: {
-        findFirst: vi.fn().mockResolvedValue({
-          id: "document-1",
-          versions: [{ id: "version-1", status: "pending", parseRevision: 1 }]
-        })
-      },
-      documentVersion: { findUnique: vi.fn().mockResolvedValue(null) }
+        document: { findFirst: vi.fn().mockResolvedValue({ id: saved.documentId, currentVersionId: saved.id, versions: [saved] }) },
+        documentVersion: { findUnique: vi.fn().mockResolvedValue(null) },
+        $transaction: vi.fn(async callback => callback(tx))
       } as any,
       { putObject: vi.fn() } as any,
       { enqueue: vi.fn() } as any,
@@ -241,7 +394,7 @@ describe("DocumentService", () => {
     });
 
     expect(result).toMatchObject({ documentId: "document-1", documentVersionId: "version-1", deduplicated: true, operationId: "11111111-1111-4111-8111-111111111111" });
-    expect(audit.record).toHaveBeenCalledWith(expect.objectContaining({
+    expect(audit.recordWithClient).toHaveBeenCalledWith(tx, expect.objectContaining({
       eventType: "document_upload_deduplicated",
       payload: expect.objectContaining({ operationId: "11111111-1111-4111-8111-111111111111" })
     }));
@@ -338,8 +491,10 @@ describe("DocumentService", () => {
       },
       jobRun: { upsert: vi.fn().mockResolvedValue({}) },
       $transaction: vi.fn(async (callback) => callback({
+        jobRun: prisma.jobRun,
         document: { update: vi.fn().mockResolvedValue({}) },
         documentVersion: {
+          findUniqueOrThrow: vi.fn().mockResolvedValue(canonical),
           create: vi.fn(async () => {
             versionCreates += 1;
             if (versionCreates === 2) throw Object.assign(new Error("unique operation id"), { code: "P2002" });
@@ -356,7 +511,7 @@ describe("DocumentService", () => {
       { embedText: vi.fn() } as any,
       { transcribeAudio: vi.fn() } as any,
       { ensureProjectMemberCanUploadContext: vi.fn().mockResolvedValue({ projectRole: "manager" }) } as any,
-      { record: vi.fn().mockResolvedValue(undefined) } as any,
+      { recordWithClient: vi.fn().mockResolvedValue(undefined) } as any,
       { increment: vi.fn(), observeDuration: vi.fn() } as any,
       { ORCHESTRA_PROFILE: "mvp_beta", MVP_BETA_MODE: true } as any
     );
@@ -435,6 +590,7 @@ describe("DocumentService", () => {
       },
       $transaction: vi.fn(async (callback) =>
         callback({
+          jobRun: prisma.jobRun,
           document: {
             create: vi.fn().mockResolvedValue({ id: "document-1" }),
             update: vi.fn().mockResolvedValue({})
@@ -457,7 +613,7 @@ describe("DocumentService", () => {
       { embedText: vi.fn() } as any,
       { transcribeAudio: vi.fn() } as any,
       { ensureProjectMemberCanUploadContext: vi.fn().mockResolvedValue({ projectRole: "manager" }) } as any,
-      { record: vi.fn() } as any,
+      { recordWithClient: vi.fn() } as any,
       { increment: vi.fn(), observeDuration: vi.fn() } as any,
       {
         ORCHESTRA_PROFILE: "mvp_beta",
@@ -500,13 +656,11 @@ describe("DocumentService", () => {
       }
     } as any;
 
-    const storage = {
-      getObject: vi.fn()
-    } as any;
+    const storage = { getObject: vi.fn(), getObjectStream: vi.fn() };
 
     const service = new DocumentService(
       prisma,
-      storage,
+      storage as any,
       { enqueue: vi.fn() } as any,
       { embedText: vi.fn() } as any,
       { transcribeAudio: vi.fn() } as any,
@@ -519,17 +673,24 @@ describe("DocumentService", () => {
 
     expect(result).toEqual({ skipped: true, reason: "stale_parse_revision" });
     expect(storage.getObject).not.toHaveBeenCalled();
+    expect(storage.getObjectStream).not.toHaveBeenCalled();
   });
 
   it("assigns chunk indices monotonically across sections within a parse revision", async () => {
-    const createChunk = vi.fn().mockResolvedValue(undefined);
+    const createChunk = vi.fn(async ({ data }: { data: Array<{
+      chunkIndex: number; parseRevision: number; sectionId: string; metadataJson: { anchorId: string };
+    }> }) => ({ count: data.length }));
     const prisma = {
+      project: { findUnique: vi.fn().mockResolvedValue({ id: "project-1" }) },
+      $transaction: vi.fn(async (work) => work({ $queryRaw: vi.fn().mockResolvedValue([]) })),
+      $queryRaw: vi.fn().mockResolvedValue([{ total: 2, indexed: 2, pending: 0, failed: 0, missing: 0 }]),
       documentVersion: {
         findUniqueOrThrow: vi.fn().mockResolvedValue({
           id: "ver-1",
           projectId: "project-1",
           parseRevision: 1,
           document: {
+            projectId: "project-1", currentVersionId: "ver-1",
             title: "Core PRD",
             kind: "prd"
           }
@@ -558,7 +719,7 @@ describe("DocumentService", () => {
       },
       documentChunk: {
         deleteMany: vi.fn().mockResolvedValue(undefined),
-        create: createChunk
+        createMany: createChunk
       },
       jobRun: {
         upsert: vi.fn().mockResolvedValue(undefined)
@@ -582,10 +743,41 @@ describe("DocumentService", () => {
 
     await service.chunkDocumentVersion("ver-1", 1);
 
-    const chunkIndexes = createChunk.mock.calls.map(([call]) => call.data.chunkIndex);
-    expect(chunkIndexes).toEqual([0, 1]);
-    expect(createChunk.mock.calls[0][0].data.parseRevision).toBe(1);
+    expect(createChunk).toHaveBeenCalledOnce();
+    const chunks = createChunk.mock.calls[0][0].data;
+    expect(chunks.map(row => [row.chunkIndex, row.sectionId, row.metadataJson.anchorId, row.parseRevision]))
+      .toEqual([[0, "sec-1", "overview-1", 1], [1, "sec-2", "flow-1", 1]]);
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
     expect(jobs.enqueue).toHaveBeenCalledTimes(1);
+
+    const many = Array.from({ length: 65 }, (_, i) => ({
+      id: "sec-" + i, orderIndex: i, normalizedText: "Short passage " + i,
+      pageNumber: i + 1, headingPath: ["Part " + i], anchorId: "anchor-" + i
+    }));
+    prisma.documentSection.findMany.mockResolvedValue(many);
+    jobs.enqueue.mockClear();
+    createChunk.mockClear();
+    await service.chunkDocumentVersion("ver-1", 1);
+    expect(createChunk.mock.calls.map(([{ data }]) => data.length)).toEqual([32, 32, 1]);
+    expect(createChunk.mock.calls.flatMap(([{ data }]) => data.map(row => row.chunkIndex)))
+      .toEqual(many.map(section => section.orderIndex));
+    expect(jobs.enqueue).toHaveBeenCalledOnce();
+
+    jobs.enqueue.mockClear();
+    createChunk.mockClear();
+    createChunk.mockResolvedValueOnce({ count: 32 }).mockResolvedValueOnce({ count: 31 });
+    await expect(service.chunkDocumentVersion("ver-1", 1)).rejects.toThrow("Incomplete document chunk batch");
+    expect(createChunk).toHaveBeenCalledTimes(2);
+    expect(jobs.enqueue).not.toHaveBeenCalled();
+
+    createChunk.mockClear();
+    createChunk.mockImplementationOnce(async ({ data }) => {
+      prisma.documentVersion.findUniqueOrThrow.mockResolvedValue({ projectId: "project-1", parseRevision: 2 });
+      return { count: data.length };
+    });
+    await expect(service.chunkDocumentVersion("ver-1", 1)).rejects.toMatchObject({ code: "source_access_changed" });
+    expect(createChunk).toHaveBeenCalledOnce();
+    expect(jobs.enqueue).not.toHaveBeenCalled();
   });
 
   it("returns viewer markers with linked decisions and message refs", async () => {
@@ -681,7 +873,7 @@ describe("DocumentService", () => {
     } as any;
 
     const service = new DocumentService(
-      prisma,
+      withViewerGrants(prisma),
       {} as any,
       { enqueue: vi.fn() } as any,
       { embedText: vi.fn() } as any,
@@ -724,8 +916,9 @@ describe("DocumentService", () => {
       }
     } as any;
 
+    prisma.$transaction = (read: (db: unknown) => unknown) => read(prisma);
     const service = new DocumentService(
-      prisma,
+      withViewerGrants(prisma, "client"),
       {} as any,
       { enqueue: vi.fn() } as any,
       { embedText: vi.fn() } as any,
@@ -745,46 +938,44 @@ describe("DocumentService", () => {
         })
       })
     );
-    expect(count).toHaveBeenCalled();
+    expect(count).not.toHaveBeenCalled();
   });
 
   it("looks up anchors directly from the selected version instead of the first page window", async () => {
-    const findFirstOrThrow = vi
-      .fn()
-      .mockResolvedValueOnce({
-        id: "doc-1",
-        title: "Core PRD",
-        kind: "prd",
-        visibility: "internal",
-        currentVersionId: "ver-1",
-        projectId: "project-1",
-        createdAt: new Date("2026-01-01T00:00:00.000Z"),
-        updatedAt: new Date("2026-01-01T00:00:00.000Z")
-      })
-      .mockResolvedValueOnce({
-        id: "ver-1",
-        status: "ready",
-        parseRevision: 4,
-        parseConfidence: "0.900",
-        sourceLabel: "Uploaded PRD",
-        createdAt: new Date("2026-01-01T00:00:00.000Z"),
-        processedAt: new Date("2026-01-02T00:00:00.000Z")
-      })
-      .mockResolvedValueOnce({
-        id: "sec-anchor",
-        anchorId: "deep-anchor",
-        pageNumber: 42,
-        headingPath: ["Appendix", "Deep requirement"],
-        normalizedText: "Deep requirement text",
-        orderIndex: 401
-      });
+    const document = {
+      id: "doc-1",
+      title: "Core PRD",
+      kind: "prd",
+      visibility: "internal",
+      currentVersionId: "ver-1",
+      projectId: "project-1",
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+      updatedAt: new Date("2026-01-01T00:00:00.000Z")
+    };
+    const version = {
+      id: "ver-1",
+      status: "ready",
+      parseRevision: 4,
+      parseConfidence: "0.900",
+      sourceLabel: "Uploaded PRD",
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+      processedAt: new Date("2026-01-02T00:00:00.000Z")
+    };
+    const findFirstOrThrow = vi.fn().mockResolvedValue({
+      id: "sec-anchor",
+      anchorId: "deep-anchor",
+      pageNumber: 42,
+      headingPath: ["Appendix", "Deep requirement"],
+      normalizedText: "Deep requirement text",
+      orderIndex: 401
+    });
 
     const prisma = {
       document: {
-        findFirstOrThrow
+        findFirstOrThrow: vi.fn().mockResolvedValue(document)
       },
       documentVersion: {
-        findFirstOrThrow
+        findFirstOrThrow: vi.fn().mockResolvedValue(version)
       },
       documentSection: {
         findFirstOrThrow,
@@ -796,7 +987,7 @@ describe("DocumentService", () => {
     } as any;
 
     const service = new DocumentService(
-      prisma,
+      withViewerGrants(prisma),
       {} as any,
       { enqueue: vi.fn() } as any,
       { embedText: vi.fn() } as any,
@@ -887,7 +1078,7 @@ describe("DocumentService", () => {
     } as any;
 
     const service = new DocumentService(
-      prisma,
+      withViewerGrants(prisma, "client"),
       {} as any,
       { enqueue: vi.fn() } as any,
       { embedText: vi.fn() } as any,
@@ -902,13 +1093,8 @@ describe("DocumentService", () => {
 
     expect(section.linkedDecisionIds).toEqual([]);
     expect(section.linkedMessageRefs).toEqual([]);
-    expect(section.changeMarkers[0]).toMatchObject({
-      changeProposalId: null,
-      decisionRecordId: null,
-      linkedBrainNodeIds: [],
-      linkedThreadIds: [],
-      linkedMessageRefs: []
-    });
+    expect(section.changeMarkers).toEqual([]);
+    expect(JSON.stringify(section)).not.toContain("Accepted client-safe summary");
   });
 
   it("returns section search results with snippets and open targets", async () => {
@@ -951,7 +1137,7 @@ describe("DocumentService", () => {
     } as any;
 
     const service = new DocumentService(
-      prisma,
+      withViewerGrants(prisma),
       {} as any,
       { enqueue: vi.fn() } as any,
       { embedText: vi.fn() } as any,
@@ -1159,7 +1345,7 @@ describe("DocumentService", () => {
     } as any;
 
     const service = new DocumentService(
-      prisma,
+      withViewerGrants(prisma),
       {} as any,
       { enqueue: vi.fn() } as any,
       { embedText: vi.fn() } as any,
@@ -1198,9 +1384,56 @@ describe("DocumentService", () => {
     });
   });
 
+  it.each(["audio/mpeg", "text/plain"])("rejects changed or unavailable bytes before processing %s", async mimeType => {
+    const expected = Buffer.from("original");
+    for (const [bytes, size, code] of [
+      [Buffer.from("replaced"), 8, "document_bytes_changed"],
+      [Buffer.from("short"), 8, "document_bytes_changed"],
+      [Buffer.from("original-substitution"), 8, "document_bytes_changed"],
+      [expected, 9, "document_bytes_changed"],
+      [expected, 8, "source_access_changed"],
+      [null, 8, "document_bytes_unavailable"]
+    ] as const) {
+      const version = { id: "bytes", projectId: "project-1", parseRevision: 1, fileKey: "object", mimeType,
+        fileSize: BigInt(size), checksumSha256: createHash("sha256").update(expected).digest("hex"),
+        document: { title: "Input", projectId: "project-1", currentVersionId: "bytes" } };
+      const prisma = {
+        documentVersion: { findUniqueOrThrow: vi.fn(async () => ({ ...version, document: { ...version.document } })),
+          update: vi.fn(), updateMany: vi.fn() },
+        documentSection: { deleteMany: vi.fn(), create: vi.fn() }, documentChunk: { deleteMany: vi.fn() },
+        jobRun: { upsert: vi.fn() }, project: { findUnique: vi.fn().mockResolvedValue({ id: "project-1" }) }
+      };
+      const transcribeAudio = vi.fn(), observeDuration = vi.fn(), enqueue = vi.fn();
+      const getObject = vi.fn();
+      const stream = Readable.from((async function* () {
+        if (bytes) yield bytes;
+        if (code === "source_access_changed") version.document.currentVersionId = "replacement";
+      })());
+      const getObjectStream = vi.fn(async () => {
+        if (!bytes) throw new Error("private storage location");
+        return { stream, size };
+      });
+      const service = new DocumentService(prisma as any, { getObject, getObjectStream } as any,
+        { enqueue } as any, {} as any, { transcribeAudio } as any, {} as any, {} as any,
+        { increment: vi.fn(), observeDuration } as any);
+      await expect(service.processDocumentVersion("bytes", 1)).rejects.toMatchObject({ code });
+      expect(getObjectStream).toHaveBeenCalledTimes(1);
+      expect(getObject).not.toHaveBeenCalled();
+      if (bytes) expect(stream.destroyed).toBe(true);
+      expect(transcribeAudio).not.toHaveBeenCalled();
+      expect(observeDuration).not.toHaveBeenCalled();
+      expect(prisma.documentSection.deleteMany).not.toHaveBeenCalled();
+      expect(prisma.documentSection.create).not.toHaveBeenCalled();
+      expect(prisma.documentChunk.deleteMany).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+    }
+  });
+
   it("transcribes audio uploads before creating sections", async () => {
+    const retrieved = Buffer.from("audio-bytes");
     const createSection = vi.fn().mockResolvedValue(undefined);
     const prisma = {
+      project: { findUnique: vi.fn().mockResolvedValue({ id: "project-1" }) },
       documentVersion: {
         findUniqueOrThrow: vi.fn().mockResolvedValue({
           id: "ver-audio",
@@ -1208,7 +1441,10 @@ describe("DocumentService", () => {
           parseRevision: 1,
           fileKey: "audio-key",
           mimeType: "audio/mpeg",
+          fileSize: BigInt(Buffer.byteLength("audio-bytes")),
+          checksumSha256: createHash("sha256").update("audio-bytes").digest("hex"),
           document: {
+            projectId: "project-1", currentVersionId: "ver-audio",
             title: "Founder note"
           }
         }),
@@ -1236,7 +1472,7 @@ describe("DocumentService", () => {
 
     const service = new DocumentService(
       prisma,
-      { getObject: vi.fn().mockResolvedValue(Buffer.from("audio-bytes")) } as any,
+      { getObjectStream: async () => ({ stream: Readable.from([retrieved]) }) } as any,
       jobs as any,
       { embedText: vi.fn() } as any,
       { transcribeAudio } as any,
@@ -1247,8 +1483,10 @@ describe("DocumentService", () => {
 
     await service.processDocumentVersion("ver-audio", 1);
 
+    retrieved.fill(0);
     expect(transcribeAudio).toHaveBeenCalledWith(
       expect.objectContaining({
+        buffer: Buffer.from("audio-bytes"),
         contentType: "audio/mpeg"
       })
     );
@@ -1520,14 +1758,47 @@ describe("DocumentService", () => {
     });
   });
 
+  it.each(["missing", "replaced", "wrong revision", "started", "failed", "dead", "wrong owner", "tampered"])(
+    "denies an interrupted parse handoff to a %s child", async state => {
+      const payload = { documentVersionId: "version", parseRevision: 2 };
+      const parent = { id: "parent", idempotencyKey: "parse:version:2", jobType: "parse_document", attemptCount: 1,
+        status: "completed", payloadJson: { ...payload, handoff: { receiptId: "child" } } };
+      const child = { id: "child", idempotencyKey: "chunk:version:2", jobType: "chunk_document",
+        status: "pending", attemptCount: 0, payloadJson: { ...payload } };
+      if (state === "replaced") child.id = "other";
+      if (state === "wrong revision") child.payloadJson.parseRevision++;
+      if (state === "started") child.attemptCount++;
+      if (state === "failed" || state === "dead") child.status = state;
+      if (state === "wrong owner") child.jobType = "embed_document_chunks";
+      if (state === "tampered") Object.assign(parent.payloadJson.handoff, { extra: true });
+      const prisma = {
+        documentVersion: { findUniqueOrThrow: vi.fn().mockResolvedValue({
+          id: "version", projectId: "project", parseRevision: 2, document: { projectId: "project", currentVersionId: "version" }
+        }) },
+        jobRun: { upsert: vi.fn().mockResolvedValue(parent), findUnique: vi.fn().mockResolvedValue(state === "missing" ? null : child),
+          updateMany: vi.fn() }
+      };
+      const storage = { getObject: vi.fn(), getObjectStream: vi.fn() };
+      const jobs = { enqueue: vi.fn(), enqueueSourceRefresh: vi.fn() };
+      const service = new DocumentService(prisma as any, storage as any, jobs, {} as any, {} as any, {} as any, {} as any, {} as any);
+      await expect(service.processDocumentVersion("version", 2)).rejects.toMatchObject({ code: "source_access_changed" });
+      expect(prisma.jobRun.updateMany).not.toHaveBeenCalled();
+      expect(jobs.enqueue).not.toHaveBeenCalled();
+      expect(storage.getObject).not.toHaveBeenCalled();
+      expect(storage.getObjectStream).not.toHaveBeenCalled();
+    });
+
   it("embeds contextual chunk content while keeping raw chunk content intact", async () => {
     const embedText = vi.fn().mockResolvedValue(Array.from({ length: 1536 }, () => 0.1));
     const executeRaw = vi.fn().mockResolvedValue(undefined);
     const prisma = {
+      project: { findUnique: vi.fn().mockResolvedValue({ id: "project-1" }) },
+      $queryRaw: vi.fn().mockResolvedValue([{ signature: "a3ad9ac2de734af2" }]),
       documentVersion: {
         findUniqueOrThrow: vi.fn().mockResolvedValue({
           id: "ver-1",
           projectId: "project-1",
+          document: { projectId: "project-1", currentVersionId: "ver-1" },
           parseRevision: 2
         }),
         findMany: vi.fn().mockResolvedValue([
@@ -1586,10 +1857,12 @@ describe("DocumentService", () => {
 
   it("does not enqueue source-package or dashboard jobs after beta embeddings", async () => {
     const prisma = {
+      project: { findUnique: vi.fn().mockResolvedValue({ id: "project-1" }) },
       documentVersion: {
         findUniqueOrThrow: vi.fn().mockResolvedValue({
           id: "ver-1",
           projectId: "project-1",
+          document: { projectId: "project-1", currentVersionId: "ver-1" },
           parseRevision: 2
         }),
         updateMany: vi.fn().mockResolvedValue(undefined)
@@ -1637,69 +1910,6 @@ describe("DocumentService", () => {
   it("queues source package generation using only current parsed document versions", async () => {
     const processedAt = new Date("2026-01-04T00:00:00.000Z");
     const embedText = vi.fn().mockResolvedValue(Array.from({ length: 1536 }, () => 0.2));
-    const prisma = {
-      document: {
-        findMany: vi.fn().mockResolvedValue([
-          { id: "doc-1", title: "Core PRD", kind: "prd", currentVersionId: "ver-current" },
-          { id: "doc-2", title: "Support SRS", kind: "srs", currentVersionId: "ver-partial" }
-        ])
-      },
-      documentVersion: {
-        findUniqueOrThrow: vi.fn().mockResolvedValue({
-          id: "ver-current",
-          projectId: "project-1",
-          parseRevision: 2
-        }),
-        findMany: vi.fn(async (args?: any) => {
-          if (args?.where?.id?.in) {
-            return [
-              {
-                id: "ver-current",
-                checksumSha256: "current-checksum",
-                parseRevision: 2,
-                processedAt,
-                status: "ready",
-                createdAt: processedAt
-              },
-              {
-                id: "ver-partial",
-                checksumSha256: "partial-checksum",
-                parseRevision: 1,
-                processedAt,
-                status: "partial",
-                createdAt: processedAt
-              }
-            ];
-          }
-          return [
-            {
-              id: "ver-old",
-              checksumSha256: "old-checksum",
-              parseRevision: 1,
-              processedAt: new Date("2026-01-01T00:00:00.000Z")
-            },
-            {
-              id: "ver-current",
-              checksumSha256: "current-checksum",
-              parseRevision: 2,
-              processedAt
-            }
-          ];
-        }),
-        updateMany: vi.fn().mockResolvedValue(undefined)
-      },
-      documentChunk: {
-        findMany: vi.fn().mockResolvedValue([{ id: "chunk-1", content: "Raw text", contextualContent: "Context\nRaw text" }])
-      },
-      socratesSuggestion: {
-        deleteMany: vi.fn().mockResolvedValue(undefined)
-      },
-      jobRun: {
-        upsert: vi.fn().mockResolvedValue(undefined)
-      },
-      $executeRawUnsafe: vi.fn().mockResolvedValue(undefined)
-    } as any;
-    const jobs = { enqueue: vi.fn().mockResolvedValue(undefined) };
     const expectedHash = createHash("sha256")
       .update(
         JSON.stringify([
@@ -1720,6 +1930,30 @@ describe("DocumentService", () => {
       .digest("hex")
       .slice(0, 16);
 
+    const prisma = {
+      project: { findUnique: vi.fn().mockResolvedValue({ id: "project-1" }) },
+      $queryRaw: vi.fn().mockResolvedValue([{ signature: expectedHash }]),
+      documentVersion: {
+        findUniqueOrThrow: vi.fn().mockResolvedValue({
+          id: "ver-current",
+          projectId: "project-1",
+          document: { projectId: "project-1", currentVersionId: "ver-current" },
+          parseRevision: 2
+        }),
+        updateMany: vi.fn().mockResolvedValue(undefined)
+      },
+      documentChunk: {
+        findMany: vi.fn().mockResolvedValue([{ id: "chunk-1", content: "Raw text", contextualContent: "Context\nRaw text" }])
+      },
+      socratesSuggestion: {
+        deleteMany: vi.fn().mockResolvedValue(undefined)
+      },
+      jobRun: {
+        upsert: vi.fn().mockResolvedValue(undefined)
+      },
+      $executeRawUnsafe: vi.fn().mockResolvedValue(undefined)
+    } as any;
+    const jobs = { enqueue: vi.fn().mockResolvedValue(undefined) };
     const service = new DocumentService(
       prisma,
       {} as any,
@@ -1732,6 +1966,20 @@ describe("DocumentService", () => {
     );
 
     await service.embedDocumentChunks("ver-current", 2);
+    expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
+    const [sql, boundProject] = prisma.$queryRaw.mock.calls[0];
+    expect(boundProject).toEqual("project-1");
+    expect(sql.join("?")).toContain("v.id = d.current_version_id");
+    expect(sql.join("?")).toContain("v.document_id = d.id AND v.project_id = d.project_id");
+    expect(sql.join("?")).toContain("v.status IN ('ready', 'partial')");
+    // Do not reset a running or previously acknowledged delivery when
+    // concurrent uploads issue the same deterministic source identity.
+    expect(prisma.jobRun.upsert).toHaveBeenCalledWith({
+      where: { idempotencyKey: `source-package:project-1:${expectedHash}` },
+      update: { idempotencyKey: `source-package:project-1:${expectedHash}` },
+      create: { idempotencyKey: `source-package:project-1:${expectedHash}`, jobType: "generate_source_package",
+        payloadJson: { projectId: "project-1" }, status: "pending" }
+    });
 
     expect(jobs.enqueue).toHaveBeenCalledWith(
       "generate_source_package",
@@ -1742,7 +1990,7 @@ describe("DocumentService", () => {
 
   it("moves document status from processing during parse to ready after embeddings", async () => {
     const parsePrisma = {
-      project: { findUnique: vi.fn().mockResolvedValue(null) },
+      project: { findUnique: vi.fn().mockResolvedValue({ id: "project-1" }) },
       documentVersion: {
         findUniqueOrThrow: vi.fn().mockResolvedValue({
           id: "ver-status",
@@ -1750,7 +1998,9 @@ describe("DocumentService", () => {
           parseRevision: 1,
           fileKey: "storage-key",
           mimeType: "text/plain",
-          document: { title: "Status PRD", kind: "prd" }
+          fileSize: BigInt(Buffer.byteLength("The beta document moves through parse status.")),
+          checksumSha256: createHash("sha256").update("The beta document moves through parse status.").digest("hex"),
+          document: { title: "Status PRD", kind: "prd", projectId: "project-1", currentVersionId: "ver-status" }
         }),
         update: vi.fn().mockResolvedValue(undefined),
         updateMany: vi.fn().mockResolvedValue(undefined)
@@ -1765,7 +2015,7 @@ describe("DocumentService", () => {
     const jobs = { enqueue: vi.fn().mockResolvedValue(undefined) };
     const service = new DocumentService(
       parsePrisma,
-      { getObject: vi.fn().mockResolvedValue(Buffer.from("The beta document moves through parse status.")) } as any,
+      { getObjectStream: async () => ({ stream: Readable.from([Buffer.from("The beta document moves through parse status.")]) }) } as any,
       jobs as any,
       { embedText: vi.fn() } as any,
       { transcribeAudio: vi.fn() } as any,
@@ -1777,7 +2027,7 @@ describe("DocumentService", () => {
     await service.processDocumentVersion("ver-status", 1);
 
     expect(parsePrisma.documentVersion.update).toHaveBeenCalledWith({
-      where: { id: "ver-status" },
+      where: { id: "ver-status", parseRevision: 1, document: { currentVersionId: "ver-status", archivedAt: null } },
       data: { status: "processing" }
     });
     expect(parsePrisma.documentVersion.updateMany).toHaveBeenCalledWith(
@@ -1788,13 +2038,14 @@ describe("DocumentService", () => {
     );
 
     const embedPrisma = {
-      projectDriveFile: { updateMany: vi.fn().mockResolvedValue({count:1}) },
-      project: { findUnique: vi.fn().mockResolvedValue(null) },
+      $queryRaw: vi.fn().mockResolvedValue([{ signature: "39270bda262c8140" }]),
+      projectDriveFile: { findMany: vi.fn().mockResolvedValue([]), updateMany: vi.fn().mockResolvedValue({count:1}) },
+      project: { findUnique: vi.fn().mockResolvedValue({ id: "project-1" }) },
       document: {
         findMany: vi.fn().mockResolvedValue([{ id: "doc-status", currentVersionId: "ver-status" }])
       },
       documentVersion: {
-        findUniqueOrThrow: vi.fn().mockResolvedValue({ id: "ver-status", projectId: "project-1", parseRevision: 1 }),
+        findUniqueOrThrow: vi.fn().mockResolvedValue({ id: "ver-status", projectId: "project-1", parseRevision: 1, document: { projectId: "project-1", currentVersionId: "ver-status" } }),
         findMany: vi.fn().mockResolvedValue([
           {
             id: "ver-status",
@@ -1915,7 +2166,7 @@ describe("DocumentService", () => {
     const telemetry = { increment: vi.fn(), observeDuration: vi.fn() };
 
     const service = new DocumentService(
-      prisma,
+      withViewerGrants(prisma),
       {} as any,
       { enqueue: vi.fn() } as any,
       { embedText: vi.fn() } as any,
@@ -1991,7 +2242,7 @@ describe("DocumentService", () => {
     } as any;
 
     const service = new DocumentService(
-      prisma,
+      withViewerGrants(prisma, "dev"),
       {} as any,
       { enqueue: vi.fn() } as any,
       { embedText: vi.fn() } as any,
@@ -2033,5 +2284,150 @@ describe("DocumentService", () => {
       statusCode: 403,
       code: "client_message_access_forbidden"
     });
+  });
+});
+
+
+describe("final upload authorization", () => {
+  const signed = { userId: "user", orgId: "org", sessionId: "session", organizationMembershipId: "grant" };
+  const manager = { isActive: true, projectRole: "manager", workspaceRoleDefault: "manager" };
+  const grant = (overrides: object = {}) => ({
+    $queryRaw: vi.fn().mockResolvedValueOnce([{ ...manager, ...overrides }])
+      .mockResolvedValueOnce([{ expiresAt: new Date(Date.now() + 60000) }])
+  });
+  const check = (tx: ReturnType<typeof grant>, equal = false) => lockUploadAuthority(tx as any,
+    { MVP_MODE: true, MVP_EQUAL_PROJECT_ACCESS: equal }, "project", "org", "user");
+
+  it("uses the current project and workspace grant, including equal access mode", async () => {
+    await withAuthenticatedRequest(signed, async () => {
+      await expect(check(grant({ projectRole: "dev" }))).rejects.toMatchObject({ statusCode: 403 });
+      await expect(check(grant({ workspaceRoleDefault: "dev" }))).resolves.toBeUndefined();
+      await expect(check(grant({ workspaceRoleDefault: "client" }))).rejects.toMatchObject({ statusCode: 403 });
+      await expect(check(grant({ projectRole: "client" }), true)).rejects.toMatchObject({ statusCode: 403 });
+      await expect(check(grant({ isActive: false }), true)).rejects.toMatchObject({ statusCode: 403 });
+      await expect(check(grant({ projectRole: "dev", workspaceRoleDefault: "dev" }), true)).resolves.toBeUndefined();
+      await expect(check(grant({ workspaceRoleDefault: "client" }), true)).rejects.toMatchObject({ statusCode: 403 });
+    });
+    const tx = grant();
+    await expect(withAuthenticatedRequest({ ...signed, orgId: "other" }, () => check(tx))).rejects.toMatchObject({ statusCode: 403 });
+    expect(tx.$queryRaw).not.toHaveBeenCalled();
+  });
+
+  it("discards a failed attempt without needing readback but keeps bytes on an unknown commit outcome", async () => {
+    for (const state of ["storage", "revoked", "uncertain"] as const) {
+      const tx = {
+        $queryRaw: vi.fn().mockResolvedValueOnce(state === "revoked" ? [] : [manager])
+          .mockResolvedValueOnce([{ expiresAt: new Date(Date.now() + 60000) }]),
+        document: { create: vi.fn(async () => ({ id: "doc" })), update: vi.fn() },
+        documentVersion: { create: vi.fn(async () => ({ id: "version", status: "pending", parseRevision: 1 })) },
+        jobRun: { upsert: vi.fn() }
+      };
+      const db = {
+        project: { findUniqueOrThrow: vi.fn(async () => ({ id: "project", orgId: "org" })) },
+        document: { findFirst: vi.fn(async () => null) },
+        documentVersion: { findUnique: vi.fn().mockRejectedValue(new Error("Database unavailable")) },
+        $transaction: vi.fn(async work => { await work(tx); throw new Error("Lost commit acknowledgement"); })
+      };
+      const storage = {
+        putObject: vi.fn(async (_input: { key: string }) => { if (state === "storage") throw new Error("Lost write acknowledgement"); }),
+        deleteObject: vi.fn().mockRejectedValueOnce(new Error("Lost delete acknowledgement")).mockResolvedValueOnce(undefined)
+      };
+      const jobs = { enqueue: vi.fn() };
+      const docs = new DocumentService(db as any, storage as any, jobs as any, {} as any, {} as any,
+        { ensureProjectMemberCanUploadContext: vi.fn() } as any, { recordWithClient: vi.fn() } as any, {} as any);
+      const result = withAuthenticatedRequest(signed, () => docs.uploadFile({
+        actorUserId: "user", projectId: "project", title: "Upload", kind: "other", visibility: "internal",
+        contentType: "text/plain", fileName: "example.txt", buffer: Buffer.from("Synthetic upload")
+      }));
+      if (state !== "uncertain") {
+        if (state === "storage") await expect(result).rejects.toThrow("Lost write acknowledgement");
+        else await expect(result).rejects.toMatchObject({ statusCode: 403 });
+        expect(db.documentVersion.findUnique).not.toHaveBeenCalled();
+        const key = storage.putObject.mock.calls[0][0].key;
+        expect(storage.deleteObject.mock.calls).toEqual([[key], [key]]);
+      } else {
+        await expect(result).rejects.toThrow("Lost commit acknowledgement");
+        expect(db.documentVersion.findUnique).toHaveBeenCalledOnce();
+        expect(storage.deleteObject).not.toHaveBeenCalled();
+      }
+      expect(jobs.enqueue).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each(["late", "own", "other"] as const)("protects bytes across a lost commit acknowledgement with a %s commit", async outcome => {
+    const bytes = Buffer.from("Synthetic ambiguous upload");
+    const files = new Map<string, Buffer>();
+    type Stored = { id: string; fileKey: string };
+    let staged: Stored;
+    let committed: Stored | null = null;
+    const tx = {
+      ...grant(),
+      document: { create: vi.fn(async () => ({ id: "doc" })), update: vi.fn() },
+      documentVersion: { create: vi.fn(async ({ data }: { data: Stored }) => {
+        staged = { id: data.id, fileKey: data.fileKey };
+        return { ...staged, status: "pending", parseRevision: 1 };
+      }) },
+      jobRun: { upsert: vi.fn() }
+    };
+    const db = {
+      project: { findUniqueOrThrow: vi.fn(async () => ({ id: "project", orgId: "org" })) },
+      document: { findFirst: vi.fn(async () => null) },
+      documentVersion: { findUnique: vi.fn(async () => committed) },
+      $transaction: vi.fn(async work => {
+        await work(tx);
+        if (outcome === "own") committed = staged;
+        if (outcome === "other") {
+          committed = { id: staged.id, fileKey: "winner" };
+          files.set("winner", bytes);
+        }
+        throw new Error("Lost commit acknowledgement");
+      })
+    };
+    const storage = {
+      putObject: vi.fn(async ({ key, body }: { key: string; body: Buffer }) => { files.set(key, body); }),
+      deleteObject: vi.fn(async (key: string) => { files.delete(key); })
+    };
+    const jobs = { enqueue: vi.fn() };
+    const docs = new DocumentService(db as any, storage as any, jobs as any, {} as any, {} as any,
+      { ensureProjectMemberCanUploadContext: vi.fn() } as any, { recordWithClient: vi.fn() } as any, {} as any);
+    await expect(withAuthenticatedRequest(signed, () => docs.uploadFile({
+      actorUserId: "user", projectId: "project", title: "Upload", kind: "other", visibility: "internal",
+      contentType: "text/plain", fileName: "example.txt", buffer: bytes
+    }))).rejects.toThrow("Lost commit acknowledgement");
+    expect(db.documentVersion.findUnique).toHaveBeenCalledExactlyOnceWith({
+      where: { id: staged!.id }, select: { fileKey: true }
+    });
+    if (outcome === "late") {
+      // A different connection saw no row. The original COMMIT only
+      // becomes visible after the failed request has finished cleanup.
+      expect(committed).toBeNull();
+      committed = staged!;
+    }
+    const visible = await db.documentVersion.findUnique();
+    expect(files.get(visible!.fileKey)).toEqual(bytes);
+    expect([...files.keys()]).toEqual([visible!.fileKey]);
+    expect(storage.deleteObject).toHaveBeenCalledTimes(outcome === "other" ? 1 : 0);
+    expect(jobs.enqueue).not.toHaveBeenCalled();
+  });
+
+  it("checks the access token and refresh session after waiting for both locks", async () => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      for (const expired of ["session", "access"]) {
+        const tx = { $queryRaw: vi.fn().mockResolvedValueOnce([manager]).mockImplementationOnce(async () => {
+          clock.mockReturnValue(now + 5000);
+          return [{ expiresAt: new Date(now + (expired === "session" ? 2500 : 30000)) }];
+        }) };
+        clock.mockReturnValue(now);
+        const accessExpiresAt = (now + (expired === "access" ? 2500 : 30000)) / 1000;
+        await expect(withAuthenticatedRequest({ ...signed, accessExpiresAt }, () => check(tx))).rejects.toMatchObject({
+          code: expired === "session" ? "session_revoked" : "access_token_expired"
+        });
+        expect(tx.$queryRaw).toHaveBeenCalledTimes(2);
+      }
+    } finally {
+      clock.mockRestore();
+    }
   });
 });

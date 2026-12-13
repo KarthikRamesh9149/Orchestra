@@ -9,7 +9,7 @@ describe('desktop GitHub persistence boundary',()=>{
  it('persists a usable canonical source target and repairs older target projections',async()=>{
   const item={evidenceType:'github_commit',providerId:'commit:9:'+'a'.repeat(40),title:'Synthetic',summary:'Test',sha:'a'.repeat(40),branch:null,pullRequestNumber:null,status:'observed',sourceUrl:'https://github.com/synthetic/qualification/commit/'+'a'.repeat(40),occurredAt:'2026-09-12T00:00:00Z'};
   const old={...item,id:'evidence',occurredAt:new Date(item.occurredAt),evidenceStatus:'active',openTargetJson:{type:item.evidenceType,url:item.sourceUrl}};
-  const tx={$queryRaw:vi.fn(),gitHubInstallation:{findUnique:vi.fn().mockResolvedValue(null),upsert:vi.fn().mockResolvedValue({id:'installation'})},gitHubRepository:{upsert:vi.fn().mockResolvedValue({id:'repository'})},gitHubRepositoryProjectLink:{findUnique:vi.fn().mockResolvedValue(null),upsert:vi.fn().mockResolvedValue({id:'link'}),update:vi.fn()},gitHubEngineeringEvidence:{findMany:vi.fn().mockResolvedValue([old]),update:vi.fn(),create:vi.fn()}};
+  const tx={$queryRaw:vi.fn().mockResolvedValue([{id:'test-manager'}]),gitHubInstallation:{findUnique:vi.fn().mockResolvedValue(null),upsert:vi.fn().mockResolvedValue({id:'installation'})},gitHubRepository:{upsert:vi.fn().mockResolvedValue({id:'repository',orgId:actor.orgId,status:'active'})},gitHubRepositoryProjectLink:{findUnique:vi.fn().mockResolvedValue(null),upsert:vi.fn().mockResolvedValue({id:'link'}),update:vi.fn()},gitHubEngineeringEvidence:{findMany:vi.fn().mockResolvedValue([old]),update:vi.fn(),create:vi.fn()}};
   const db={projectMember:{findFirst:vi.fn().mockResolvedValue({projectRole:'manager'})},$transaction:vi.fn(async(fn:(tx:unknown)=>Promise<unknown>)=>fn(tx))};
   const result=await ingestDesktopGitHub(db as unknown as PrismaClient,actor,{...batch,items:[item]});
   expect(result.updated).toBe(1);
@@ -25,7 +25,7 @@ describe('desktop GitHub persistence boundary',()=>{
   expect(desktopGitHubBatchSchema.safeParse({...batch,items:[item]}).success).toBe(false);
  });
  it('does not take over another organization installation',async()=>{
-  const tx={$queryRaw:vi.fn(),gitHubInstallation:{findUnique:vi.fn().mockResolvedValue({orgId:'other'}),upsert:vi.fn()}};
+  const tx={$queryRaw:vi.fn().mockResolvedValue([{id:'test-manager'}]),gitHubInstallation:{findUnique:vi.fn().mockResolvedValue({orgId:'other'}),upsert:vi.fn()}};
   const db={projectMember:{findFirst:vi.fn().mockResolvedValue({projectRole:'manager'})},$transaction:vi.fn(async(fn:(tx:unknown)=>Promise<unknown>)=>fn(tx))};
   await expect(ingestDesktopGitHub(db as unknown as PrismaClient,actor,batch)).rejects.toThrow('organization');expect(tx.gitHubInstallation.upsert).not.toHaveBeenCalled();
  });

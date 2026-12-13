@@ -5,7 +5,7 @@ import {constants,unlinkSync} from 'node:fs';
 import {resolve,join,dirname} from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 import {encryptBackup,decryptBackup} from '../../src/lib/storage/encrypted-backup.js';
-import {validateRecoveryArchive,unreferencedTransferFiles} from '../../src/desktop/recovery-archive.js';
+import {recoveryLimits,validateRecoveryArchive,unreferencedTransferFiles,verifyRecoveryCopy,withRecoveryWindow} from '../../src/desktop/recovery-archive.js';
 
 process.on('uncaughtException',()=>{console.error('Recovery stopped. Inspect prerequisites and target state before retrying; configuration and archive contents are not logged.');process.exitCode=1;});
 
@@ -26,15 +26,15 @@ if(password.length<16||password.length>1024)throw Error('Use a separate private 
 const compose=['compose','-f','infra/self-host/v1/compose.yaml',...(process.env.ORCHESTRA_RECOVERY_COMPOSE_OVERRIDE?['-f',resolve(process.env.ORCHESTRA_RECOVERY_COMPOSE_OVERRIDE)]:[]),'-p',project];
 let interrupted=false;
 process.once('SIGINT',()=>{interrupted=true;});
-async function docker(args:string[],input?:Buffer){
+async function docker(args:string[],input?:Buffer,measureOnly=false){
  return new Promise<Buffer>((accept,reject)=>{
   const child=spawn('docker',args,{stdio:['pipe','pipe','pipe']}),chunks:Buffer[]=[];let size=0,failed=false;
   const fail=()=>{failed=true;child.kill('SIGKILL');};
   const timeout=setTimeout(fail,120000),poll=setInterval(()=>{if(interrupted)fail();},100);
-  child.stdout.on('data',(chunk:Buffer)=>{if((size+=chunk.length)>180*1024*1024)fail();else chunks.push(chunk);});
+  child.stdout.on('data',(chunk:Buffer)=>{if((size+=chunk.length)>recoveryLimits.helperBytes)fail();else if(!measureOnly)chunks.push(chunk);});
   child.stderr.resume();child.stdin.on('error',()=>{});
   child.on('error',error=>{clearTimeout(timeout);clearInterval(poll);reject(error);});
-  child.on('close',code=>{clearTimeout(timeout);clearInterval(poll);code===0&&!failed?accept(Buffer.concat(chunks)):reject(Error('Recovery Docker operation failed; no container output or secrets were printed'));});child.stdin.end(input);
+  child.on('close',code=>{clearTimeout(timeout);clearInterval(poll);code===0&&!failed?accept(measureOnly?Buffer.from(String(size)):Buffer.concat(chunks)):reject(Error('Recovery Docker operation failed; no container output or secrets were printed'));});child.stdin.end(input);
  });
 }
 const sql=(query:string)=>docker([...compose,'exec','-T','postgres','psql','-XqAt','-v','ON_ERROR_STOP=1','-U','orchestra_migrator','-d','orchestra_shared','-c',query]);
@@ -55,32 +55,67 @@ if(action==='backup'){
  if(ids.length!==3)throw Error('Healthy API, worker and web must exist before backup');
  const containers=JSON.parse((await docker(['inspect',...ids])).toString());
  if(containers.some((row:any)=>!row.State.Running)||new Set(containers.map((row:any)=>row.Image)).size!==1)throw Error('Expected one running application image');
- const running=(await docker([...compose,'ps','--services','--status','running'])).toString().trim().split(/\s+/).filter((name:string)=>['api','worker','web','tls'].includes(name));
- let paused=false;
- try{
-  paused=true;await docker([...compose,'stop',...running]);
-  const dump=await docker([...compose,'exec','-T','postgres','pg_dump','-U','orchestra_migrator','-Fc','orchestra_shared']);
-  const snapshot=JSON.parse((await helper(`const fs=require('node:fs/promises'),path=require('node:path'),crypto=require('node:crypto'),Redis=require('ioredis');let total=0;const files=[];
-   async function walk(dir,prefix=''){for(const name of await fs.readdir(dir)){const p=path.join(dir,name),s=await fs.lstat(p),key=prefix+name;if(s.isSymbolicLink())throw Error();if(s.isDirectory())await walk(p,key+'/');else{if(!s.isFile()||(total+=s.size)>64000000||files.length>=10000)throw Error();const b=await fs.readFile(p);files.push({key,body:b.toString('base64'),hash:crypto.createHash('sha256').update(b).digest('hex')});}}}await walk('/var/lib/orchestra');
-   const redis=new Redis('redis://redis:6379',{maxRetriesPerRequest:1});const keys=[];let cursor='0';do{const page=await redis.scan(cursor,'COUNT',1000);cursor=page[0];for(const key of page[1]){const b=await redis.dumpBuffer(key),ttl=await redis.pttl(key);if(b&&ttl!==-2)keys.push({key,dump:b.toString('base64'),expires:ttl<0?null:Date.now()+ttl});if(keys.length>100000)throw Error();}}while(cursor!=='0');await redis.quit();process.stdout.write(JSON.stringify({files,keys}));`)).toString());
-  const payload=validateRecoveryArchive({version:1,serverId:config.DESKTOP_SHARED_SERVER_ID,configurationHash,image:containers[0].Image,createdAt:new Date().toISOString(),dump:dump.toString('base64'),dumpHash:hash(dump),...snapshot});
-  const encrypted=encryptBackup(Buffer.from(JSON.stringify(payload)),password),temp=resolve(archivePath)+'.'+randomUUID()+'.pending';
-  const file=await open(temp,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);
-  try{await file.writeFile(encrypted);await file.sync();await file.close();await link(temp,resolve(archivePath));}finally{await file.close().catch(()=>{});await unlink(temp).catch(()=>{});}
-  const parentHandle=await open(dirname(resolve(archivePath)),constants.O_RDONLY);try{await parentHandle.sync();}finally{await parentHandle.close();}
-  if(extra.includes('--quarantine-orphans')){
-   const references=JSON.parse((await sql("SELECT coalesce(json_agg(file_key),'[]'::json) FROM (SELECT file_key FROM document_versions UNION SELECT file_key FROM communication_attachments WHERE file_key IS NOT NULL) refs")).toString()) as string[];
-   const keys=unreferencedTransferFiles(payload.files.map(row=>row.key),references);
-   await helper(`const fs=require('node:fs/promises'),path=require('node:path');const root='/var/lib/orchestra',target=path.join(root,'transfer-quarantine',data.attempt);await fs.mkdir(target,{recursive:true,mode:0o700});
-    const manifest=await fs.open(path.join(target,'manifest.json'),'wx',0o600);try{await manifest.writeFile(JSON.stringify({version:1,originalKeys:data.keys}));await manifest.sync();}finally{await manifest.close();}
-    for(let i=0;i<data.keys.length;i++){const from=path.join(root,data.keys[i]);if(!(await fs.lstat(from)).isFile())throw Error();await fs.rename(from,path.join(target,String(i)));}`,{keys,attempt:randomUUID()});
-   console.log(`PASS ${keys.length} unreferenced transfer files quarantined after backup; no files deleted.`);
-  }
-  console.log('PASS encrypted backup created. Keep original private configuration and passphrase separately. Restore qualification is still required.');
- }finally{if(paused){interrupted=false;await docker([...compose,'start',...running]);}}
+ const activeWriters=async()=>(await docker([...compose,'--profile','tls','ps','--services','--status','running'])).toString().trim().split(/\s+/).filter((name:string)=>['api','worker','web','tls','migrate'].includes(name));
+ const running=await activeWriters();
+ if(running.includes('migrate')||!['api','worker','web'].every(name=>running.includes(name)))throw Error('Unexpected application state');
+ const assertStopped=async()=>{if((await activeWriters()).length)throw Error('Application writers are still running');};
+ const dumpCommand=[...compose,'exec','-T','postgres','pg_dump','-U','orchestra_migrator','-Fc','orchestra_shared'];
+ const volume=await readFile(new URL('./recovery-volume.cjs',import.meta.url),'utf8');
+ const snapshot=(dumpBytes:number,capture:boolean)=>helper(volume+`
+  const Redis=require('ioredis'),redis=new Redis('redis://redis:6379',{maxRetriesPerRequest:1});
+  try{process.stdout.write(JSON.stringify(await recoverySnapshot({...data,root:'/var/lib/orchestra'},redis)));}
+  finally{redis.disconnect();}`,{limits:recoveryLimits,dumpBytes,capture});
+ const capacityAdvice='Check file paths, object sizes and counts. For larger installations use the cold volume recovery procedure in infra/self-host/v1/RECOVERY.md.';
+ await withRecoveryWindow({
+  async preflight(){
+   try{
+    const dumpBytes=Number((await docker(dumpCommand,undefined,true)).toString());
+    await snapshot(dumpBytes,false);
+   }catch(error){
+    console.error('Backup preflight failed before stopping services. '+capacityAdvice);
+    throw error;
+   }
+   if(interrupted)throw Error('Preflight interrupted');
+  },
+  async stop(){await docker([...compose,'--profile','tls','stop',...running]);},
+  async capture(){
+   await assertStopped();
+   let dump:Buffer,captured:Buffer;
+   try{
+    dump=await docker(dumpCommand);
+    captured=await snapshot(dump.length,true);
+   }catch(error){
+    console.error('The stopped snapshot could not be captured. '+capacityAdvice);
+    throw error;
+   }
+   await assertStopped();
+   const contents=JSON.parse(captured.toString());
+   const payload=validateRecoveryArchive({version:1,serverId:config.DESKTOP_SHARED_SERVER_ID,configurationHash,image:containers[0].Image,createdAt:new Date().toISOString(),dump:dump.toString('base64'),dumpHash:hash(dump),...contents});
+   const encrypted=encryptBackup(Buffer.from(JSON.stringify(payload)),password),temp=resolve(archivePath)+'.'+randomUUID()+'.pending';
+   const file=await open(temp,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);
+   try{await file.writeFile(encrypted);await file.sync();await file.close();await link(temp,resolve(archivePath));}finally{await file.close().catch(()=>{});await unlink(temp).catch(()=>{});}
+   const parentHandle=await open(dirname(resolve(archivePath)),constants.O_RDONLY);try{await parentHandle.sync();}finally{await parentHandle.close();}
+   await verifyRecoveryCopy(resolve(archivePath),encrypted);
+   if(extra.includes('--quarantine-orphans')){
+    await assertStopped();
+    const references=JSON.parse((await sql("SELECT coalesce(json_agg(file_key),'[]'::json) FROM (SELECT file_key FROM document_versions UNION SELECT file_key FROM communication_attachments WHERE file_key IS NOT NULL) refs")).toString()) as string[];
+    const keys=unreferencedTransferFiles(payload.files.map(row=>row.key),references);
+    const selected=new Set(keys);
+    const files=payload.files.filter(file=>selected.has(file.key)).map(({key,hash})=>({key,hash}));
+    if(files.length){
+     await assertStopped();
+     await helper(volume+"\nawait quarantineTransfers({...data,root:'/var/lib/orchestra'});",
+       {files,attempt:randomUUID(),limits:recoveryLimits,dumpBytes:dump.length,wireBytes:captured.length});
+    }
+    console.log(`PASS ${keys.length} unreferenced transfer files quarantined after backup; no files deleted.`);
+   }
+   console.log('PASS encrypted backup created. Keep original private configuration and passphrase separately. Restore qualification is still required.');
+  },
+  async resume(){interrupted=false;await docker([...compose,'--profile','tls','start',...running]);}
+ });
 }else{
  // Authenticate and validate every archive record before creating target resources.
- const payload=validateRecoveryArchive(JSON.parse(decryptBackup(await privateRead(archivePath,256*1024*1024+52),password).toString()));
+ const payload=validateRecoveryArchive(JSON.parse(decryptBackup(await privateRead(archivePath,recoveryLimits.archiveBytes),password).toString()));
  if(payload.serverId!==config.DESKTOP_SHARED_SERVER_ID||payload.configurationHash!==configurationHash)throw Error('Restore requires the original protected configuration and stable server identity');
  const existing=(await docker(['ps','-aq','--filter',`label=com.docker.compose.project=${project}`])).toString().trim();
  const volumes=(await docker(['volume','ls','-q','--filter',`label=com.docker.compose.project=${project}`])).toString().trim();

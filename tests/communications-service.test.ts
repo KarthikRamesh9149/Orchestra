@@ -1,9 +1,16 @@
+import { installTimelineFixture } from "./communication-lineage.fixture.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { clearAggregateCachesForTests } from "../src/lib/dashboard/aggregate-cache.js";
 import { MessageIngestionService } from "../src/modules/communications/message-ingestion.service.js";
 import { MessageIndexingService } from "../src/modules/communications/message-indexing.service.js";
 import { TimelineService } from "../src/modules/communications/timeline.service.js";
 import { stableBodyHash } from "../src/lib/communications/idempotency.js";
+
+function indexingDb(prisma: any) {
+  prisma.$transaction = vi.fn(async work => work(prisma));
+  prisma.$queryRaw = vi.fn();
+  return prisma;
+}
 
 describe("Communication layer C1 services", () => {
   beforeEach(() => {
@@ -426,7 +433,7 @@ describe("Communication layer C1 services", () => {
       id: "msg-1",
       projectId: "project-1",
       connectorId: "connector-1",
-      provider: "manual_import",
+      provider: "manual_import", isDeletedByProvider: false,
       threadId: "thread-1",
       senderLabel: "Client",
       senderEmail: "client@example.com",
@@ -434,13 +441,13 @@ describe("Communication layer C1 services", () => {
       bodyText: "Need weekly reporting for managers and owners.",
       bodyHtml: null,
       bodyHash: stableBodyHash("Need weekly reporting for managers and owners.", null),
-      thread: {
+      thread: { projectId: "project-1", provider: "manual_import", connectorId: "connector-1",
         subject: "Reporting discussion",
         participantsJson: [{ label: "Client" }]
       },
-      connector: { id: "connector-1", provider: "manual_import" },
+      connector: { id: "connector-1", projectId: "project-1", status: "connected", provider: "manual_import" },
       attachments: [],
-      project: { orgId: "org-1" }
+      project: { orgId: "org-1", status: "active" }
     });
 
     const prisma = {
@@ -462,13 +469,13 @@ describe("Communication layer C1 services", () => {
 
     const enqueue = vi.fn().mockResolvedValue(undefined);
     const service = new MessageIndexingService(
-      prisma,
+      indexingDb(prisma),
       { embedText: vi.fn().mockResolvedValue([0.1, 0.2, 0.3]) } as any,
       { record: vi.fn().mockResolvedValue(undefined) } as any,
       { enqueue } as any
     );
 
-    await service.runIndexJob({ messageId: "msg-1", idempotencyKey: "index-message:msg-1:test" });
+    await service.runIndexJob({ messageId: "msg-1", idempotencyKey: "index-message:msg-1:" + stableBodyHash("Need weekly reporting for managers and owners.") });
 
     expect(prisma.communicationMessageChunk.create).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -480,7 +487,7 @@ describe("Communication layer C1 services", () => {
     );
     expect(prisma.jobRun.update).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { idempotencyKey: "index-message:msg-1:test" },
+        where: { idempotencyKey: "index-message:msg-1:" + stableBodyHash("Need weekly reporting for managers and owners.") },
         data: expect.objectContaining({ status: "completed" })
       })
     );
@@ -508,9 +515,9 @@ describe("Communication layer C1 services", () => {
           bodyHash: stableBodyHash("Deleted provider message", null),
           isDeletedByProvider: true,
           thread: { subject: "Deleted discussion", participantsJson: [] },
-          connector: { id: "connector-1", provider: "slack" },
+          connector: { id: "connector-1", projectId: "project-1", status: "connected", provider: "slack" },
           attachments: [],
-          project: { orgId: "org-1" }
+          project: { orgId: "org-1", status: "active" }
         })
       },
       communicationMessageChunk: {
@@ -526,7 +533,7 @@ describe("Communication layer C1 services", () => {
     } as any;
     const enqueue = vi.fn().mockResolvedValue(undefined);
     const service = new MessageIndexingService(
-      prisma,
+      indexingDb(prisma),
       { embedText: vi.fn() } as any,
       { record: vi.fn().mockResolvedValue(undefined) } as any,
       { enqueue } as any
@@ -535,7 +542,7 @@ describe("Communication layer C1 services", () => {
     const result = await service.indexCommunicationMessage("msg-deleted");
 
     expect(result).toEqual({ indexed: false, chunkCount: 0, skippedReason: "provider_deleted" });
-    expect(prisma.communicationMessageChunk.deleteMany).toHaveBeenCalledWith({ where: { messageId: "msg-deleted" } });
+    expect(prisma.communicationMessageChunk.deleteMany).toHaveBeenCalledWith({ where: { messageId: "msg-deleted", message: {isDeletedByProvider: true} } });
     expect(prisma.communicationMessageChunk.create).not.toHaveBeenCalled();
     expect(enqueue).not.toHaveBeenCalled();
   });
@@ -547,7 +554,7 @@ describe("Communication layer C1 services", () => {
           id: "msg-1",
           projectId: "project-1",
           connectorId: "connector-1",
-          provider: "manual_import",
+          provider: "manual_import", isDeletedByProvider: false,
           threadId: "thread-1",
           senderLabel: "Client",
           senderEmail: "client@example.com",
@@ -555,10 +562,10 @@ describe("Communication layer C1 services", () => {
           bodyText: "Need weekly reporting for managers and owners.",
           bodyHtml: null,
           bodyHash: stableBodyHash("Need weekly reporting for managers and owners.", null),
-          thread: { subject: "Reporting discussion", participantsJson: [{ label: "Client" }] },
-          connector: { id: "connector-1", provider: "manual_import" },
+          thread: { projectId: "project-1", provider: "manual_import", connectorId: "connector-1", subject: "Reporting discussion", participantsJson: [{ label: "Client" }] },
+          connector: { id: "connector-1", projectId: "project-1", status: "connected", provider: "manual_import" },
           attachments: [],
-          project: { orgId: "org-1" }
+          project: { orgId: "org-1", status: "active" }
         }),
         update: vi.fn().mockResolvedValue(undefined)
       },
@@ -576,7 +583,7 @@ describe("Communication layer C1 services", () => {
 
     const enqueue = vi.fn().mockResolvedValue(undefined);
     const service = new MessageIndexingService(
-      prisma,
+      indexingDb(prisma),
       { embedText: vi.fn().mockResolvedValue([0.1, 0.2, 0.3]) } as any,
       { record: vi.fn().mockResolvedValue(undefined) } as any,
       { enqueue } as any,
@@ -586,7 +593,7 @@ describe("Communication layer C1 services", () => {
       } as any
     );
 
-    await service.runIndexJob({ messageId: "msg-1", idempotencyKey: "index-message:msg-1:auto-off" });
+    await service.runIndexJob({ messageId: "msg-1", sourceBodyHash: (await prisma.communicationMessage.findUnique()).bodyHash });
 
     expect(enqueue).not.toHaveBeenCalledWith("classify_message_insight", expect.anything(), expect.anything());
   });
@@ -619,14 +626,14 @@ describe("Communication layer C1 services", () => {
             ),
             isDeletedByProvider: false,
             rawMetadataJson: { sourceSubType, providerSourceId: provider === "slack" ? "C123" : "cu-1" },
-            thread: {
+            thread: { projectId: "project-1", provider, connectorId: `connector-${provider}`,
               id: `thread-${provider}`,
               subject: provider === "slack" ? "Slack auth thread" : "ClickUp auth task",
               participantsJson: []
             },
-            connector: { id: `connector-${provider}`, provider },
+            connector: { id: `connector-${provider}`, provider, status: "connected", projectId: "project-1" },
             attachments: [],
-            project: { orgId: "org-1" }
+            project: { orgId: "org-1", status: "active" }
           }),
           update: vi.fn().mockResolvedValue(undefined)
         },
@@ -642,13 +649,13 @@ describe("Communication layer C1 services", () => {
         $executeRawUnsafe: vi.fn().mockResolvedValue(1)
       } as any;
       const service = new MessageIndexingService(
-        prisma,
+        indexingDb(prisma),
         { embedText: vi.fn().mockResolvedValue([0.1, 0.2, 0.3]) } as any,
         { record: vi.fn().mockResolvedValue(undefined) } as any,
         { enqueue: vi.fn().mockResolvedValue(undefined) } as any
       );
 
-      await service.runIndexJob({ messageId: `msg-${provider}` });
+      await service.runIndexJob({ messageId: `msg-${provider}`, sourceBodyHash: (await prisma.communicationMessage.findUnique()).bodyHash });
 
       expect(create).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -684,7 +691,7 @@ describe("Communication layer C1 services", () => {
           id: "msg-fireflies",
           projectId: "project-1",
           connectorId: "connector-1",
-          provider: "fireflies_ai",
+          provider: "fireflies_ai", isDeletedByProvider: false,
           threadId: "thread-1",
           senderLabel: "Fireflies.ai transcript",
           senderEmail: null,
@@ -709,13 +716,13 @@ describe("Communication layer C1 services", () => {
               ]
             }
           },
-          thread: {
+          thread: { projectId: "project-1", provider: "fireflies_ai", connectorId: "connector-1",
             subject: "Client Kickoff",
             participantsJson: [{ label: "Sarah Client" }]
           },
-          connector: { id: "connector-1", provider: "fireflies_ai" },
+          connector: { id: "connector-1", projectId: "project-1", status: "connected", provider: "fireflies_ai" },
           attachments: [],
-          project: { orgId: "org-1" }
+          project: { orgId: "org-1", status: "active" }
         }),
         update: vi.fn().mockResolvedValue(undefined)
       },
@@ -731,13 +738,13 @@ describe("Communication layer C1 services", () => {
       $executeRawUnsafe: vi.fn().mockResolvedValue(1)
     } as any;
     const service = new MessageIndexingService(
-      prisma,
+      indexingDb(prisma),
       { embedText: vi.fn().mockResolvedValue([0.1, 0.2, 0.3]) } as any,
       { record: vi.fn().mockResolvedValue(undefined) } as any,
       { enqueue: vi.fn().mockResolvedValue(undefined) } as any
     );
 
-    await service.runIndexJob({ messageId: "msg-fireflies", idempotencyKey: "index-message:msg-fireflies:test" });
+    await service.runIndexJob({ messageId: "msg-fireflies", sourceBodyHash: (await prisma.communicationMessage.findUnique()).bodyHash });
 
     expect(prisma.communicationMessageChunk.create).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -790,7 +797,8 @@ describe("Communication layer C1 services", () => {
         ])
       },
       specChangeProposal: {
-        findMany: vi.fn().mockResolvedValue([])
+        findMany: vi.fn().mockResolvedValue(["4", "5"].map(id => ({ id: "proposal-" + id, status: "needs_review",
+          links: [{ linkType: "thread", linkRefId: "thread-" + id }] })))
       },
       messageInsight: {
         groupBy: vi.fn().mockResolvedValue([])
@@ -799,6 +807,7 @@ describe("Communication layer C1 services", () => {
         findUniqueOrThrow: vi.fn().mockResolvedValue({ orgId: "org-1" })
       }
     } as any;
+    installTimelineFixture(prisma);
     const service = new TimelineService(
       prisma,
       { ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager" }) } as any,
@@ -852,6 +861,7 @@ describe("Communication layer C1 services", () => {
       messageInsight: { groupBy: vi.fn().mockResolvedValue([]) },
       project: { findUniqueOrThrow: vi.fn().mockResolvedValue({ orgId: "org-duplicate" }) }
     } as any;
+    installTimelineFixture(prisma);
     const service = new TimelineService(
       prisma,
       { ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager" }) } as any,
@@ -864,7 +874,7 @@ describe("Communication layer C1 services", () => {
     expect(prisma.communicationThread.findMany).toHaveBeenCalledWith(expect.objectContaining({ take: 101 }));
   });
 
-  it("reuses cached communication timeline payloads after checking project access", async () => {
+  it("withdraws communication timeline payloads without reusing a stale cache", async () => {
     const threads = [
       {
         id: "thread-cache",
@@ -910,6 +920,7 @@ describe("Communication layer C1 services", () => {
       }
     } as any;
     const ensureProjectAccess = vi.fn().mockResolvedValue({ projectRole: "manager" });
+    installTimelineFixture(prisma);
     const service = new TimelineService(
       prisma,
       { ensureProjectAccess } as any,
@@ -917,14 +928,16 @@ describe("Communication layer C1 services", () => {
     );
 
     const first = await service.getTimeline("project-1", "manager-1", { limit: 10 });
+    Object.assign(threads[0].messages[0].rawMetadataJson, { desktopWithdrawn: true });
     const second = await service.getTimeline("project-1", "manager-1", { limit: 10 });
 
-    expect(first).toEqual(second);
+    expect(first.items[0].latestMessage?.excerpt).toContain("Please review delivery risk");
+    expect(second.items).toHaveLength(0);
+    expect(JSON.stringify(second)).not.toContain("Cached timeline");
     expect(ensureProjectAccess).toHaveBeenCalledTimes(2);
-    expect(prisma.communicationThread.findMany).toHaveBeenCalledTimes(1);
-    expect(prisma.specChangeLink.groupBy).toHaveBeenCalledTimes(1);
+    expect(prisma.communicationThread.findMany).toHaveBeenCalledTimes(2);
     expect(prisma.specChangeProposal.findMany).toHaveBeenCalledTimes(2);
-    expect(prisma.messageInsight.groupBy).toHaveBeenCalledTimes(2);
+    expect(prisma.messageInsight.findMany).toHaveBeenCalledTimes(2);
   });
 
   it("does not fail timeline reads when read-audit storage fails", async () => {
@@ -975,6 +988,7 @@ describe("Communication layer C1 services", () => {
     const auditService = {
       record: vi.fn().mockRejectedValue(new Error("audit storage unavailable"))
     };
+    installTimelineFixture(prisma);
     const service = new TimelineService(
       prisma,
       { ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager" }) } as any,
@@ -1084,6 +1098,7 @@ describe("Communication layer C1 services", () => {
         findUniqueOrThrow: vi.fn().mockResolvedValue({ orgId: "org-1" })
       }
     } as any;
+    installTimelineFixture(prisma);
     const service = new TimelineService(
       prisma,
       { ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager" }) } as any,
@@ -1192,6 +1207,7 @@ describe("Communication layer C1 services", () => {
         findUniqueOrThrow: vi.fn().mockResolvedValue({ orgId: "org-1" })
       }
     } as any;
+    installTimelineFixture(prisma);
     const service = new TimelineService(
       prisma,
       { ensureProjectAccess: vi.fn().mockResolvedValue({ projectRole: "manager" }) } as any,
@@ -1219,6 +1235,8 @@ describe("Communication layer C1 services", () => {
         })
       })
     );
+    expect(JSON.stringify(result.items)).not.toContain("Deleted provider evidence");
+    expect(JSON.stringify(result.items)).not.toContain("ClickUp dashboard task");
     expect(result.items[0]).toEqual(
       expect.objectContaining({
         provider: "clickup",

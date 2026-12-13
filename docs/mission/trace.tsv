@@ -1,0 +1,1028 @@
+kind	identifier	implementation	line	declared scope	risk family
+UI	UI-0001 Navigate: to	apps/beta-web/src/App.tsx	43	binding	shell
+UI	UI-0002 Navigate: to	apps/beta-web/src/App.tsx	58	binding	shell
+UI	UI-0003 Navigate: to	apps/beta-web/src/App.tsx	61	binding	shell
+UI	UI-0004 Navigate: to	apps/beta-web/src/App.tsx	64	binding	shell
+UI	UI-0005 Navigate: to	apps/beta-web/src/App.tsx	71	binding	shell
+UI	UI-0006 Navigate: to	apps/beta-web/src/App.tsx	72	binding	shell
+UI	UI-0007 Navigate: to	apps/beta-web/src/App.tsx	73	binding	shell
+UI	UI-0008 Choose a workspace	apps/beta-web/src/App.tsx	87	binding	shell
+UI	UI-0009 Navigate: to	apps/beta-web/src/App.tsx	97	binding	shell
+UI	UI-0010 Navigate: to	apps/beta-web/src/App.tsx	151	binding	shell
+UI	UI-0011 Navigate: to	apps/beta-web/src/App.tsx	152	binding	shell
+UI	UI-0012 Navigate: to	apps/beta-web/src/App.tsx	153	binding	shell
+UI	UI-0013 Navigate: to	apps/beta-web/src/App.tsx	154	binding	shell
+UI	UI-0014 Navigate: to	apps/beta-web/src/App.tsx	155	binding	shell
+UI	UI-0015 Navigate: to	apps/beta-web/src/App.tsx	156	binding	shell
+UI	UI-0016 Navigate: to	apps/beta-web/src/App.tsx	157	binding	shell
+UI	UI-0017 Navigate: to	apps/beta-web/src/App.tsx	158	binding	shell
+UI	UI-0018 Navigate: to	apps/beta-web/src/App.tsx	159	binding	shell
+UI	UI-0019 Navigate: to	apps/beta-web/src/App.tsx	160	binding	shell
+UI	UI-0020 Navigate: to	apps/beta-web/src/App.tsx	161	binding	shell
+UI	UI-0021 Navigate: to	apps/beta-web/src/App.tsx	162	binding	shell
+UI	UI-0022 Navigate: to	apps/beta-web/src/App.tsx	163	binding	shell
+UI	UI-0023 Navigate: to	apps/beta-web/src/App.tsx	164	binding	shell
+UI	UI-0024 Navigate: to	apps/beta-web/src/App.tsx	169	binding	shell
+UI	UI-0025 Navigate: to	apps/beta-web/src/App.tsx	170	binding	shell
+UI	UI-0026 Navigate: to	apps/beta-web/src/App.tsx	171	binding	shell
+UI	UI-0027 Navigate: to	apps/beta-web/src/App.tsx	172	binding	shell
+UI	UI-0028 Navigate: to	apps/beta-web/src/App.tsx	173	binding	shell
+UI	UI-0029 Navigate: to	apps/beta-web/src/App.tsx	174	binding	shell
+UI	UI-0030 Navigate: to	apps/beta-web/src/App.tsx	175	binding	shell
+UI	UI-0031 Reload	apps/beta-web/src/components/ErrorBoundary.tsx	67	binding	shell
+UI	UI-0032 Link: to	apps/beta-web/src/components/dashboard/ProjectOverview.tsx	49	binding	dashboard
+UI	UI-0033 Link: to	apps/beta-web/src/components/dashboard/ProjectOverview.tsx	58	binding	dashboard
+UI	UI-0034 Open Truth Inbox	apps/beta-web/src/components/dashboard/ProjectOverview.tsx	97	binding	dashboard
+UI	UI-0035 Add documents	apps/beta-web/src/components/dashboard/ProjectOverview.tsx	103	binding	dashboard
+UI	UI-0036 Open decision log	apps/beta-web/src/components/dashboard/ProjectOverview.tsx	110	binding	dashboard
+UI	UI-0037 Integrations	apps/beta-web/src/components/dashboard/ProjectOverview.tsx	115	binding	dashboard
+UI	UI-0038 button: onClick	apps/beta-web/src/components/delivery/DesktopMcpSetup.tsx	165	binding	agents
+UI	UI-0039 select: onChange	apps/beta-web/src/components/delivery/DesktopMcpSetup.tsx	174	binding	agents
+UI	UI-0040 Create desktop pairing	apps/beta-web/src/components/delivery/DesktopMcpSetup.tsx	184	binding	agents
+UI	UI-0041 Revoke pairing	apps/beta-web/src/components/delivery/DesktopMcpSetup.tsx	209	binding	agents
+UI	UI-0042 Copy agent configuration	apps/beta-web/src/components/delivery/DesktopMcpSetup.tsx	214	binding	agents
+UI	UI-0043 button: onClick	apps/beta-web/src/components/delivery/McpAgentSetup.tsx	112	binding	agents
+UI	UI-0044 Copy setup	apps/beta-web/src/components/delivery/McpAgentSetup.tsx	112	binding	agents
+UI	UI-0045 "Copy MCP token"	apps/beta-web/src/components/delivery/McpAgentSetup.tsx	114	binding	agents
+UI	UI-0046 button: onClick	apps/beta-web/src/components/delivery/McpAgentSetup.tsx	118	binding	agents
+UI	UI-0047 button: onClick	apps/beta-web/src/components/delivery/McpAgentSetup.tsx	119	binding	agents
+UI	UI-0048 Close section	apps/beta-web/src/components/memory/LiveDocSection.tsx	80	binding	truth
+UI	UI-0049 Try again	apps/beta-web/src/components/memory/LiveDocSection.tsx	85	binding	truth
+UI	UI-0050 "Search by name or keyword"	apps/beta-web/src/components/memory/MemoryBranches.tsx	398	binding	memory
+UI	UI-0051 Retry	apps/beta-web/src/components/memory/MemoryBranches.tsx	411	binding	memory
+UI	UI-0052 button: onClick	apps/beta-web/src/components/memory/MemoryBranches.tsx	439	binding	memory
+UI	UI-0053 Retry	apps/beta-web/src/components/memory/MemoryBranches.tsx	472	binding	memory
+UI	UI-0054 button: onClick	apps/beta-web/src/components/memory/MemoryBranches.tsx	491	binding	memory
+UI	UI-0055 Open original	apps/beta-web/src/components/memory/MemoryBranches.tsx	537	binding	memory
+UI	UI-0056 Open passage	apps/beta-web/src/components/memory/MemoryBranches.tsx	546	binding	memory
+UI	UI-0057 Open change packet →	apps/beta-web/src/components/memory/MemoryBranches.tsx	556	binding	memory
+UI	UI-0058 source list	apps/beta-web/src/components/memory/MemoryBranches.tsx	569	binding	memory
+UI	UI-0059 Retry	apps/beta-web/src/components/memory/SavedResearchSection.tsx	108	binding	research
+UI	UI-0060 Link: to	apps/beta-web/src/components/memory/SavedResearchSection.tsx	116	binding	research
+UI	UI-0061 button: onClick	apps/beta-web/src/components/memory/SavedResearchSection.tsx	138	binding	research
+UI	UI-0062 form: onSubmit	apps/beta-web/src/components/settings/DesktopAiSettings.tsx	61	binding	ai
+UI	UI-0063 select: onChange	apps/beta-web/src/components/settings/DesktopAiSettings.tsx	62	binding	ai
+UI	UI-0064 "https://api.example.com/v1"	apps/beta-web/src/components/settings/DesktopAiSettings.tsx	66	binding	ai
+UI	UI-0065 button: onClick	apps/beta-web/src/components/settings/DesktopAiSettings.tsx	68	binding	ai
+UI	UI-0066 "Exact model ID from your provider"	apps/beta-web/src/components/settings/DesktopAiSettings.tsx	69	binding	ai
+UI	UI-0067 select: onChange	apps/beta-web/src/components/settings/DesktopAiSettings.tsx	70	binding	ai
+UI	UI-0068 "https://api.example.com/v1"	apps/beta-web/src/components/settings/DesktopAiSettings.tsx	72	binding	ai
+UI	UI-0069 Embedding model	apps/beta-web/src/components/settings/DesktopAiSettings.tsx	73	binding	ai
+UI	UI-0070 button: onClick	apps/beta-web/src/components/settings/DesktopAiSettings.tsx	76	binding	ai
+UI	UI-0071 Maximum requests per 24 hours	apps/beta-web/src/components/settings/DesktopAiSettings.tsx	77	binding	ai
+UI	UI-0072 Maximum output tokens per request	apps/beta-web/src/components/settings/DesktopAiSettings.tsx	78	binding	ai
+UI	UI-0073 button: input control	apps/beta-web/src/components/settings/DesktopAiSettings.tsx	82	binding	ai
+UI	UI-0074 Save and restart	apps/beta-web/src/components/settings/DesktopAiSettings.tsx	82	binding	ai
+UI	UI-0075 Remove AI access	apps/beta-web/src/components/settings/DesktopAiSettings.tsx	82	binding	ai
+UI	UI-0076 Import Google Desktop client	apps/beta-web/src/components/settings/DesktopDriveSettings.tsx	33	binding	connectors
+UI	UI-0077 Select Google Drive files	apps/beta-web/src/components/settings/DesktopDriveSettings.tsx	34	binding	connectors
+UI	UI-0078 Revoke desktop Drive access	apps/beta-web/src/components/settings/DesktopDriveSettings.tsx	35	binding	connectors
+UI	UI-0079 Import selected Drive files	apps/beta-web/src/components/settings/DesktopDriveSettings.tsx	36	binding	connectors
+UI	UI-0080 Retry Drive status	apps/beta-web/src/components/settings/DesktopDriveSettings.tsx	37	binding	connectors
+UI	UI-0081 Cancel Drive operation	apps/beta-web/src/components/settings/DesktopDriveSettings.tsx	38	binding	connectors
+UI	UI-0082 button: onClick	apps/beta-web/src/components/settings/DesktopGitHubSettings.tsx	39	binding	connectors
+UI	UI-0083 Retry GitHub status	apps/beta-web/src/components/settings/DesktopGitHubSettings.tsx	40	binding	connectors
+UI	UI-0084 Cancel GitHub sign-in	apps/beta-web/src/components/settings/DesktopGitHubSettings.tsx	41	binding	connectors
+UI	UI-0085 List authorized repositories	apps/beta-web/src/components/settings/DesktopGitHubSettings.tsx	42	binding	connectors
+UI	UI-0086 select: onChange	apps/beta-web/src/components/settings/DesktopGitHubSettings.tsx	47	binding	connectors
+UI	UI-0087 Import selected GitHub repository	apps/beta-web/src/components/settings/DesktopGitHubSettings.tsx	48	binding	connectors
+UI	UI-0088 form: onSubmit	apps/beta-web/src/components/settings/DesktopSharedSettings.tsx	20	binding	sharing
+UI	UI-0089 Server name	apps/beta-web/src/components/settings/DesktopSharedSettings.tsx	21	binding	sharing
+UI	UI-0090 "https://orchestra.your-team.example"	apps/beta-web/src/components/settings/DesktopSharedSettings.tsx	22	binding	sharing
+UI	UI-0091 button: input control	apps/beta-web/src/components/settings/DesktopSharedSettings.tsx	23	binding	sharing
+UI	UI-0092 Open	apps/beta-web/src/components/settings/DesktopSharedSettings.tsx	26	binding	sharing
+UI	UI-0093 Sign out and remove	apps/beta-web/src/components/settings/DesktopSharedSettings.tsx	26	binding	sharing
+UI	UI-0094 button: onClick	apps/beta-web/src/components/settings/DesktopSlackSettings.tsx	32	binding	connectors
+UI	UI-0095 Cancel sign-in	apps/beta-web/src/components/settings/DesktopSlackSettings.tsx	33	binding	connectors
+UI	UI-0096 List public channels	apps/beta-web/src/components/settings/DesktopSlackSettings.tsx	35	binding	connectors
+UI	UI-0097 select: onChange	apps/beta-web/src/components/settings/DesktopSlackSettings.tsx	36	binding	connectors
+UI	UI-0098 Import selected Slack channel	apps/beta-web/src/components/settings/DesktopSlackSettings.tsx	37	binding	connectors
+UI	UI-0099 Choose Git repository	apps/beta-web/src/components/settings/DesktopSources.tsx	16	binding	sources
+UI	UI-0100 Choose document folder	apps/beta-web/src/components/settings/DesktopSources.tsx	17	binding	sources
+UI	UI-0101 Import documents	apps/beta-web/src/components/settings/DesktopSources.tsx	17	binding	sources
+UI	UI-0102 Stop after current file	apps/beta-web/src/components/settings/DesktopSources.tsx	17	binding	sources
+UI	UI-0103 button: onClick	apps/beta-web/src/components/settings/DesktopSyncSettings.tsx	27	binding	connectors
+UI	UI-0104 button: onClick	apps/beta-web/src/components/settings/DesktopSyncSettings.tsx	27	binding	connectors
+UI	UI-0105 Remove refresh selection	apps/beta-web/src/components/settings/DesktopSyncSettings.tsx	27	binding	connectors
+UI	UI-0106 Cancel current refresh	apps/beta-web/src/components/settings/DesktopSyncSettings.tsx	29	binding	connectors
+UI	UI-0107 Export project core	apps/beta-web/src/components/settings/DesktopTransferSettings.tsx	62	binding	sharing
+UI	UI-0108 Choose archive to review	apps/beta-web/src/components/settings/DesktopTransferSettings.tsx	62	binding	sharing
+UI	UI-0109 {`Map ${actor.displayName}`}	apps/beta-web/src/components/settings/DesktopTransferSettings.tsx	75	binding	sharing
+UI	UI-0110 I reviewed the mappings and approve importing this historical accepted truth. This does not grant new permissions.	apps/beta-web/src/components/settings/DesktopTransferSettings.tsx	80	binding	sharing
+UI	UI-0111 Import reviewed core	apps/beta-web/src/components/settings/DesktopTransferSettings.tsx	81	binding	sharing
+UI	UI-0112 Choose GitHub repository	apps/beta-web/src/components/settings/SharedGitHubRepositories.tsx	29	binding	connectors
+UI	UI-0113 "Authorized GitHub repository"	apps/beta-web/src/components/settings/SharedGitHubRepositories.tsx	34	binding	connectors
+UI	UI-0114 Link selected repository	apps/beta-web/src/components/settings/SharedGitHubRepositories.tsx	35	binding	connectors
+UI	UI-0115 {`Switch workspace, current workspace ${activeProject.name}`}	apps/beta-web/src/components/shell/AppShell.tsx	24	binding	shell
+UI	UI-0116 Back to	apps/beta-web/src/components/shell/LinkedEvidence.tsx	37	binding	memory
+UI	UI-0117 Try again	apps/beta-web/src/components/shell/LinkedEvidence.tsx	43	binding	memory
+UI	UI-0118 Open cited document version	apps/beta-web/src/components/shell/LinkedEvidence.tsx	48	binding	memory
+UI	UI-0119 {item.label}	apps/beta-web/src/components/shell/NavRail.tsx	280	binding	shell
+UI	UI-0120 "New chat"	apps/beta-web/src/components/shell/NavRail.tsx	350	binding	shell
+UI	UI-0121 "Conversation history"	apps/beta-web/src/components/shell/NavRail.tsx	379	binding	shell
+UI	UI-0122 {conv.title || "Untitled chat"}	apps/beta-web/src/components/shell/NavRail.tsx	386	binding	shell
+UI	UI-0123 {`Delete chat ${conv.title}`}	apps/beta-web/src/components/shell/NavRail.tsx	407	binding	shell
+UI	UI-0124 {`Theme: ${themeLabel}`}	apps/beta-web/src/components/shell/NavRail.tsx	432	binding	shell
+UI	UI-0125 "Profile"	apps/beta-web/src/components/shell/NavRail.tsx	466	binding	shell
+UI	UI-0126 {isExpanded ? "Collapse navigation" : "Expand navigation"}	apps/beta-web/src/components/shell/NavRail.tsx	506	binding	shell
+UI	UI-0127 div: onClick	apps/beta-web/src/components/shell/NavRail.tsx	519	binding	shell
+UI	UI-0128 div: onClick	apps/beta-web/src/components/shell/NavRail.tsx	520	binding	shell
+UI	UI-0129 Close	apps/beta-web/src/components/shell/NavRail.tsx	525	binding	shell
+UI	UI-0130 NavLink: to, onClick	apps/beta-web/src/components/shell/NavRail.tsx	528	binding	shell
+UI	UI-0131 {`Delete chat ${conv.title || "Untitled chat"}`}	apps/beta-web/src/components/shell/NavRail.tsx	532	binding	shell
+UI	UI-0132 div: onClick	apps/beta-web/src/components/shell/NavRail.tsx	543	binding	shell
+UI	UI-0133 Cancel	apps/beta-web/src/components/shell/NavRail.tsx	562	binding	shell
+UI	UI-0134 button: onClick	apps/beta-web/src/components/shell/NavRail.tsx	563	binding	shell
+UI	UI-0135 Return to local	apps/beta-web/src/components/shell/SharedServerBanner.tsx	10	binding	sharing
+UI	UI-0136 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	128	binding	research
+UI	UI-0137 Link: to	apps/beta-web/src/components/socrates/DeepResearch.tsx	134	binding	research
+UI	UI-0138 a: href	apps/beta-web/src/components/socrates/DeepResearch.tsx	135	binding	research
+UI	UI-0139 {"Go to source " + ref}	apps/beta-web/src/components/socrates/DeepResearch.tsx	189	binding	research
+UI	UI-0140 select: onChange	apps/beta-web/src/components/socrates/DeepResearch.tsx	240	binding	research
+UI	UI-0141 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	245	binding	research
+UI	UI-0142 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	248	binding	research
+UI	UI-0143 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	335	binding	research
+UI	UI-0144 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	361	binding	research
+UI	UI-0145 Close	apps/beta-web/src/components/socrates/DeepResearch.tsx	362	binding	research
+UI	UI-0146 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	827	binding	research
+UI	UI-0147 {minimizeOnClose ? "Minimize Deep Research" : "Close Deep Research"}	apps/beta-web/src/components/socrates/DeepResearch.tsx	862	binding	research
+UI	UI-0148 Reopen last run	apps/beta-web/src/components/socrates/DeepResearch.tsx	880	binding	research
+UI	UI-0149 "e.g. auth flow reliability, onboarding drop-off, API latency issues"	apps/beta-web/src/components/socrates/DeepResearch.tsx	889	binding	research
+UI	UI-0150 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	902	binding	research
+UI	UI-0151 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	932	binding	research
+UI	UI-0152 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	951	binding	research
+UI	UI-0153 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	973	binding	research
+UI	UI-0154 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	992	binding	research
+UI	UI-0155 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1001	binding	research
+UI	UI-0156 Minimize	apps/beta-web/src/components/socrates/DeepResearch.tsx	1045	binding	research
+UI	UI-0157 Close	apps/beta-web/src/components/socrates/DeepResearch.tsx	1055	binding	research
+UI	UI-0158 Set up a new run	apps/beta-web/src/components/socrates/DeepResearch.tsx	1056	binding	research
+UI	UI-0159 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1074	binding	research
+UI	UI-0160 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1083	binding	research
+UI	UI-0161 DeepResearchResults: onToggleAction, onClose, onAddToMemory, onDownload, onDownloadFormatChange, onOpenSaved	apps/beta-web/src/components/socrates/DeepResearch.tsx	1090	binding	research
+UI	UI-0162 View	apps/beta-web/src/components/socrates/DeepResearch.tsx	1172	binding	research
+UI	UI-0163 "Run Deep Research"	apps/beta-web/src/components/socrates/DeepResearch.tsx	1191	binding	research
+UI	UI-0164 Retry	apps/beta-web/src/components/ui/OperationalStateNotice.tsx	41	binding	shell
+UI	UI-0165 {label}	apps/beta-web/src/components/ui/SocratesMarkdown.tsx	145	binding	chat
+UI	UI-0166 {label}	apps/beta-web/src/components/ui/SocratesMarkdown.tsx	146	binding	chat
+UI	UI-0167 "Dismiss notification"	apps/beta-web/src/components/ui/Toaster.tsx	52	binding	shell
+UI	UI-0168 Retry sign-out	apps/beta-web/src/context/AuthContext.tsx	387	binding	identity
+UI	UI-0169 Return to local	apps/beta-web/src/context/AuthContext.tsx	392	binding	identity
+UI	UI-0170 Check session	apps/beta-web/src/context/AuthContext.tsx	396	binding	identity
+UI	UI-0171 Retry connection	apps/beta-web/src/context/AuthContext.tsx	422	binding	identity
+UI	UI-0172 Add to chat	apps/beta-web/src/hooks/useAddSelectionToChat.tsx	52	binding	chat
+UI	UI-0173 {ariaLabel}	apps/beta-web/src/pages/ChatPage.tsx	355	binding	chat
+UI	UI-0174 {ariaLabel}	apps/beta-web/src/pages/ChatPage.tsx	365	binding	chat
+UI	UI-0175 button: onClick	apps/beta-web/src/pages/ChatPage.tsx	544	binding	chat
+UI	UI-0176 button: onClick	apps/beta-web/src/pages/ChatPage.tsx	590	binding	chat
+UI	UI-0177 "Mark answer helpful"	apps/beta-web/src/pages/ChatPage.tsx	607	binding	chat
+UI	UI-0178 "Report an answer problem"	apps/beta-web/src/pages/ChatPage.tsx	608	binding	chat
+UI	UI-0179 select: onChange	apps/beta-web/src/pages/ChatPage.tsx	611	binding	chat
+UI	UI-0180 "What should Socrates have said or cited?"	apps/beta-web/src/pages/ChatPage.tsx	611	binding	chat
+UI	UI-0181 Cancel	apps/beta-web/src/pages/ChatPage.tsx	611	binding	chat
+UI	UI-0182 button: onClick	apps/beta-web/src/pages/ChatPage.tsx	611	binding	chat
+UI	UI-0183 "Ask Socrates anything about your project…"	apps/beta-web/src/pages/ChatPage.tsx	724	binding	chat
+UI	UI-0184 {s === "All" ? "Search all project memory" : `Limit answers to ${s} evidence`}	apps/beta-web/src/pages/ChatPage.tsx	752	binding	chat
+UI	UI-0185 DeepResearchButton: onClick	apps/beta-web/src/pages/ChatPage.tsx	768	binding	chat
+UI	UI-0186 input: onChange	apps/beta-web/src/pages/ChatPage.tsx	772	binding	chat
+UI	UI-0187 {attachDisabled ? "Add a document after opening a project" : "Add a PDF or DOCX to project memory"}	apps/beta-web/src/pages/ChatPage.tsx	783	binding	chat
+UI	UI-0188 {isGenerating ? "Stop generating response" : "Send message"}	apps/beta-web/src/pages/ChatPage.tsx	797	binding	chat
+UI	UI-0189 motion.button: onFocus, onBlur, onClick, onMouseEnter, onMouseLeave	apps/beta-web/src/pages/ChatPage.tsx	869	binding	chat
+UI	UI-0190 ProjectChat: onRememberRun	apps/beta-web/src/pages/ChatPage.tsx	915	binding	chat
+UI	UI-0191 Retry history	apps/beta-web/src/pages/ChatPage.tsx	929	binding	chat
+UI	UI-0192 "Conversation and question"	apps/beta-web/src/pages/ChatPage.tsx	1706	binding	chat
+UI	UI-0193 div: onScroll	apps/beta-web/src/pages/ChatPage.tsx	1715	binding	chat
+UI	UI-0194 button: onClick	apps/beta-web/src/pages/ChatPage.tsx	1758	binding	chat
+UI	UI-0195 AssistantMessage: onSuggestion	apps/beta-web/src/pages/ChatPage.tsx	1765	binding	chat
+UI	UI-0196 Jump to latest	apps/beta-web/src/pages/ChatPage.tsx	1778	binding	chat
+UI	UI-0197 RotatingSuggestion: onSelect	apps/beta-web/src/pages/ChatPage.tsx	1786	binding	chat
+UI	UI-0198 button: onClick	apps/beta-web/src/pages/ChatPage.tsx	1800	binding	chat
+UI	UI-0199 Cancel upload	apps/beta-web/src/pages/ChatPage.tsx	1808	binding	chat
+UI	UI-0200 Check upload and retry	apps/beta-web/src/pages/ChatPage.tsx	1809	binding	chat
+UI	UI-0201 DeepResearchMinimizedPill: onView	apps/beta-web/src/pages/ChatPage.tsx	1811	binding	chat
+UI	UI-0202 ChatInput: onChange, onSend, onStop, onDeepResearch, onScopeChange, onAttach	apps/beta-web/src/pages/ChatPage.tsx	1817	binding	chat
+UI	UI-0203 DeepResearchModal: onRememberRun, onRunOpened, onConfigureNew, onClose, onMinimize, onElapsedChange, onPhaseChange	apps/beta-web/src/pages/ChatPage.tsx	1833	binding	chat
+UI	UI-0204 Choose another workspace	apps/beta-web/src/pages/ClientWorkspacePage.tsx	43	binding	shell
+UI	UI-0205 button: onClick	apps/beta-web/src/pages/ClientWorkspacePage.tsx	46	binding	shell
+UI	UI-0206 "Previous month"	apps/beta-web/src/pages/DashboardPage.tsx	112	binding	dashboard
+UI	UI-0207 "Next month"	apps/beta-web/src/pages/DashboardPage.tsx	116	binding	dashboard
+UI	UI-0208 {`Select ${MONTH_NAMES[month]} ${day}, ${year} · ${eventCount} event${eventCount === 1 ? "" : "s"}`}	apps/beta-web/src/pages/DashboardPage.tsx	139	binding	dashboard
+UI	UI-0209 MANAGE →	apps/beta-web/src/pages/DashboardPage.tsx	199	binding	dashboard
+UI	UI-0210 MiniCalendar: onSelect, onPrev, onNext	apps/beta-web/src/pages/DashboardPage.tsx	234	binding	dashboard
+UI	UI-0211 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	266	binding	dashboard
+UI	UI-0212 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	294	binding	dashboard
+UI	UI-0213 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	304	binding	dashboard
+UI	UI-0214 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	325	binding	dashboard
+UI	UI-0215 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	335	binding	dashboard
+UI	UI-0216 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	368	binding	dashboard
+UI	UI-0217 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	400	binding	dashboard
+UI	UI-0218 div: onClick	apps/beta-web/src/pages/DashboardPage.tsx	467	binding	dashboard
+UI	UI-0219 "Close subscription form"	apps/beta-web/src/pages/DashboardPage.tsx	472	binding	dashboard
+UI	UI-0220 form: onSubmit	apps/beta-web/src/pages/DashboardPage.tsx	474	binding	dashboard
+UI	UI-0221 "Service name"	apps/beta-web/src/pages/DashboardPage.tsx	475	binding	dashboard
+UI	UI-0222 "Category"	apps/beta-web/src/pages/DashboardPage.tsx	477	binding	dashboard
+UI	UI-0223 "Cost"	apps/beta-web/src/pages/DashboardPage.tsx	482	binding	dashboard
+UI	UI-0224 "Billing type"	apps/beta-web/src/pages/DashboardPage.tsx	484	binding	dashboard
+UI	UI-0225 "Status"	apps/beta-web/src/pages/DashboardPage.tsx	489	binding	dashboard
+UI	UI-0226 "Renewal date"	apps/beta-web/src/pages/DashboardPage.tsx	492	binding	dashboard
+UI	UI-0227 "Provider"	apps/beta-web/src/pages/DashboardPage.tsx	494	binding	dashboard
+UI	UI-0228 "External reference"	apps/beta-web/src/pages/DashboardPage.tsx	495	binding	dashboard
+UI	UI-0229 Cancel	apps/beta-web/src/pages/DashboardPage.tsx	498	binding	dashboard
+UI	UI-0230 button: input control	apps/beta-web/src/pages/DashboardPage.tsx	499	binding	dashboard
+UI	UI-0231 {`Open ${s.name} provider reference`}	apps/beta-web/src/pages/DashboardPage.tsx	548	binding	dashboard
+UI	UI-0232 {`Edit ${s.name}`}	apps/beta-web/src/pages/DashboardPage.tsx	561	binding	dashboard
+UI	UI-0233 {`Delete ${s.name}`}	apps/beta-web/src/pages/DashboardPage.tsx	562	binding	dashboard
+UI	UI-0234 + Add Subscription	apps/beta-web/src/pages/DashboardPage.tsx	569	binding	dashboard
+UI	UI-0235 OperationalStateNotice: onRetry	apps/beta-web/src/pages/DashboardPage.tsx	683	binding	dashboard
+UI	UI-0236 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	700	binding	dashboard
+UI	UI-0237 SubscriptionsCard: onAddSub, onEdit, onDelete	apps/beta-web/src/pages/DashboardPage.tsx	716	binding	dashboard
+UI	UI-0238 SubscriptionModal: onClose, onSave	apps/beta-web/src/pages/DashboardPage.tsx	721	binding	dashboard
+UI	UI-0239 Try again	apps/beta-web/src/pages/DeliveryPage.tsx	153	binding	delivery
+UI	UI-0240 Refresh	apps/beta-web/src/pages/DeliveryPage.tsx	160	binding	delivery
+UI	UI-0241 WeeklyBriefPanel: onGenerate	apps/beta-web/src/pages/DeliveryPage.tsx	165	binding	delivery
+UI	UI-0242 AgentPreflightPanel: onPrompt, onAgent, onRun, onUnavailable	apps/beta-web/src/pages/DeliveryPage.tsx	166	binding	delivery
+UI	UI-0243 AgentPostflightPanel: onRun	apps/beta-web/src/pages/DeliveryPage.tsx	168	binding	delivery
+UI	UI-0244 TargetLink: href	apps/beta-web/src/pages/DeliveryPage.tsx	187	binding	delivery
+UI	UI-0245 TargetLink: href	apps/beta-web/src/pages/DeliveryPage.tsx	211	binding	delivery
+UI	UI-0246 button: onClick	apps/beta-web/src/pages/DeliveryPage.tsx	216	binding	delivery
+UI	UI-0247 TargetLink: href	apps/beta-web/src/pages/DeliveryPage.tsx	219	binding	delivery
+UI	UI-0248 "Describe the exact task the agent should implement…"	apps/beta-web/src/pages/DeliveryPage.tsx	224	binding	delivery
+UI	UI-0249 select: onChange	apps/beta-web/src/pages/DeliveryPage.tsx	225	binding	delivery
+UI	UI-0250 button: onClick	apps/beta-web/src/pages/DeliveryPage.tsx	225	binding	delivery
+UI	UI-0251 TargetLink: href	apps/beta-web/src/pages/DeliveryPage.tsx	228	binding	delivery
+UI	UI-0252 TargetLink: href	apps/beta-web/src/pages/DeliveryPage.tsx	228	binding	delivery
+UI	UI-0253 TargetLink: href	apps/beta-web/src/pages/DeliveryPage.tsx	228	binding	delivery
+UI	UI-0254 PackActions: onUnavailable	apps/beta-web/src/pages/DeliveryPage.tsx	231	binding	delivery
+UI	UI-0255 Open PR	apps/beta-web/src/pages/DeliveryPage.tsx	239	binding	delivery
+UI	UI-0256 button: onClick	apps/beta-web/src/pages/DeliveryPage.tsx	239	binding	delivery
+UI	UI-0257 {name + " (opens in a new tab)"}	apps/beta-web/src/pages/DeliveryPage.tsx	253	binding	delivery
+UI	UI-0258 {name}	apps/beta-web/src/pages/DeliveryPage.tsx	257	binding	delivery
+UI	UI-0259 Copy for	apps/beta-web/src/pages/DeliveryPage.tsx	350	binding	delivery
+UI	UI-0260 Download Markdown	apps/beta-web/src/pages/DeliveryPage.tsx	353	binding	delivery
+UI	UI-0261 button: onClick	apps/beta-web/src/pages/DeliveryPage.tsx	356	binding	delivery
+UI	UI-0262 Retry startup	apps/beta-web/src/pages/DesktopOnboardingPage.tsx	27	binding	shell
+UI	UI-0263 I understand how local storage and optional AI processing work.	apps/beta-web/src/pages/DesktopOnboardingPage.tsx	47	binding	shell
+UI	UI-0264 button: onClick	apps/beta-web/src/pages/DesktopOnboardingPage.tsx	51	binding	shell
+UI	UI-0265 Quote passage	apps/beta-web/src/pages/LiveDocViewerPage.tsx	104	binding	truth
+UI	UI-0266 div: onKeyDown	apps/beta-web/src/pages/LiveDocViewerPage.tsx	108	binding	truth
+UI	UI-0267 "Text to quote"	apps/beta-web/src/pages/LiveDocViewerPage.tsx	112	binding	truth
+UI	UI-0268 button: onClick	apps/beta-web/src/pages/LiveDocViewerPage.tsx	121	binding	truth
+UI	UI-0269 Cancel	apps/beta-web/src/pages/LiveDocViewerPage.tsx	123	binding	truth
+UI	UI-0270 Open source list	apps/beta-web/src/pages/LiveDocViewerPage.tsx	156	binding	truth
+UI	UI-0271 section: onMouseUp, onKeyUp, onBlur	apps/beta-web/src/pages/LiveDocViewerPage.tsx	380	binding	truth
+UI	UI-0272 Back to source list	apps/beta-web/src/pages/LiveDocViewerPage.tsx	393	binding	truth
+UI	UI-0273 Open current document	apps/beta-web/src/pages/LiveDocViewerPage.tsx	405	binding	truth
+UI	UI-0274 button: onClick	apps/beta-web/src/pages/LiveDocViewerPage.tsx	408	binding	truth
+UI	UI-0275 button: onClick	apps/beta-web/src/pages/LiveDocViewerPage.tsx	422	binding	truth
+UI	UI-0276 button: onClick	apps/beta-web/src/pages/LiveDocViewerPage.tsx	437	binding	truth
+UI	UI-0277 Previous sections	apps/beta-web/src/pages/LiveDocViewerPage.tsx	443	binding	truth
+UI	UI-0278 Next sections	apps/beta-web/src/pages/LiveDocViewerPage.tsx	444	binding	truth
+UI	UI-0279 Return to cited passage	apps/beta-web/src/pages/LiveDocViewerPage.tsx	445	binding	truth
+UI	UI-0280 Reopen current document	apps/beta-web/src/pages/LiveDocViewerPage.tsx	447	binding	truth
+UI	UI-0281 Try again	apps/beta-web/src/pages/LiveDocViewerPage.tsx	459	binding	truth
+UI	UI-0282 Open source list	apps/beta-web/src/pages/LiveDocViewerPage.tsx	460	binding	truth
+UI	UI-0283 PdfStylePreview: onQuote	apps/beta-web/src/pages/LiveDocViewerPage.tsx	471	binding	truth
+UI	UI-0284 PassageQuote: onQuote	apps/beta-web/src/pages/LiveDocViewerPage.tsx	502	binding	truth
+UI	UI-0285 PassageQuote: onQuote	apps/beta-web/src/pages/LiveDocViewerPage.tsx	556	binding	truth
+UI	UI-0286 button: onClick	apps/beta-web/src/pages/LoginPage.tsx	144	binding	identity
+UI	UI-0287 form: onSubmit	apps/beta-web/src/pages/LoginPage.tsx	162	binding	identity
+UI	UI-0288 I have an account	apps/beta-web/src/pages/LoginPage.tsx	165	binding	identity
+UI	UI-0289 I'm new to Orchestra	apps/beta-web/src/pages/LoginPage.tsx	176	binding	identity
+UI	UI-0290 Field: onChange	apps/beta-web/src/pages/LoginPage.tsx	192	binding	identity
+UI	UI-0291 Field: onChange	apps/beta-web/src/pages/LoginPage.tsx	193	binding	identity
+UI	UI-0292 Field: onChange	apps/beta-web/src/pages/LoginPage.tsx	194	binding	identity
+UI	UI-0293 Field: onChange	apps/beta-web/src/pages/LoginPage.tsx	199	binding	identity
+UI	UI-0294 Field: onChange	apps/beta-web/src/pages/LoginPage.tsx	202	binding	identity
+UI	UI-0295 "ABC234"	apps/beta-web/src/pages/LoginPage.tsx	204	binding	identity
+UI	UI-0296 Field: onChange	apps/beta-web/src/pages/LoginPage.tsx	212	binding	identity
+UI	UI-0297 Field: onChange	apps/beta-web/src/pages/LoginPage.tsx	220	binding	identity
+UI	UI-0298 {placeholder}	apps/beta-web/src/pages/LoginPage.tsx	272	binding	identity
+UI	UI-0299 ← Project Memory	apps/beta-web/src/pages/MemoryContextPage.tsx	47	binding	research
+UI	UI-0300 "Dismiss notification"	apps/beta-web/src/pages/MemoryPage.tsx	81	binding	memory
+UI	UI-0301 div: onDragOver, onDragLeave, onDrop	apps/beta-web/src/pages/MemoryPage.tsx	319	binding	memory
+UI	UI-0302 Stop upload	apps/beta-web/src/pages/MemoryPage.tsx	344	binding	memory
+UI	UI-0303 Remove ✕	apps/beta-web/src/pages/MemoryPage.tsx	361	binding	memory
+UI	UI-0304 Choose File	apps/beta-web/src/pages/MemoryPage.tsx	379	binding	memory
+UI	UI-0305 input: onChange	apps/beta-web/src/pages/MemoryPage.tsx	389	binding	memory
+UI	UI-0306 Upload	apps/beta-web/src/pages/MemoryPage.tsx	401	binding	memory
+UI	UI-0307 div: onClick, onKeyDown	apps/beta-web/src/pages/MemoryPage.tsx	456	binding	memory
+UI	UI-0308 {`Open actions for ${doc.name}`}	apps/beta-web/src/pages/MemoryPage.tsx	457	binding	memory
+UI	UI-0309 button: onClick	apps/beta-web/src/pages/MemoryPage.tsx	471	binding	memory
+UI	UI-0310 Remove from memory	apps/beta-web/src/pages/MemoryPage.tsx	476	binding	memory
+UI	UI-0311 motion.div: onClick	apps/beta-web/src/pages/MemoryPage.tsx	498	binding	memory
+UI	UI-0312 div: onClick	apps/beta-web/src/pages/MemoryPage.tsx	533	binding	memory
+UI	UI-0313 DocMenu: onRemove, onDownload, onRetry	apps/beta-web/src/pages/MemoryPage.tsx	548	binding	memory
+UI	UI-0314 div: onClick	apps/beta-web/src/pages/MemoryPage.tsx	556	binding	memory
+UI	UI-0315 Cancel	apps/beta-web/src/pages/MemoryPage.tsx	566	binding	memory
+UI	UI-0316 button: onClick	apps/beta-web/src/pages/MemoryPage.tsx	567	binding	memory
+UI	UI-0317 button: onClick	apps/beta-web/src/pages/MemoryPage.tsx	646	binding	memory
+UI	UI-0318 "Slack unavailable"	apps/beta-web/src/pages/MemoryPage.tsx	656	binding	memory
+UI	UI-0319 {`Open ${thread.subject ?? "untitled thread"} from ${providerLabel(thread.provider)}`}	apps/beta-web/src/pages/MemoryPage.tsx	740	binding	memory
+UI	UI-0320 Open Integrations →	apps/beta-web/src/pages/MemoryPage.tsx	764	binding	memory
+UI	UI-0321 Check access again	apps/beta-web/src/pages/MemoryPage.tsx	1222	binding	memory
+UI	UI-0322 Reload documents	apps/beta-web/src/pages/MemoryPage.tsx	1226	binding	memory
+UI	UI-0323 Retry document status	apps/beta-web/src/pages/MemoryPage.tsx	1230	binding	memory
+UI	UI-0324 Branches	apps/beta-web/src/pages/MemoryPage.tsx	1256	binding	memory
+UI	UI-0325 Source list	apps/beta-web/src/pages/MemoryPage.tsx	1257	binding	memory
+UI	UI-0326 "Choose project"	apps/beta-web/src/pages/MemoryPage.tsx	1261	binding	memory
+UI	UI-0327 OperationalStateNotice: onRetry	apps/beta-web/src/pages/MemoryPage.tsx	1271	binding	memory
+UI	UI-0328 MemoryBranches: onSources	apps/beta-web/src/pages/MemoryPage.tsx	1274	binding	memory
+UI	UI-0329 Add documents	apps/beta-web/src/pages/MemoryPage.tsx	1278	binding	memory
+UI	UI-0330 LiveDocSection: onClose	apps/beta-web/src/pages/MemoryPage.tsx	1281	binding	memory
+UI	UI-0331 Open document	apps/beta-web/src/pages/MemoryPage.tsx	1294	binding	memory
+UI	UI-0332 DropZone: onReadDenied, onUploaded	apps/beta-web/src/pages/MemoryPage.tsx	1314	binding	memory
+UI	UI-0333 "Search sources or ask Socrates"	apps/beta-web/src/pages/MemoryPage.tsx	1324	binding	memory
+UI	UI-0334 button: onClick, onKeyDown	apps/beta-web/src/pages/MemoryPage.tsx	1355	binding	memory
+UI	UI-0335 OperationalStateNotice: onRetry	apps/beta-web/src/pages/MemoryPage.tsx	1401	binding	memory
+UI	UI-0336 DocCard: onRemove, onDownload, onRetry	apps/beta-web/src/pages/MemoryPage.tsx	1411	binding	memory
+UI	UI-0337 Show loaded docs →	apps/beta-web/src/pages/MemoryPage.tsx	1422	binding	memory
+UI	UI-0338 button: onClick	apps/beta-web/src/pages/MemoryPage.tsx	1426	binding	memory
+UI	UI-0339 CommunicationsPanel: onConnect	apps/beta-web/src/pages/MemoryPage.tsx	1438	binding	memory
+UI	UI-0340 Toast: onClose	apps/beta-web/src/pages/MemoryPage.tsx	1454	binding	memory
+UI	UI-0341 button: onClick, onKeyDown	apps/beta-web/src/pages/MemoryTimelinePage.tsx	42	binding	timeline
+UI	UI-0342 Navigate: to	apps/beta-web/src/pages/OnboardingPage.tsx	4	binding	shell
+UI	UI-0343 OperationalStateNotice: onRetry	apps/beta-web/src/pages/SettingsPage.tsx	217	binding	settings
+UI	UI-0344 {`Sync ${intg.name}`}	apps/beta-web/src/pages/SettingsPage.tsx	249	binding	settings
+UI	UI-0345 {`Disconnect ${intg.name}`}	apps/beta-web/src/pages/SettingsPage.tsx	261	binding	settings
+UI	UI-0346 {`Connect ${intg.name}`}	apps/beta-web/src/pages/SettingsPage.tsx	273	binding	settings
+UI	UI-0347 {`${intg.name} unavailable`}	apps/beta-web/src/pages/SettingsPage.tsx	285	binding	settings
+UI	UI-0348 SharedGitHubRepositories: onChanged	apps/beta-web/src/pages/SettingsPage.tsx	295	binding	settings
+UI	UI-0349 OperationalStateNotice: onRetry	apps/beta-web/src/pages/SettingsPage.tsx	327	binding	settings
+UI	UI-0350 WorkspaceNotice: onRetry	apps/beta-web/src/pages/SettingsPage.tsx	341	binding	settings
+UI	UI-0351 WorkspacePanel: onDenied	apps/beta-web/src/pages/SettingsPage.tsx	342	binding	settings
+UI	UI-0352 "Workspace name"	apps/beta-web/src/pages/SettingsPage.tsx	559	binding	settings
+UI	UI-0353 Cancel	apps/beta-web/src/pages/SettingsPage.tsx	578	binding	settings
+UI	UI-0354 button: onClick	apps/beta-web/src/pages/SettingsPage.tsx	579	binding	settings
+UI	UI-0355 Edit	apps/beta-web/src/pages/SettingsPage.tsx	582	binding	settings
+UI	UI-0356 {copied ? "Workspace slug copied" : "Copy workspace slug"}	apps/beta-web/src/pages/SettingsPage.tsx	590	binding	settings
+UI	UI-0357 {isDesktop()?"Invitations require a shared workspace, not a local installation.":undefined}	apps/beta-web/src/pages/SettingsPage.tsx	606	binding	settings
+UI	UI-0358 "Invite email"	apps/beta-web/src/pages/SettingsPage.tsx	615	binding	settings
+UI	UI-0359 "Invite role"	apps/beta-web/src/pages/SettingsPage.tsx	623	binding	settings
+UI	UI-0360 Allow truth approval	apps/beta-web/src/pages/SettingsPage.tsx	628	binding	settings
+UI	UI-0361 button: onClick	apps/beta-web/src/pages/SettingsPage.tsx	629	binding	settings
+UI	UI-0362 {`Role for ${m.name}`}	apps/beta-web/src/pages/SettingsPage.tsx	647	binding	settings
+UI	UI-0363 button: onClick	apps/beta-web/src/pages/SettingsPage.tsx	659	binding	settings
+UI	UI-0364 {`Remove ${m.name}`}	apps/beta-web/src/pages/SettingsPage.tsx	661	binding	settings
+UI	UI-0365 Copy	apps/beta-web/src/pages/SettingsPage.tsx	671	binding	settings
+UI	UI-0366 Revoke	apps/beta-web/src/pages/SettingsPage.tsx	685	binding	settings
+UI	UI-0367 button: onClick	apps/beta-web/src/pages/SettingsPage.tsx	837	binding	settings
+UI	UI-0368 button: onClick	apps/beta-web/src/pages/SettingsPage.tsx	884	binding	settings
+UI	UI-0369 Revoke	apps/beta-web/src/pages/SettingsPage.tsx	931	binding	settings
+UI	UI-0370 Revoke all other sessions	apps/beta-web/src/pages/SettingsPage.tsx	945	binding	settings
+UI	UI-0371 form: onSubmit	apps/beta-web/src/pages/SettingsPage.tsx	955	binding	settings
+UI	UI-0372 "Current password"	apps/beta-web/src/pages/SettingsPage.tsx	958	binding	settings
+UI	UI-0373 "New password"	apps/beta-web/src/pages/SettingsPage.tsx	958	binding	settings
+UI	UI-0374 "Confirm new password"	apps/beta-web/src/pages/SettingsPage.tsx	958	binding	settings
+UI	UI-0375 button: input control	apps/beta-web/src/pages/SettingsPage.tsx	959	binding	settings
+UI	UI-0376 Clear All ✕	apps/beta-web/src/pages/TimelinePage.tsx	221	binding	timeline
+UI	UI-0377 ✕	apps/beta-web/src/pages/TimelinePage.tsx	232	binding	timeline
+UI	UI-0378 + Stack Another	apps/beta-web/src/pages/TimelinePage.tsx	238	binding	timeline
+UI	UI-0379 button: onClick	apps/beta-web/src/pages/TimelinePage.tsx	249	binding	timeline
+UI	UI-0380 Clear filters	apps/beta-web/src/pages/TimelinePage.tsx	273	binding	timeline
+UI	UI-0381 {`Link to ${event.title}`}	apps/beta-web/src/pages/TimelinePage.tsx	340	binding	timeline
+UI	UI-0382 Review proposal	apps/beta-web/src/pages/TimelinePage.tsx	362	binding	timeline
+UI	UI-0383 div: onClick	apps/beta-web/src/pages/TimelinePage.tsx	419	binding	timeline
+UI	UI-0384 "Close add event"	apps/beta-web/src/pages/TimelinePage.tsx	434	binding	timeline
+UI	UI-0385 form: onSubmit	apps/beta-web/src/pages/TimelinePage.tsx	439	binding	timeline
+UI	UI-0386 "Event title"	apps/beta-web/src/pages/TimelinePage.tsx	440	binding	timeline
+UI	UI-0387 "Event description"	apps/beta-web/src/pages/TimelinePage.tsx	448	binding	timeline
+UI	UI-0388 button: onClick	apps/beta-web/src/pages/TimelinePage.tsx	466	binding	timeline
+UI	UI-0389 "Manual reference"	apps/beta-web/src/pages/TimelinePage.tsx	482	binding	timeline
+UI	UI-0390 Cancel	apps/beta-web/src/pages/TimelinePage.tsx	490	binding	timeline
+UI	UI-0391 button: input control	apps/beta-web/src/pages/TimelinePage.tsx	498	binding	timeline
+UI	UI-0392 Clear filters	apps/beta-web/src/pages/TimelinePage.tsx	526	binding	timeline
+UI	UI-0393 div: onKeyDown	apps/beta-web/src/pages/TimelinePage.tsx	620	binding	timeline
+UI	UI-0394 button: onMouseDown, onClick	apps/beta-web/src/pages/TimelinePage.tsx	621	binding	timeline
+UI	UI-0395 "Timeline source filter"	apps/beta-web/src/pages/TimelinePage.tsx	638	binding	timeline
+UI	UI-0396 button: onClick	apps/beta-web/src/pages/TimelinePage.tsx	648	binding	timeline
+UI	UI-0397 EventCard: onSelect	apps/beta-web/src/pages/TimelinePage.tsx	736	binding	timeline
+UI	UI-0398 EventCard: onSelect	apps/beta-web/src/pages/TimelinePage.tsx	798	binding	timeline
+UI	UI-0399 EventCard: onSelect	apps/beta-web/src/pages/TimelinePage.tsx	834	binding	timeline
+UI	UI-0400 button: onClick	apps/beta-web/src/pages/TimelinePage.tsx	1092	binding	timeline
+UI	UI-0401 SourceFilter: onChange	apps/beta-web/src/pages/TimelinePage.tsx	1109	binding	timeline
+UI	UI-0402 Add Event	apps/beta-web/src/pages/TimelinePage.tsx	1111	binding	timeline
+UI	UI-0403 Clear event link	apps/beta-web/src/pages/TimelinePage.tsx	1135	binding	timeline
+UI	UI-0404 FilterChipsBar: onRemove, onClearAll, onAddChip	apps/beta-web/src/pages/TimelinePage.tsx	1142	binding	timeline
+UI	UI-0405 OperationalStateNotice: onRetry	apps/beta-web/src/pages/TimelinePage.tsx	1154	binding	timeline
+UI	UI-0406 SliceEmptyState: onClearFilters	apps/beta-web/src/pages/TimelinePage.tsx	1170	binding	timeline
+UI	UI-0407 EmptyState: onClear	apps/beta-web/src/pages/TimelinePage.tsx	1172	binding	timeline
+UI	UI-0408 TimelineList: onSelectEvent	apps/beta-web/src/pages/TimelinePage.tsx	1179	binding	timeline
+UI	UI-0409 AddEventModal: onClose, onSubmit	apps/beta-web/src/pages/TimelinePage.tsx	1195	binding	timeline
+UI	UI-0410 Truth Inbox	apps/beta-web/src/pages/TruthChangePacketPage.tsx	242	binding	truth
+UI	UI-0411 Check access again	apps/beta-web/src/pages/TruthChangePacketPage.tsx	246	binding	truth
+UI	UI-0412 Try again	apps/beta-web/src/pages/TruthChangePacketPage.tsx	248	binding	truth
+UI	UI-0413 Truth Inbox	apps/beta-web/src/pages/TruthChangePacketPage.tsx	270	binding	truth
+UI	UI-0414 Ask Socrates	apps/beta-web/src/pages/TruthChangePacketPage.tsx	306	binding	truth
+UI	UI-0415 button: onClick	apps/beta-web/src/pages/TruthChangePacketPage.tsx	310	binding	truth
+UI	UI-0416 button: input control	apps/beta-web/src/pages/TruthChangePacketPage.tsx	311	binding	truth
+UI	UI-0417 DecisionComposer: onNote, onUntil, onConfirm	apps/beta-web/src/pages/TruthChangePacketPage.tsx	321	binding	truth
+UI	UI-0418 Retry trace	apps/beta-web/src/pages/TruthChangePacketPage.tsx	349	binding	truth
+UI	UI-0419 DeliveryTracePanel: onReceipt	apps/beta-web/src/pages/TruthChangePacketPage.tsx	351	binding	truth
+UI	UI-0420 button: onClick	apps/beta-web/src/pages/TruthChangePacketPage.tsx	369	binding	truth
+UI	UI-0421 a: href	apps/beta-web/src/pages/TruthChangePacketPage.tsx	398	binding	truth
+UI	UI-0422 Link: to	apps/beta-web/src/pages/TruthChangePacketPage.tsx	401	binding	truth
+UI	UI-0423 {`${resolved.label}: ${item.label}`}	apps/beta-web/src/pages/TruthChangePacketPage.tsx	433	binding	truth
+UI	UI-0424 {`${resolved.label}: ${item.label}`}	apps/beta-web/src/pages/TruthChangePacketPage.tsx	433	binding	truth
+UI	UI-0425 a: href	apps/beta-web/src/pages/TruthChangePacketPage.tsx	450	binding	truth
+UI	UI-0426 Link: to	apps/beta-web/src/pages/TruthChangePacketPage.tsx	450	binding	truth
+UI	UI-0427 Link: to	apps/beta-web/src/pages/TruthChangePacketPage.tsx	455	binding	truth
+UI	UI-0428 ReviewConfirmation: onConfirm	apps/beta-web/src/pages/TruthChangePacketPage.tsx	474	binding	truth
+UI	UI-0429 "Clarification request"	apps/beta-web/src/pages/TruthChangePacketPage.tsx	483	binding	truth
+UI	UI-0430 Until	apps/beta-web/src/pages/TruthChangePacketPage.tsx	487	binding	truth
+UI	UI-0431 button: onClick	apps/beta-web/src/pages/TruthInboxPage.tsx	293	binding	truth
+UI	UI-0432 "Refresh review queue"	apps/beta-web/src/pages/TruthInboxPage.tsx	295	binding	truth
+UI	UI-0433 Filter	apps/beta-web/src/pages/TruthInboxPage.tsx	296	binding	truth
+UI	UI-0434 FilterSelect: onChange	apps/beta-web/src/pages/TruthInboxPage.tsx	302	binding	truth
+UI	UI-0435 FilterSelect: onChange	apps/beta-web/src/pages/TruthInboxPage.tsx	303	binding	truth
+UI	UI-0436 FilterSelect: onChange	apps/beta-web/src/pages/TruthInboxPage.tsx	304	binding	truth
+UI	UI-0437 FilterSelect: onChange	apps/beta-web/src/pages/TruthInboxPage.tsx	305	binding	truth
+UI	UI-0438 FilterSelect: onChange	apps/beta-web/src/pages/TruthInboxPage.tsx	306	binding	truth
+UI	UI-0439 Try again	apps/beta-web/src/pages/TruthInboxPage.tsx	312	binding	truth
+UI	UI-0440 Link: to	apps/beta-web/src/pages/TruthInboxPage.tsx	326	binding	truth
+UI	UI-0441 Link: to	apps/beta-web/src/pages/TruthInboxPage.tsx	329	binding	truth
+UI	UI-0442 {`Owner for ${item.title}`}	apps/beta-web/src/pages/TruthInboxPage.tsx	337	binding	truth
+UI	UI-0443 ActionButton: onClick	apps/beta-web/src/pages/TruthInboxPage.tsx	359	binding	truth
+UI	UI-0444 ActionButton: onClick	apps/beta-web/src/pages/TruthInboxPage.tsx	360	binding	truth
+UI	UI-0445 ActionButton: onClick	apps/beta-web/src/pages/TruthInboxPage.tsx	363	binding	truth
+UI	UI-0446 ActionComposer: onNote, onUntil, onSubmit	apps/beta-web/src/pages/TruthInboxPage.tsx	372	binding	truth
+UI	UI-0447 button: onClick	apps/beta-web/src/pages/TruthInboxPage.tsx	395	binding	truth
+UI	UI-0448 ↗	apps/beta-web/src/pages/TruthInboxPage.tsx	423	binding	truth
+UI	UI-0449 ↗	apps/beta-web/src/pages/TruthInboxPage.tsx	425	binding	truth
+UI	UI-0450 ↗	apps/beta-web/src/pages/TruthInboxPage.tsx	425	binding	truth
+UI	UI-0451 {label}	apps/beta-web/src/pages/TruthInboxPage.tsx	430	binding	truth
+UI	UI-0452 a: href	apps/beta-web/src/pages/TruthInboxPage.tsx	435	binding	truth
+UI	UI-0453 Link: to	apps/beta-web/src/pages/TruthInboxPage.tsx	435	binding	truth
+UI	UI-0454 button: input control	apps/beta-web/src/pages/TruthInboxPage.tsx	442	binding	truth
+UI	UI-0455 ReviewConfirmation: onConfirm	apps/beta-web/src/pages/TruthInboxPage.tsx	453	binding	truth
+UI	UI-0456 {mode === "clarification" ? "Clarification request" : "Dismissal reason"}	apps/beta-web/src/pages/TruthInboxPage.tsx	462	binding	truth
+UI	UI-0457 Until	apps/beta-web/src/pages/TruthInboxPage.tsx	467	binding	truth
+UI	UI-0458 {label}	apps/beta-web/src/pages/TruthReviewConfirmation.tsx	55	binding	truth
+UI	UI-0459 button: onClick	apps/beta-web/src/pages/TruthReviewConfirmation.tsx	82	binding	truth
+UI	UI-0460 Cancel	apps/beta-web/src/pages/TruthReviewConfirmation.tsx	88	binding	truth
+UI	UI-0461 button: onClick	apps/beta-web/src/pages/WatchtowerPage.tsx	95	binding	delivery
+UI	UI-0462 Create review item	apps/beta-web/src/pages/WatchtowerPage.tsx	121	binding	delivery
+UI	UI-0463 Promote to timeline	apps/beta-web/src/pages/WatchtowerPage.tsx	121	binding	delivery
+UI	UI-0464 Dismiss	apps/beta-web/src/pages/WatchtowerPage.tsx	121	binding	delivery
+UI	UI-0465 Open timeline	apps/beta-web/src/pages/WatchtowerPage.tsx	121	binding	delivery
+UI	UI-0466 button: onClick	apps/beta-web/src/pages/WorkspacesPage.tsx	143	binding	shell
+UI	UI-0467 motion.button: onClick, onPointerEnter, onFocus	apps/beta-web/src/pages/WorkspacesPage.tsx	173	binding	shell
+UI	UI-0468 Retry opening	apps/beta-web/src/pages/WorkspacesPage.tsx	222	binding	shell
+UI	UI-0469 Refresh list	apps/beta-web/src/pages/WorkspacesPage.tsx	227	binding	shell
+UI	UI-0470 form: onSubmit	apps/beta-web/src/pages/WorkspacesPage.tsx	234	binding	shell
+UI	UI-0471 "Enter a product or team name"	apps/beta-web/src/pages/WorkspacesPage.tsx	237	binding	shell
+UI	UI-0472 button: input control	apps/beta-web/src/pages/WorkspacesPage.tsx	246	binding	shell
+route	/	apps/beta-web/src/App.tsx	105	declared	shell
+route	/login	apps/beta-web/src/App.tsx	106	declared	identity
+route	/onboarding	apps/beta-web/src/App.tsx	109	declared	shell
+route	/workspaces	apps/beta-web/src/App.tsx	110	declared	shell
+route	/workspaces/	apps/beta-web/src/App.tsx	111	declared	shell
+route	/client-workspace	apps/beta-web/src/App.tsx	115	declared	identity
+route	/onboarding	apps/beta-web/src/App.tsx	119	declared	shell
+route	/onboarding/	apps/beta-web/src/App.tsx	120	declared	shell
+route	/dashboard	apps/beta-web/src/App.tsx	124	declared	dashboard
+route	/dashboard/	apps/beta-web/src/App.tsx	125	declared	dashboard
+route	/chat/*	apps/beta-web/src/App.tsx	127	declared	chat
+route	/memory	apps/beta-web/src/App.tsx	129	declared	memory
+route	/memory/	apps/beta-web/src/App.tsx	130	declared	memory
+route	/projects/:projectId/docs/:docId/view	apps/beta-web/src/App.tsx	131	declared	shell
+route	/memory/docs/:docId/view	apps/beta-web/src/App.tsx	132	declared	memory
+route	/memory/docs/:docId/view/	apps/beta-web/src/App.tsx	133	declared	memory
+route	/memory/context/:contextId	apps/beta-web/src/App.tsx	134	declared	memory
+route	/memory/context/:contextId/	apps/beta-web/src/App.tsx	135	declared	memory
+route	/settings	apps/beta-web/src/App.tsx	137	declared	settings
+route	/settings/	apps/beta-web/src/App.tsx	138	declared	settings
+route	/truth-inbox	apps/beta-web/src/App.tsx	139	declared	truth
+route	/truth-inbox/	apps/beta-web/src/App.tsx	140	declared	truth
+route	/truth-inbox/:itemId	apps/beta-web/src/App.tsx	141	declared	truth
+route	/truth-inbox/:itemId/	apps/beta-web/src/App.tsx	142	declared	truth
+route	/delivery	apps/beta-web/src/App.tsx	143	declared	delivery
+route	/delivery/	apps/beta-web/src/App.tsx	144	declared	delivery
+route	/socrates	apps/beta-web/src/App.tsx	147	declared	chat
+route	/socrates/	apps/beta-web/src/App.tsx	148	declared	chat
+route	/timeline	apps/beta-web/src/App.tsx	149	declared	timeline
+route	/timeline/	apps/beta-web/src/App.tsx	150	declared	timeline
+route	/watchtower	apps/beta-web/src/App.tsx	151	declared	delivery
+route	/watchtower/	apps/beta-web/src/App.tsx	152	declared	delivery
+route	/suggestions	apps/beta-web/src/App.tsx	153	declared	chat
+route	/suggestions/	apps/beta-web/src/App.tsx	154	declared	chat
+route	/github	apps/beta-web/src/App.tsx	155	declared	connectors
+route	/github/	apps/beta-web/src/App.tsx	156	declared	connectors
+route	/profile	apps/beta-web/src/App.tsx	157	declared	shell
+route	/profile/	apps/beta-web/src/App.tsx	158	declared	shell
+route	/connectors	apps/beta-web/src/App.tsx	159	declared	connectors
+route	/connectors/	apps/beta-web/src/App.tsx	160	declared	connectors
+route	/integrations	apps/beta-web/src/App.tsx	161	declared	connectors
+route	/integrations/	apps/beta-web/src/App.tsx	162	declared	connectors
+route	/artifacts	apps/beta-web/src/App.tsx	163	declared	shell
+route	/artifacts/	apps/beta-web/src/App.tsx	164	declared	shell
+route	/projects	apps/beta-web/src/App.tsx	169	declared	shell
+route	/projects/:id	apps/beta-web/src/App.tsx	170	declared	shell
+route	/projects/:id/memory	apps/beta-web/src/App.tsx	171	declared	memory
+route	/projects/:id/connectors	apps/beta-web/src/App.tsx	172	declared	connectors
+route	/projects/:id/*	apps/beta-web/src/App.tsx	173	declared	shell
+route	/requests	apps/beta-web/src/App.tsx	174	declared	shell
+route	*	apps/beta-web/src/App.tsx	175	declared	shell
+HTTP	GET /v1/auth/csrf	src/modules/auth/routes.ts	80	server declaration	identity
+HTTP	POST /v1/auth/bootstrap	src/modules/auth/routes.ts	86	server declaration	identity
+HTTP	POST /v1/auth/signup	src/modules/auth/routes.ts	117	server declaration	identity
+HTTP	POST /v1/auth/login	src/modules/auth/routes.ts	142	server declaration	identity
+HTTP	POST /v1/auth/invitations/redeem	src/modules/auth/routes.ts	194	server declaration	identity
+HTTP	POST /v1/auth/join-workspace	src/modules/auth/routes.ts	202	server declaration	identity
+HTTP	POST /v1/auth/email-verification/request	src/modules/auth/routes.ts	208	server declaration	identity
+HTTP	POST /v1/auth/email-verification/confirm	src/modules/auth/routes.ts	214	server declaration	identity
+HTTP	POST /v1/auth/password/change	src/modules/auth/routes.ts	220	server declaration	identity
+HTTP	POST /v1/auth/refresh	src/modules/auth/routes.ts	227	server declaration	identity
+HTTP	POST /v1/auth/logout	src/modules/auth/routes.ts	248	server declaration	identity
+HTTP	GET /v1/auth/me	src/modules/auth/routes.ts	266	server declaration	identity
+HTTP	GET /v1/desktop/manifest	src/desktop/shared-routes.ts	12	server declaration	sharing
+HTTP	GET /v1/desktop/session/bootstrap	src/desktop/shared-routes.ts	19	server declaration	sharing
+HTTP	POST /v1/projects	src/modules/projects/routes.ts	91	local allowlist	shell
+HTTP	GET /v1/projects	src/modules/projects/routes.ts	106	local allowlist	shell
+HTTP	GET /v1/projects/:projectId	src/modules/projects/routes.ts	117	local allowlist	shell
+HTTP	GET /v1/projects/:projectId/settings	src/modules/projects/routes.ts	129	local allowlist	settings
+HTTP	GET /v1/projects/:projectId/settings/bundle	src/modules/projects/routes.ts	141	local allowlist	settings
+HTTP	PATCH /v1/projects/:projectId/settings	src/modules/projects/routes.ts	153	local allowlist	settings
+HTTP	GET /v1/projects/:projectId/members	src/modules/projects/routes.ts	167	local allowlist	identity
+HTTP	POST /v1/projects/:projectId/join-codes	src/modules/projects/routes.ts	179	server declaration	shell
+HTTP	GET /v1/projects/:projectId/join-codes	src/modules/projects/routes.ts	199	server declaration	shell
+HTTP	POST /v1/projects/:projectId/join-codes/:codeId/revoke	src/modules/projects/routes.ts	211	server declaration	shell
+HTTP	GET /v1/projects/:projectId/truth-approvers	src/modules/projects/routes.ts	224	local allowlist	truth
+HTTP	GET /v1/projects/:projectId/audit-events	src/modules/projects/routes.ts	236	local allowlist	timeline
+HTTP	POST /v1/projects/:projectId/members	src/modules/projects/routes.ts	269	server declaration	identity
+HTTP	POST /v1/projects/:projectId/truth-approvers	src/modules/projects/routes.ts	286	local allowlist	truth
+HTTP	DELETE /v1/projects/:projectId/truth-approvers/:memberId	src/modules/projects/routes.ts	301	local allowlist	identity
+HTTP	PATCH /v1/projects/:projectId/members/:memberId	src/modules/projects/routes.ts	315	server declaration	identity
+HTTP	GET /v1/projects/:projectId/responsibilities	src/modules/projects/responsibilities.routes.ts	12	local allowlist	shell
+HTTP	POST /v1/projects/:projectId/responsibilities	src/modules/projects/responsibilities.routes.ts	26	local allowlist	shell
+HTTP	GET /v1/projects/:projectId/responsibilities/:responsibilityId	src/modules/projects/responsibilities.routes.ts	40	local allowlist	shell
+HTTP	PATCH /v1/projects/:projectId/responsibilities/:responsibilityId	src/modules/projects/responsibilities.routes.ts	53	local allowlist	shell
+HTTP	DELETE /v1/projects/:projectId/responsibilities/:responsibilityId	src/modules/projects/responsibilities.routes.ts	68	local allowlist	shell
+HTTP	POST /v1/projects/:projectId/context	src/modules/projects/context.routes.ts	41	local allowlist	memory
+HTTP	GET /v1/projects/:projectId/context	src/modules/projects/context.routes.ts	69	local allowlist	memory
+HTTP	GET /v1/projects/:projectId/context/:contextId	src/modules/projects/context.routes.ts	83	local allowlist	memory
+HTTP	GET /v1/projects/:projectId/context/:contextId/attachments/:attachmentId/signed-url	src/modules/projects/context.routes.ts	96	local allowlist	memory
+HTTP	GET /v1/projects/:projectId/context/:contextId/attachments/:attachmentId/content	src/modules/projects/context.routes.ts	111	local allowlist	memory
+HTTP	PATCH /v1/projects/:projectId/context/:contextId	src/modules/projects/context.routes.ts	135	local allowlist	memory
+HTTP	DELETE /v1/projects/:projectId/context/:contextId	src/modules/projects/context.routes.ts	150	local allowlist	memory
+HTTP	POST /v1/projects/:projectId/context/:contextId/reindex	src/modules/projects/context.routes.ts	163	local allowlist	memory
+HTTP	POST /v1/projects/:projectId/diagrams/generate	src/modules/diagrams/routes.ts	15	local allowlist	memory
+HTTP	POST /v1/projects/:projectId/diagrams	src/modules/diagrams/routes.ts	29	local allowlist	memory
+HTTP	GET /v1/projects/:projectId/diagrams	src/modules/diagrams/routes.ts	43	local allowlist	memory
+HTTP	GET /v1/projects/:projectId/diagrams/:diagramId	src/modules/diagrams/routes.ts	57	local allowlist	memory
+HTTP	PATCH /v1/projects/:projectId/diagrams/:diagramId	src/modules/diagrams/routes.ts	70	local allowlist	memory
+HTTP	DELETE /v1/projects/:projectId/diagrams/:diagramId	src/modules/diagrams/routes.ts	85	local allowlist	memory
+HTTP	POST /v1/projects/:projectId/live-doc/sections/:sectionKey/diagrams/:diagramId/embed	src/modules/diagrams/routes.ts	98	local allowlist	truth
+HTTP	DELETE /v1/projects/:projectId/live-doc/sections/:sectionKey/diagrams/:diagramId	src/modules/diagrams/routes.ts	114	local allowlist	truth
+HTTP	POST /v1/projects/:projectId/coding-requirements/generate	src/modules/coding-requirements/routes.ts	12	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/coding-requirements/:codingRequirementsId/accept	src/modules/coding-requirements/routes.ts	27	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/coding-requirements/current	src/modules/coding-requirements/routes.ts	40	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/coding-requirements/history	src/modules/coding-requirements/routes.ts	52	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/coding-requirements/flowchart	src/modules/coding-requirements/routes.ts	66	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/documents/generation-templates	src/modules/documents/routes.ts	44	local allowlist	memory
+HTTP	POST /v1/projects/:projectId/documents/generate	src/modules/documents/routes.ts	60	local allowlist	memory
+HTTP	POST /v1/projects/:projectId/documents/upload	src/modules/documents/routes.ts	78	local allowlist	memory
+HTTP	GET /v1/projects/:projectId/documents	src/modules/documents/routes.ts	169	local allowlist	memory
+HTTP	GET /v1/projects/:projectId/documents/uploads/:operationId	src/modules/documents/routes.ts	183	local allowlist	memory
+HTTP	GET /v1/projects/:projectId/documents/:documentId	src/modules/documents/routes.ts	197	local allowlist	memory
+HTTP	DELETE /v1/projects/:projectId/documents/:documentId	src/modules/documents/routes.ts	210	local allowlist	memory
+HTTP	GET /v1/projects/:projectId/documents/:documentId/view	src/modules/documents/routes.ts	223	local allowlist	memory
+HTTP	GET /v1/projects/:projectId/documents/:documentId/file	src/modules/documents/routes.ts	238	local allowlist	memory
+HTTP	GET /v1/projects/:projectId/documents/:documentId/anchors/:anchorId	src/modules/documents/routes.ts	291	local allowlist	memory
+HTTP	GET /v1/projects/:projectId/documents/:documentId/search	src/modules/documents/routes.ts	307	local allowlist	memory
+HTTP	GET /v1/projects/:projectId/documents/:documentId/anchors/:anchorId/provenance	src/modules/documents/routes.ts	322	local allowlist	memory
+HTTP	POST /v1/projects/:projectId/documents/:documentId/reprocess	src/modules/documents/routes.ts	338	local allowlist	memory
+HTTP	GET /v1/oauth/slack/callback	src/modules/communications/communications.routes.ts	36	server declaration	connectors
+HTTP	GET /v1/oauth/google/callback	src/modules/communications/communications.routes.ts	46	server declaration	connectors
+HTTP	GET /v1/oauth/microsoft/callback	src/modules/communications/communications.routes.ts	59	server declaration	connectors
+HTTP	GET /v1/oauth/clickup/callback	src/modules/communications/communications.routes.ts	69	server declaration	connectors
+HTTP	GET /v1/oauth/zoho/callback	src/modules/communications/communications.routes.ts	75	server declaration	connectors
+HTTP	GET /v1/oauth/notion/callback	src/modules/communications/communications.routes.ts	85	server declaration	connectors
+HTTP	POST /v1/webhooks/slack	src/modules/communications/communications.routes.ts	91	server declaration	connectors
+HTTP	POST /v1/webhooks/outlook	src/modules/communications/communications.routes.ts	104	server declaration	connectors
+HTTP	POST /v1/webhooks/teams	src/modules/communications/communications.routes.ts	118	server declaration	connectors
+HTTP	GET /v1/webhooks/whatsapp-business	src/modules/communications/communications.routes.ts	132	local allowlist	connectors
+HTTP	POST /v1/webhooks/whatsapp-business	src/modules/communications/communications.routes.ts	146	server declaration	connectors
+HTTP	POST /v1/webhooks/fireflies	src/modules/communications/communications.routes.ts	159	server declaration	connectors
+HTTP	POST /v1/webhooks/clickup	src/modules/communications/communications.routes.ts	172	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/connectors	src/modules/communications/communications.routes.ts	185	local allowlist	connectors
+HTTP	GET /v1/projects/:projectId/connectors/readiness	src/modules/communications/communications.routes.ts	199	local allowlist	connectors
+HTTP	GET /v1/projects/:projectId/connectors/:connectorId	src/modules/communications/communications.routes.ts	211	local allowlist	connectors
+HTTP	PATCH /v1/projects/:projectId/connectors/:connectorId	src/modules/communications/communications.routes.ts	224	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/connectors/:connectorId/channels	src/modules/communications/communications.routes.ts	240	local allowlist	connectors
+HTTP	GET /v1/projects/:projectId/connectors/:connectorId/resources	src/modules/communications/communications.routes.ts	253	local allowlist	connectors
+HTTP	POST /v1/projects/:projectId/connectors/:provider/connect	src/modules/communications/communications.routes.ts	268	server declaration	connectors
+HTTP	POST /v1/projects/:projectId/connectors/:connectorId/sync	src/modules/communications/communications.routes.ts	284	server declaration	connectors
+HTTP	POST /v1/projects/:projectId/connectors/:connectorId/revoke	src/modules/communications/communications.routes.ts	301	server declaration	connectors
+HTTP	POST /v1/projects/:projectId/connectors/:connectorId/webhooks/register	src/modules/communications/communications.routes.ts	315	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/connectors/:connectorId/sync-runs	src/modules/communications/communications.routes.ts	329	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/job-runs	src/modules/communications/communications.routes.ts	344	local allowlist	connectors
+HTTP	POST /v1/projects/:projectId/communications/import	src/modules/communications/communications.routes.ts	359	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/message-insights	src/modules/communications/communications.routes.ts	380	local allowlist	connectors
+HTTP	GET /v1/projects/:projectId/message-insights/:insightId	src/modules/communications/communications.routes.ts	394	local allowlist	connectors
+HTTP	POST /v1/projects/:projectId/message-insights/:insightId/ignore	src/modules/communications/communications.routes.ts	407	server declaration	connectors
+HTTP	POST /v1/projects/:projectId/message-insights/:insightId/create-proposal	src/modules/communications/communications.routes.ts	421	server declaration	connectors
+HTTP	POST /v1/projects/:projectId/messages/:messageId/classify	src/modules/communications/communications.routes.ts	436	server declaration	connectors
+HTTP	POST /v1/projects/:projectId/threads/:threadId/classify	src/modules/communications/communications.routes.ts	451	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/communication-review	src/modules/communications/communications.routes.ts	466	local allowlist	connectors
+HTTP	GET /v1/projects/:projectId/communications/timeline	src/modules/communications/communications.routes.ts	478	local allowlist	connectors
+HTTP	GET /v1/projects/:projectId/threads	src/modules/communications/communications.routes.ts	492	local allowlist	connectors
+HTTP	GET /v1/projects/:projectId/threads/:threadId	src/modules/communications/communications.routes.ts	506	local allowlist	connectors
+HTTP	GET /v1/projects/:projectId/messages/:messageId	src/modules/communications/communications.routes.ts	519	local allowlist	connectors
+HTTP	POST /v1/projects/:projectId/brain/rebuild	src/modules/brain/routes.ts	13	local allowlist	shell
+HTTP	GET /v1/projects/:projectId/brain/current	src/modules/brain/routes.ts	28	local allowlist	shell
+HTTP	GET /v1/projects/:projectId/brain/versions	src/modules/brain/routes.ts	40	local allowlist	shell
+HTTP	GET /v1/projects/:projectId/brain/graph/current	src/modules/brain/routes.ts	55	local allowlist	truth
+HTTP	GET /v1/projects/:projectId/change-proposals	src/modules/changes/routes.ts	12	local allowlist	truth
+HTTP	POST /v1/projects/:projectId/change-proposals	src/modules/changes/routes.ts	25	local allowlist	truth
+HTTP	GET /v1/projects/:projectId/change-proposals/:proposalId	src/modules/changes/routes.ts	40	local allowlist	truth
+HTTP	POST /v1/projects/:projectId/change-proposals/:proposalId/accept	src/modules/changes/routes.ts	54	local allowlist	truth
+HTTP	POST /v1/projects/:projectId/change-proposals/:proposalId/reject	src/modules/changes/routes.ts	70	local allowlist	truth
+HTTP	GET /v1/projects/:projectId/socrates/sessions	src/modules/socrates/routes.ts	61	local allowlist	chat
+HTTP	POST /v1/projects/:projectId/socrates/sessions/:sessionId/messages/:assistantMessageId/feedback	src/modules/socrates/routes.ts	78	local allowlist	chat
+HTTP	POST /v1/projects/:projectId/socrates/sessions	src/modules/socrates/routes.ts	93	local allowlist	chat
+HTTP	DELETE /v1/projects/:projectId/socrates/sessions/:sessionId	src/modules/socrates/routes.ts	108	local allowlist	chat
+HTTP	POST /v1/projects/:projectId/socrates/beta/ask	src/modules/socrates/routes.ts	121	local allowlist	chat
+HTTP	POST /v1/projects/:projectId/socrates/v1/ask	src/modules/socrates/routes.ts	137	local allowlist	chat
+HTTP	GET /v1/projects/:projectId/socrates/v1/prewarm	src/modules/socrates/routes.ts	161	local allowlist	chat
+HTTP	POST /v1/projects/:projectId/socrates/messages/stream/v1	src/modules/socrates/routes.ts	176	local allowlist	chat
+HTTP	POST /v1/projects/:projectId/socrates/sessions/:sessionId/messages/stream/v1	src/modules/socrates/routes.ts	204	local allowlist	chat
+HTTP	GET /v1/projects/:projectId/socrates/sessions/:sessionId/messages/:assistantMessageId/stream	src/modules/socrates/routes.ts	232	local allowlist	chat
+HTTP	POST /v1/projects/:projectId/socrates/sessions/:sessionId/messages/:assistantMessageId/cancel	src/modules/socrates/routes.ts	251	local allowlist	chat
+HTTP	PATCH /v1/projects/:projectId/socrates/sessions/:sessionId/context	src/modules/socrates/routes.ts	266	local allowlist	chat
+HTTP	GET /v1/projects/:projectId/socrates/sessions/:sessionId/suggestions	src/modules/socrates/routes.ts	282	local allowlist	chat
+HTTP	POST /v1/projects/:projectId/socrates/sessions/:sessionId/messages/stream	src/modules/socrates/routes.ts	298	local allowlist	chat
+HTTP	GET /v1/projects/:projectId/socrates/sessions/:sessionId/messages	src/modules/socrates/routes.ts	321	local allowlist	chat
+HTTP	POST /v1/projects/:projectId/editor-connectors/vscode/pairings	src/modules/editor-connectors/routes.ts	12	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/editor-connectors/vscode/status	src/modules/editor-connectors/routes.ts	27	server declaration	connectors
+HTTP	POST /v1/projects/:projectId/editor-connectors/vscode/revoke	src/modules/editor-connectors/routes.ts	39	server declaration	connectors
+HTTP	POST /v1/editor-connectors/vscode/exchange	src/modules/editor-connectors/routes.ts	52	server declaration	connectors
+HTTP	POST /v1/editor-connectors/vscode/socrates/ask	src/modules/editor-connectors/routes.ts	62	server declaration	connectors
+HTTP	POST /v1/editor-connectors/vscode/revoke	src/modules/editor-connectors/routes.ts	77	server declaration	connectors
+HTTP	POST /v1/me/web-vitals	src/modules/me/me.routes.ts	16	local allowlist	identity
+HTTP	GET /v1/me/profile	src/modules/me/me.routes.ts	41	local allowlist	identity
+HTTP	PATCH /v1/me/profile	src/modules/me/me.routes.ts	49	local allowlist	identity
+HTTP	POST /v1/me/avatar	src/modules/me/me.routes.ts	58	local allowlist	identity
+HTTP	GET /v1/me/notification-preferences	src/modules/me/me.routes.ts	66	local allowlist	identity
+HTTP	PATCH /v1/me/notification-preferences	src/modules/me/me.routes.ts	74	local allowlist	identity
+HTTP	GET /v1/me/appearance-preference	src/modules/me/me.routes.ts	83	local allowlist	identity
+HTTP	PATCH /v1/me/appearance-preference	src/modules/me/me.routes.ts	91	local allowlist	identity
+HTTP	GET /v1/me/linked-accounts	src/modules/me/me.routes.ts	100	local allowlist	identity
+HTTP	GET /v1/me/sessions	src/modules/me/me.routes.ts	108	local allowlist	identity
+HTTP	DELETE /v1/me/sessions/:sessionId	src/modules/me/me.routes.ts	119	local allowlist	identity
+HTTP	POST /v1/me/sessions/revoke-all	src/modules/me/me.routes.ts	130	server declaration	identity
+HTTP	GET /v1/me/workspaces	src/modules/me/me.routes.ts	142	local allowlist	identity
+HTTP	POST /v1/me/workspaces/switch	src/modules/me/me.routes.ts	150	server declaration	identity
+HTTP	POST /v1/projects/:projectId/socrates/sessions/:sessionId/actions	src/modules/socrates/actions.routes.ts	12	local allowlist	chat
+HTTP	GET /v1/projects/:projectId/socrates/actions	src/modules/socrates/actions.routes.ts	27	local allowlist	chat
+HTTP	GET /v1/projects/:projectId/socrates/actions/:actionId	src/modules/socrates/actions.routes.ts	41	local allowlist	chat
+HTTP	POST /v1/projects/:projectId/socrates/actions/:actionId/apply	src/modules/socrates/actions.routes.ts	54	local allowlist	chat
+HTTP	POST /v1/projects/:projectId/socrates/actions/:actionId/reject	src/modules/socrates/actions.routes.ts	67	local allowlist	chat
+HTTP	GET /v1/projects/:projectId/mission-control	src/modules/dashboard/routes.ts	18	local allowlist	dashboard
+HTTP	GET /v1/projects/:projectId/dashboard/mission-control	src/modules/dashboard/routes.ts	32	local allowlist	dashboard
+HTTP	GET /v1/projects/:projectId/activity	src/modules/dashboard/routes.ts	46	local allowlist	dashboard
+HTTP	GET /v1/projects/:projectId/recent-changes	src/modules/dashboard/routes.ts	60	local allowlist	truth
+HTTP	GET /v1/projects/:projectId/socrates/recent-queries	src/modules/dashboard/routes.ts	74	local allowlist	chat
+HTTP	GET /v1/projects/:projectId/calendar-events	src/modules/dashboard/routes.ts	88	server declaration	connectors
+HTTP	POST /v1/projects/:projectId/calendar-events	src/modules/dashboard/routes.ts	102	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/github/preview	src/modules/dashboard/routes.ts	116	server declaration	connectors
+HTTP	GET /v1/dashboard/general	src/modules/dashboard/routes.ts	128	local allowlist	dashboard
+HTTP	GET /v1/projects/:projectId/dashboard	src/modules/dashboard/routes.ts	142	local allowlist	dashboard
+HTTP	GET /v1/projects/:projectId/dashboard/readiness	src/modules/dashboard/routes.ts	159	local allowlist	dashboard
+HTTP	GET /v1/projects/:projectId/dashboard/mock-real	src/modules/dashboard/routes.ts	172	local allowlist	dashboard
+HTTP	GET /v1/projects/:projectId/dashboard/seams	src/modules/dashboard/routes.ts	185	local allowlist	dashboard
+HTTP	GET /v1/projects/:projectId/dashboard/conflicts	src/modules/dashboard/routes.ts	198	local allowlist	dashboard
+HTTP	GET /v1/projects/:projectId/dashboard/files/:filePath/safe-to-touch	src/modules/dashboard/routes.ts	211	local allowlist	dashboard
+HTTP	POST /v1/projects/:projectId/dashboard/context-snapshot	src/modules/dashboard/routes.ts	224	local allowlist	dashboard
+HTTP	GET /v1/projects/:projectId/dashboard/rationale-trace	src/modules/dashboard/routes.ts	238	local allowlist	dashboard
+HTTP	GET /v1/projects/:projectId/dashboard/branch-deploy-truth	src/modules/dashboard/routes.ts	251	local allowlist	truth
+HTTP	GET /v1/projects/:projectId/dashboard/agent-activity	src/modules/dashboard/routes.ts	264	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/team-summary	src/modules/dashboard/routes.ts	277	local allowlist	dashboard
+HTTP	POST /v1/projects/:projectId/dashboard/refresh	src/modules/dashboard/routes.ts	289	local allowlist	dashboard
+HTTP	GET /v1/projects/:projectId/timeline	src/modules/beta-timeline/beta-timeline.routes.ts	12	local allowlist	timeline
+HTTP	POST /v1/projects/:projectId/timeline/events	src/modules/beta-timeline/beta-timeline.routes.ts	27	local allowlist	timeline
+HTTP	GET /v1/projects/:projectId/timeline/events/:eventId	src/modules/beta-timeline/beta-timeline.routes.ts	42	local allowlist	timeline
+HTTP	GET /v1/calendar	src/modules/project-ops/routes.ts	68	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/meetings	src/modules/project-ops/routes.ts	87	local allowlist	shell
+HTTP	POST /v1/projects/:projectId/meetings	src/modules/project-ops/routes.ts	101	local allowlist	shell
+HTTP	GET /v1/projects/:projectId/meetings/:meetingId	src/modules/project-ops/routes.ts	115	local allowlist	shell
+HTTP	PATCH /v1/projects/:projectId/meetings/:meetingId	src/modules/project-ops/routes.ts	128	local allowlist	shell
+HTTP	DELETE /v1/projects/:projectId/meetings/:meetingId	src/modules/project-ops/routes.ts	143	local allowlist	shell
+HTTP	GET /v1/projects/:projectId/deadlines	src/modules/project-ops/routes.ts	156	local allowlist	shell
+HTTP	POST /v1/projects/:projectId/deadlines	src/modules/project-ops/routes.ts	170	local allowlist	shell
+HTTP	GET /v1/projects/:projectId/deadlines/:deadlineId	src/modules/project-ops/routes.ts	184	local allowlist	shell
+HTTP	PATCH /v1/projects/:projectId/deadlines/:deadlineId	src/modules/project-ops/routes.ts	197	local allowlist	shell
+HTTP	DELETE /v1/projects/:projectId/deadlines/:deadlineId	src/modules/project-ops/routes.ts	212	local allowlist	shell
+HTTP	GET /v1/projects/:projectId/financials	src/modules/project-ops/routes.ts	225	local allowlist	shell
+HTTP	PUT /v1/projects/:projectId/financials	src/modules/project-ops/routes.ts	238	local allowlist	shell
+HTTP	GET /v1/projects/:projectId/subscriptions	src/modules/project-ops/routes.ts	253	local allowlist	dashboard
+HTTP	POST /v1/projects/:projectId/subscriptions	src/modules/project-ops/routes.ts	266	local allowlist	dashboard
+HTTP	GET /v1/projects/:projectId/subscriptions/renewals	src/modules/project-ops/routes.ts	283	local allowlist	dashboard
+HTTP	GET /v1/projects/:projectId/subscriptions/:subscriptionId	src/modules/project-ops/routes.ts	298	local allowlist	dashboard
+HTTP	PATCH /v1/projects/:projectId/subscriptions/:subscriptionId	src/modules/project-ops/routes.ts	312	local allowlist	dashboard
+HTTP	DELETE /v1/projects/:projectId/subscriptions/:subscriptionId	src/modules/project-ops/routes.ts	328	local allowlist	dashboard
+HTTP	GET /v1/projects/:projectId/meeting-series	src/modules/project-ops/routes.ts	344	local allowlist	shell
+HTTP	POST /v1/projects/:projectId/meeting-series	src/modules/project-ops/routes.ts	357	local allowlist	shell
+HTTP	GET /v1/projects/:projectId/meeting-series/:seriesId	src/modules/project-ops/routes.ts	372	local allowlist	shell
+HTTP	PATCH /v1/projects/:projectId/meeting-series/:seriesId	src/modules/project-ops/routes.ts	386	local allowlist	shell
+HTTP	DELETE /v1/projects/:projectId/meeting-series/:seriesId	src/modules/project-ops/routes.ts	402	local allowlist	shell
+HTTP	GET /v1/projects/:projectId/calendar-connections	src/modules/project-ops/routes.ts	418	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/calendar-connections/:connectionId	src/modules/project-ops/routes.ts	431	server declaration	connectors
+HTTP	POST /v1/projects/:projectId/calendar-connections/:provider/connect	src/modules/project-ops/routes.ts	445	server declaration	connectors
+HTTP	POST /v1/projects/:projectId/calendar-connections/:connectionId/sync	src/modules/project-ops/routes.ts	459	server declaration	connectors
+HTTP	POST /v1/projects/:projectId/calendar-connections/:connectionId/revoke	src/modules/project-ops/routes.ts	473	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/calendar-connections/:connectionId/sync-runs	src/modules/project-ops/routes.ts	487	server declaration	connectors
+HTTP	POST /v1/projects/:projectId/connectors/google-calendar/connect	src/modules/project-ops/routes.ts	504	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/connectors/google-calendar/status	src/modules/project-ops/routes.ts	521	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/connectors/google-calendar/calendars	src/modules/project-ops/routes.ts	534	server declaration	connectors
+HTTP	PATCH /v1/projects/:projectId/connectors/google-calendar/calendars	src/modules/project-ops/routes.ts	547	server declaration	connectors
+HTTP	POST /v1/projects/:projectId/connectors/google-calendar/sync	src/modules/project-ops/routes.ts	562	server declaration	connectors
+HTTP	POST /v1/projects/:projectId/connectors/google-calendar/disconnect	src/modules/project-ops/routes.ts	575	server declaration	connectors
+HTTP	POST /v1/webhooks/google/calendar	src/modules/project-ops/routes.ts	588	server declaration	connectors
+HTTP	GET /v1/oauth/google-calendar/callback	src/modules/project-ops/routes.ts	601	server declaration	connectors
+HTTP	GET /v1/oauth/google/calendar/callback	src/modules/project-ops/routes.ts	624	server declaration	connectors
+HTTP	GET /v1/oauth/outlook-calendar/callback	src/modules/project-ops/routes.ts	647	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/cost-entries	src/modules/project-ops/routes.ts	671	local allowlist	shell
+HTTP	POST /v1/projects/:projectId/cost-entries	src/modules/project-ops/routes.ts	686	local allowlist	shell
+HTTP	GET /v1/projects/:projectId/cost-entries/:entryId	src/modules/project-ops/routes.ts	701	local allowlist	shell
+HTTP	PATCH /v1/projects/:projectId/cost-entries/:entryId	src/modules/project-ops/routes.ts	715	local allowlist	shell
+HTTP	DELETE /v1/projects/:projectId/cost-entries/:entryId	src/modules/project-ops/routes.ts	731	local allowlist	shell
+HTTP	GET /v1/projects/:projectId/financials/breakdown	src/modules/project-ops/routes.ts	747	local allowlist	shell
+HTTP	GET /v1/projects/:projectId/ops-summary	src/modules/project-ops/routes.ts	762	local allowlist	shell
+HTTP	POST /v1/projects/:projectId/connectors/google-drive/connect	src/modules/google-drive/routes.ts	30	server declaration	connectors
+HTTP	GET /v1/oauth/google/drive/callback	src/modules/google-drive/routes.ts	49	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/connectors/google-drive/status	src/modules/google-drive/routes.ts	78	server declaration	connectors
+HTTP	POST /v1/projects/:projectId/connectors/google-drive/disconnect	src/modules/google-drive/routes.ts	91	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/connectors/google-drive/files	src/modules/google-drive/routes.ts	104	server declaration	connectors
+HTTP	PATCH /v1/projects/:projectId/connectors/google-drive/sync-roots	src/modules/google-drive/routes.ts	119	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/connectors/google-drive/sync-roots/candidates	src/modules/google-drive/routes.ts	134	server declaration	connectors
+HTTP	POST /v1/projects/:projectId/connectors/google-drive/sync	src/modules/google-drive/routes.ts	149	server declaration	connectors
+HTTP	POST /v1/webhooks/google/drive	src/modules/google-drive/routes.ts	164	server declaration	connectors
+HTTP	POST /v1/projects/:projectId/agent-context-packs	src/modules/agent-context/routes.ts	24	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-context-packs	src/modules/agent-context/routes.ts	39	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-context-packs/:packId/quality-reports	src/modules/agent-context/routes.ts	53	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-context-packs/:packId/quality-reports/refresh	src/modules/agent-context/routes.ts	69	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-context-packs/:packId/quality-reports/latest	src/modules/agent-context/routes.ts	84	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-context-packs/:packId/quality-reports	src/modules/agent-context/routes.ts	97	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-context-packs/:packId	src/modules/agent-context/routes.ts	112	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-context-packs/:packId/export-formats	src/modules/agent-context/routes.ts	125	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-context-packs/:packId/exports/preview	src/modules/agent-context/routes.ts	138	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-context-packs/:packId/exports	src/modules/agent-context/routes.ts	153	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-context-packs/:packId/refresh	src/modules/agent-context/routes.ts	168	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-context-packs/:packId/archive	src/modules/agent-context/routes.ts	181	local allowlist	agents
+HTTP	DELETE /v1/projects/:projectId/agent-context-packs/:packId	src/modules/agent-context/routes.ts	194	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-runs	src/modules/agent-context/routes.ts	207	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-runs	src/modules/agent-context/routes.ts	222	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-runs/:runId	src/modules/agent-context/routes.ts	236	local allowlist	agents
+HTTP	PATCH /v1/projects/:projectId/agent-runs/:runId	src/modules/agent-context/routes.ts	249	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-runs/:runId/status	src/modules/agent-context/routes.ts	264	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-runs/:runId/review	src/modules/agent-context/routes.ts	279	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-runs/:runId/archive	src/modules/agent-context/routes.ts	294	local allowlist	agents
+HTTP	DELETE /v1/projects/:projectId/agent-runs/:runId	src/modules/agent-context/routes.ts	307	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-runs/:runId/quality-reviews	src/modules/agent-context/routes.ts	320	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-runs/:runId/quality-reviews/refresh	src/modules/agent-context/routes.ts	336	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-runs/:runId/quality-reviews/latest	src/modules/agent-context/routes.ts	351	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-runs/:runId/quality-reviews	src/modules/agent-context/routes.ts	364	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-quality-reviews/pressure	src/modules/agent-context/routes.ts	379	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-quality-reviews/:reviewId	src/modules/agent-context/routes.ts	391	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-quality-reviews/:reviewId/findings	src/modules/agent-context/routes.ts	404	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-quality-reviews/:reviewId/archive	src/modules/agent-context/routes.ts	419	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-files	src/modules/agent-files/routes.ts	38	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-files/file-sets	src/modules/agent-files/routes.ts	52	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-files/default	src/modules/agent-files/routes.ts	68	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-files/default/preview	src/modules/agent-files/routes.ts	80	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-files/default/generate	src/modules/agent-files/routes.ts	95	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-files/file-sets/:fileSetId	src/modules/agent-files/routes.ts	110	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-files/file-sets/:fileSetId/preview	src/modules/agent-files/routes.ts	123	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-files/file-sets/:fileSetId/generate	src/modules/agent-files/routes.ts	139	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-files/file-sets/:fileSetId/archive	src/modules/agent-files/routes.ts	155	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-files/file-sets/:fileSetId/refresh	src/modules/agent-files/routes.ts	169	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-files/file-sets/:fileSetId/staleness	src/modules/agent-files/routes.ts	185	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-files/file-sets/:fileSetId/diff	src/modules/agent-files/routes.ts	198	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-files/file-sets/:fileSetId/download	src/modules/agent-files/routes.ts	211	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-files/file-sets/:fileSetId/manifest	src/modules/agent-files/routes.ts	224	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-files/file-sets/:fileSetId/github-readiness	src/modules/agent-files/routes.ts	237	server declaration	connectors
+HTTP	POST /v1/projects/:projectId/agent-files/file-sets/:fileSetId/sync/github-pr	src/modules/agent-files/routes.ts	250	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/agent-files/file-sets/:fileSetId/quality	src/modules/agent-files/routes.ts	266	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-files/file-sets/:fileSetId/quality/refresh	src/modules/agent-files/routes.ts	279	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-files/file-sets/:fileSetId/drift	src/modules/agent-files/routes.ts	295	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-files/file-sets/:fileSetId/drift/refresh	src/modules/agent-files/routes.ts	308	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-files/file-sets/:fileSetId/release-gate	src/modules/agent-files/routes.ts	324	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-files/file-sets/:fileSetId/release-gate/check	src/modules/agent-files/routes.ts	337	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-files/file-sets/:fileSetId/conflicts	src/modules/agent-files/routes.ts	351	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-files/file-sets/:fileSetId/files/:fileId/latest	src/modules/agent-files/routes.ts	367	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/agent-files/file-sets/:fileSetId/sync-runs	src/modules/agent-files/routes.ts	381	local allowlist	connectors
+HTTP	GET /v1/projects/:projectId/agent-files/file-sets/:fileSetId/sync-runs	src/modules/agent-files/routes.ts	398	local allowlist	connectors
+HTTP	GET /v1/projects/:projectId/agent-files/file-sets/:fileSetId/sync-runs/:syncRunId	src/modules/agent-files/routes.ts	411	local allowlist	connectors
+HTTP	PATCH /v1/projects/:projectId/agent-files/file-sets/:fileSetId/sync-runs/:syncRunId	src/modules/agent-files/routes.ts	425	local allowlist	connectors
+HTTP	GET /v1/projects/:projectId/agent-files/file-sets/:fileSetId/files/:fileId	src/modules/agent-files/routes.ts	442	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-files/file-sets/:fileSetId/files/:fileId/versions	src/modules/agent-files/routes.ts	456	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/agent-files/file-sets/:fileSetId/files/:fileId/versions/:versionId	src/modules/agent-files/routes.ts	470	local allowlist	agents
+HTTP	GET /v1/github/readiness	src/modules/github/routes.ts	18	server declaration	connectors
+HTTP	GET /v1/github/install-url	src/modules/github/routes.ts	30	server declaration	connectors
+HTTP	GET /v1/github/callback	src/modules/github/routes.ts	42	server declaration	connectors
+HTTP	GET /v1/github/installations	src/modules/github/routes.ts	56	server declaration	connectors
+HTTP	GET /v1/github/installations/:installationId/repositories	src/modules/github/routes.ts	67	server declaration	connectors
+HTTP	GET /v1/github/user-link	src/modules/github/routes.ts	79	server declaration	connectors
+HTTP	GET /v1/github/user-link/start	src/modules/github/routes.ts	90	server declaration	connectors
+HTTP	GET /v1/github/user-link/callback	src/modules/github/routes.ts	102	server declaration	connectors
+HTTP	POST /v1/github/user-link/revoke	src/modules/github/routes.ts	121	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/github	src/modules/github/routes.ts	132	server declaration	connectors
+HTTP	POST /v1/projects/:projectId/github/repositories/link	src/modules/github/routes.ts	144	server declaration	connectors
+HTTP	POST /v1/projects/:projectId/github/backfill	src/modules/github/routes.ts	159	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/github/sync-runs	src/modules/github/routes.ts	174	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/github/status	src/modules/github/routes.ts	188	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/github/code-status	src/modules/github/routes.ts	200	local allowlist	connectors
+HTTP	GET /v1/projects/:projectId/github/pull-requests	src/modules/github/routes.ts	212	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/github/conflicts	src/modules/github/routes.ts	224	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/github/activity	src/modules/github/routes.ts	236	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/github/branches	src/modules/github/routes.ts	248	server declaration	connectors
+HTTP	POST /v1/projects/:projectId/github/repositories/:repoLinkId/archive	src/modules/github/routes.ts	260	server declaration	connectors
+HTTP	POST /v1/webhooks/github	src/modules/github/routes.ts	273	server declaration	connectors
+HTTP	GET /v1/projects/:projectId/suggestions	src/modules/suggestions/suggestions.routes.ts	11	local allowlist	chat
+HTTP	GET /v1/projects/:projectId/suggestions/:suggestionId	src/modules/suggestions/suggestions.routes.ts	25	local allowlist	chat
+HTTP	POST /v1/projects/:projectId/suggestions/:suggestionId/dismiss	src/modules/suggestions/suggestions.routes.ts	38	local allowlist	chat
+HTTP	POST /v1/projects/:projectId/suggestions/:suggestionId/promote-to-timeline	src/modules/suggestions/suggestions.routes.ts	53	local allowlist	chat
+HTTP	POST /v1/projects/:projectId/suggestions/:suggestionId/create-review-item	src/modules/suggestions/suggestions.routes.ts	66	local allowlist	chat
+HTTP	POST /v1/projects/:projectId/suggestions/:suggestionId/ask-socrates	src/modules/suggestions/suggestions.routes.ts	79	local allowlist	chat
+HTTP	GET /v1/projects/:projectId/truth-inbox	src/modules/truth-inbox/truth-inbox.routes.ts	26	local allowlist	truth
+HTTP	GET /v1/projects/:projectId/truth-inbox/:itemId	src/modules/truth-inbox/truth-inbox.routes.ts	36	local allowlist	truth
+HTTP	GET /v1/projects/:projectId/truth-inbox/:itemId/packet	src/modules/truth-inbox/truth-inbox.routes.ts	45	local allowlist	truth
+HTTP	POST /v1/projects/:projectId/truth-inbox/:itemId/actions/:action	src/modules/truth-inbox/truth-inbox.routes.ts	57	local allowlist	truth
+HTTP	GET /v1/projects/:projectId/delivery	src/modules/delivery/routes.ts	18	local allowlist	delivery
+HTTP	GET /v1/projects/:projectId/delivery/traces/:itemId	src/modules/delivery/routes.ts	28	local allowlist	delivery
+HTTP	POST /v1/projects/:projectId/delivery/receipts/:itemId	src/modules/delivery/routes.ts	37	local allowlist	delivery
+HTTP	POST /v1/projects/:projectId/delivery/weekly-brief	src/modules/delivery/routes.ts	49	local allowlist	delivery
+HTTP	POST /v1/projects/:projectId/delivery/agent-preflight	src/modules/delivery/routes.ts	58	local allowlist	agents
+HTTP	POST /v1/projects/:projectId/delivery/agent-postflight/:runId	src/modules/delivery/routes.ts	69	local allowlist	agents
+HTTP	GET /v1/projects/:projectId/integrations/status	src/modules/integrations/integrations.routes.ts	10	local allowlist	connectors
+HTTP	GET /v1/projects/:projectId/engineering-evidence	src/modules/engineering-evidence/routes.ts	15	local allowlist	delivery
+HTTP	GET /v1/projects/:projectId/engineering-evidence/sources	src/modules/engineering-evidence/routes.ts	29	local allowlist	delivery
+HTTP	POST /v1/projects/:projectId/engineering-evidence/refresh	src/modules/engineering-evidence/routes.ts	41	local allowlist	delivery
+HTTP	POST /v1/projects/:projectId/engineering-evidence/manual	src/modules/engineering-evidence/routes.ts	56	local allowlist	delivery
+HTTP	GET /v1/projects/:projectId/engineering-evidence/:evidenceId	src/modules/engineering-evidence/routes.ts	71	local allowlist	delivery
+HTTP	GET /v1/projects/:projectId/mock-real-registry	src/modules/engineering-evidence/routes.ts	84	local allowlist	delivery
+HTTP	POST /v1/projects/:projectId/mock-real-registry/refresh	src/modules/engineering-evidence/routes.ts	96	local allowlist	delivery
+HTTP	POST /v1/projects/:projectId/mock-real-registry/manual	src/modules/engineering-evidence/routes.ts	110	local allowlist	delivery
+HTTP	GET /v1/projects/:projectId/integration-seams	src/modules/engineering-evidence/routes.ts	121	local allowlist	connectors
+HTTP	POST /v1/projects/:projectId/integration-seams/refresh	src/modules/engineering-evidence/routes.ts	130	local allowlist	connectors
+HTTP	POST /v1/projects/:projectId/integration-seams/manual	src/modules/engineering-evidence/routes.ts	140	local allowlist	connectors
+HTTP	GET /v1/projects/:projectId/branch-deploy-truth	src/modules/engineering-evidence/routes.ts	151	local allowlist	delivery
+HTTP	POST /v1/projects/:projectId/branch-deploy-truth/refresh	src/modules/engineering-evidence/routes.ts	160	local allowlist	delivery
+HTTP	POST /v1/projects/:projectId/branch-deploy-truth/manual	src/modules/engineering-evidence/routes.ts	170	local allowlist	delivery
+HTTP	GET /v1/projects/:projectId/todo-fixme	src/modules/engineering-evidence/routes.ts	181	local allowlist	delivery
+HTTP	POST /v1/projects/:projectId/todo-fixme/refresh	src/modules/engineering-evidence/routes.ts	190	local allowlist	delivery
+HTTP	GET /v1/projects/:projectId/fde-readiness/conflicts	src/modules/fde-readiness/routes.ts	19	local allowlist	delivery
+HTTP	POST /v1/projects/:projectId/fde-readiness/conflicts/refresh	src/modules/fde-readiness/routes.ts	29	local allowlist	delivery
+HTTP	GET /v1/projects/:projectId/fde-readiness/safe-to-touch	src/modules/fde-readiness/routes.ts	39	local allowlist	delivery
+HTTP	GET /v1/projects/:projectId/fde-readiness/safe-to-touch/file	src/modules/fde-readiness/routes.ts	49	local allowlist	delivery
+HTTP	POST /v1/projects/:projectId/fde-readiness/safe-to-touch/refresh	src/modules/fde-readiness/routes.ts	59	local allowlist	delivery
+HTTP	GET /v1/projects/:projectId/fde-readiness/duplicates	src/modules/fde-readiness/routes.ts	69	local allowlist	delivery
+HTTP	POST /v1/projects/:projectId/fde-readiness/duplicates/refresh	src/modules/fde-readiness/routes.ts	79	local allowlist	delivery
+HTTP	GET /v1/projects/:projectId/fde-readiness/live-working-map	src/modules/fde-readiness/routes.ts	89	local allowlist	delivery
+HTTP	POST /v1/projects/:projectId/fde-readiness/live-working-map/refresh	src/modules/fde-readiness/routes.ts	99	local allowlist	delivery
+HTTP	GET /v1/projects/:projectId/fde-readiness/rationale-traces	src/modules/fde-readiness/routes.ts	109	local allowlist	delivery
+HTTP	POST /v1/projects/:projectId/fde-readiness/rationale-traces	src/modules/fde-readiness/routes.ts	118	local allowlist	delivery
+HTTP	GET /v1/projects/:projectId/fde-readiness/rationale-traces/:traceId	src/modules/fde-readiness/routes.ts	129	local allowlist	delivery
+HTTP	GET /v1/projects/:projectId/fde-readiness/decision-links	src/modules/fde-readiness/routes.ts	138	local allowlist	delivery
+HTTP	POST /v1/projects/:projectId/fde-readiness/decision-links	src/modules/fde-readiness/routes.ts	147	local allowlist	delivery
+HTTP	POST /v1/projects/:projectId/fde-readiness/refresh	src/modules/fde-readiness/routes.ts	160	local allowlist	delivery
+HTTP	POST /v1/projects/:projectId/deep-research	src/modules/deep-research/routes.ts	12	local allowlist	research
+HTTP	GET /v1/projects/:projectId/deep-research/usage	src/modules/deep-research/routes.ts	27	local allowlist	research
+HTTP	GET /v1/projects/:projectId/deep-research/:runId	src/modules/deep-research/routes.ts	39	local allowlist	research
+HTTP	POST /v1/projects/:projectId/deep-research/:runId/cancel	src/modules/deep-research/routes.ts	52	local allowlist	research
+HTTP	POST /v1/projects/:projectId/deep-research/:runId/add-to-memory	src/modules/deep-research/routes.ts	65	local allowlist	research
+HTTP	PUT /v1/projects/:projectId/deep-research/:runId/actions/:actionId	src/modules/deep-research/routes.ts	78	local allowlist	research
+HTTP	GET /v1/projects/:projectId/deep-research/:runId/sources/:sourceRef	src/modules/deep-research/routes.ts	87	local allowlist	research
+HTTP	GET /v1/projects/:projectId/deep-research/:runId/export	src/modules/deep-research/routes.ts	95	local allowlist	research
+HTTP	GET /v1/mcp/readiness	src/modules/mcp/routes.ts	11	server declaration	agents
+HTTP	GET /v1/mcp/tokens	src/modules/mcp/routes.ts	20	server declaration	agents
+HTTP	POST /v1/mcp/tokens	src/modules/mcp/routes.ts	31	server declaration	agents
+HTTP	POST /v1/mcp/tokens/:tokenId/revoke	src/modules/mcp/routes.ts	44	server declaration	agents
+HTTP	GET /v1/mcp	src/modules/mcp/routes.ts	56	server declaration	agents
+HTTP	DELETE /v1/mcp	src/modules/mcp/routes.ts	61	server declaration	agents
+HTTP	POST /v1/mcp	src/modules/mcp/routes.ts	63	server declaration	agents
+HTTP	GET /v1/projects/:projectId/live-doc/current	src/modules/live-doc/routes.ts	20	local allowlist	truth
+HTTP	GET /v1/projects/:projectId/live-doc/source	src/modules/live-doc/routes.ts	35	local allowlist	truth
+HTTP	POST /v1/projects/:projectId/live-doc/source	src/modules/live-doc/routes.ts	48	local allowlist	truth
+HTTP	PATCH /v1/projects/:projectId/live-doc/sections/:sectionKey	src/modules/live-doc/routes.ts	63	local allowlist	truth
+HTTP	GET /v1/projects/:projectId/live-doc/comments	src/modules/live-doc/routes.ts	79	local allowlist	truth
+HTTP	GET /v1/projects/:projectId/live-doc/review-items	src/modules/live-doc/routes.ts	94	local allowlist	truth
+HTTP	GET /v1/projects/:projectId/live-doc/change-markers	src/modules/live-doc/routes.ts	107	local allowlist	truth
+HTTP	GET /v1/projects/:projectId/live-doc/sections/:sectionKey/review-items	src/modules/live-doc/routes.ts	120	local allowlist	truth
+HTTP	POST /v1/projects/:projectId/live-doc/review-items/:proposalId/accept	src/modules/live-doc/routes.ts	134	local allowlist	truth
+HTTP	POST /v1/projects/:projectId/live-doc/review-items/:proposalId/reject	src/modules/live-doc/routes.ts	149	local allowlist	truth
+HTTP	POST /v1/projects/:projectId/live-doc/comments	src/modules/live-doc/routes.ts	164	local allowlist	truth
+HTTP	GET /v1/projects/:projectId/live-doc/sections/:sectionKey/history	src/modules/live-doc/routes.ts	179	local allowlist	truth
+HTTP	GET /v1/projects/:projectId/live-doc/sections/:sectionKey/provenance	src/modules/live-doc/routes.ts	197	local allowlist	truth
+HTTP	POST /v1/projects/:projectId/live-doc/diagrams/generate	src/modules/live-doc/routes.ts	212	local allowlist	truth
+HTTP	GET /v1/projects/:projectId/client-shares	src/modules/client-view/client-view.routes.ts	55	server declaration	sharing
+HTTP	POST /v1/projects/:projectId/client-shares	src/modules/client-view/client-view.routes.ts	66	server declaration	sharing
+HTTP	GET /v1/projects/:projectId/client-shares/:shareId	src/modules/client-view/client-view.routes.ts	84	server declaration	sharing
+HTTP	PATCH /v1/projects/:projectId/client-shares/:shareId	src/modules/client-view/client-view.routes.ts	95	server declaration	sharing
+HTTP	POST /v1/projects/:projectId/client-shares/:shareId/rotate-token	src/modules/client-view/client-view.routes.ts	113	server declaration	sharing
+HTTP	POST /v1/projects/:projectId/client-shares/:shareId/revoke	src/modules/client-view/client-view.routes.ts	130	server declaration	sharing
+HTTP	GET /v1/client/:token/bootstrap	src/modules/client-view/client-view.routes.ts	148	server declaration	sharing
+HTTP	GET /v1/client/:token/project-summary	src/modules/client-view/client-view.routes.ts	163	server declaration	sharing
+HTTP	GET /v1/client/:token/brain	src/modules/client-view/client-view.routes.ts	178	server declaration	sharing
+HTTP	GET /v1/client/:token/brain/graph	src/modules/client-view/client-view.routes.ts	193	server declaration	sharing
+HTTP	GET /v1/client/:token/documents	src/modules/client-view/client-view.routes.ts	208	server declaration	sharing
+HTTP	GET /v1/client/:token/documents/:documentId/view	src/modules/client-view/client-view.routes.ts	223	server declaration	sharing
+HTTP	GET /v1/client/:token/documents/:documentId/anchors/:anchorId	src/modules/client-view/client-view.routes.ts	238	server declaration	sharing
+HTTP	GET /v1/client/:token/documents/:documentId/search	src/modules/client-view/client-view.routes.ts	253	server declaration	sharing
+HTTP	GET /v1/client/:token/documents/:documentId/anchors/:anchorId/provenance	src/modules/client-view/client-view.routes.ts	269	server declaration	sharing
+HTTP	POST /v1/desktop/projects/:projectId/transfer/:action	src/desktop/transfer-routes.ts	18	server declaration	sharing
+HTTP	GET /health	src/app/build-app.ts	155	server declaration	runtime
+HTTP	GET /metrics	src/app/build-app.ts	160	server declaration	runtime
+IPC	orchestra:local-transfer:export	apps/desktop/src/main.ts	169	native transfer	sharing
+IPC	orchestra:local-transfer:preview	apps/desktop/src/main.ts	169	native transfer	sharing
+IPC	orchestra:local-transfer:commit	apps/desktop/src/main.ts	169	native transfer	sharing
+IPC	orchestra:sync-inspect	apps/desktop/src/main.ts	214	desktop	connectors
+IPC	orchestra:sync-cancel	apps/desktop/src/main.ts	215	desktop	connectors
+IPC	orchestra:sync-update	apps/desktop/src/main.ts	216	desktop	connectors
+IPC	orchestra:github-inspect	apps/desktop/src/main.ts	226	desktop	connectors
+IPC	orchestra:github-cancel	apps/desktop/src/main.ts	231	desktop	connectors
+IPC	orchestra:github-connect	apps/desktop/src/main.ts	232	desktop	connectors
+IPC	orchestra:github-repositories	apps/desktop/src/main.ts	248	desktop	connectors
+IPC	orchestra:github-disconnect	apps/desktop/src/main.ts	265	desktop	connectors
+IPC	orchestra:github-import	apps/desktop/src/main.ts	273	desktop	connectors
+IPC	orchestra:slack-channels	apps/desktop/src/main.ts	297	desktop	connectors
+IPC	orchestra:slack-import	apps/desktop/src/main.ts	312	desktop	connectors
+IPC	orchestra:slack-inspect	apps/desktop/src/main.ts	339	desktop	connectors
+IPC	orchestra:slack-cancel	apps/desktop/src/main.ts	344	desktop	connectors
+IPC	orchestra:slack-connect	apps/desktop/src/main.ts	345	desktop	connectors
+IPC	orchestra:slack-revoke	apps/desktop/src/main.ts	361	desktop	connectors
+IPC	orchestra:drive-inspect	apps/desktop/src/main.ts	377	desktop	connectors
+IPC	orchestra:drive-cancel	apps/desktop/src/main.ts	382	desktop	connectors
+IPC	orchestra:drive-configure	apps/desktop/src/main.ts	383	desktop	connectors
+IPC	orchestra:drive-connect	apps/desktop/src/main.ts	398	desktop	connectors
+IPC	orchestra:drive-revoke	apps/desktop/src/main.ts	410	desktop	connectors
+IPC	orchestra:drive-import	apps/desktop/src/main.ts	424	desktop	connectors
+IPC	orchestra:mcp-inspect	apps/desktop/src/main.ts	448	desktop	agents
+IPC	orchestra:mcp-pair	apps/desktop/src/main.ts	453	desktop	agents
+IPC	orchestra:mcp-revoke	apps/desktop/src/main.ts	466	desktop	agents
+IPC	orchestra:ai-inspect	apps/desktop/src/main.ts	473	desktop	ai
+IPC	orchestra:ai-discard-draft	apps/desktop/src/main.ts	478	desktop	ai
+IPC	orchestra:ai-import-key	apps/desktop/src/main.ts	485	desktop	ai
+IPC	orchestra:ai-test	apps/desktop/src/main.ts	506	desktop	ai
+IPC	orchestra:ai-configure	apps/desktop/src/main.ts	523	desktop	ai
+IPC	orchestra:ai-revoke	apps/desktop/src/main.ts	541	desktop	ai
+IPC	orchestra:status	apps/desktop/src/main.ts	555	desktop	native
+IPC	orchestra:wait-ready	apps/desktop/src/main.ts	556	desktop	native
+IPC	orchestra:copy-text	apps/desktop/src/main.ts	557	desktop	native
+IPC	orchestra:download-preflight	apps/desktop/src/main.ts	563	desktop	agents
+IPC	orchestra:download-document	apps/desktop/src/main.ts	571	desktop	memory
+IPC	orchestra:command	apps/desktop/src/main.ts	579	desktop	native
+IPC	orchestra:choose-folder	apps/desktop/src/main.ts	601	desktop	native
+IPC	orchestra:choose-repository	apps/desktop/src/main.ts	602	desktop	native
+IPC	orchestra:choose-evidence	apps/desktop/src/main.ts	603	desktop	memory
+IPC	orchestra:shared-transfer:export	apps/desktop/src/shared-windows.ts	29	native transfer	sharing
+IPC	orchestra:shared-transfer:preview	apps/desktop/src/shared-windows.ts	29	native transfer	sharing
+IPC	orchestra:shared-transfer:commit	apps/desktop/src/shared-windows.ts	29	native transfer	sharing
+IPC	orchestra:shared-list	apps/desktop/src/shared-windows.ts	58	desktop	sharing
+IPC	orchestra:shared-connect	apps/desktop/src/shared-windows.ts	59	desktop	sharing
+IPC	orchestra:shared-open	apps/desktop/src/shared-windows.ts	70	desktop	sharing
+IPC	orchestra:shared-remove	apps/desktop/src/shared-windows.ts	74	desktop	sharing
+IPC	orchestra:shared-close	apps/desktop/src/shared-windows.ts	87	desktop	sharing
+IPC	orchestra:shared-copy	apps/desktop/src/shared-windows.ts	88	desktop	sharing
+native	desktop.mcp.inspect	src/desktop/native-host.ts	252	worker	agents
+native	desktop.slack.disconnect	src/desktop/native-host.ts	259	worker	connectors
+native	desktop.slack.ingest	src/desktop/native-host.ts	266	worker	connectors
+native	desktop.github.ingest	src/desktop/native-host.ts	271	worker	connectors
+native	desktop.drive.ingest	src/desktop/native-host.ts	276	worker	connectors
+native	desktop.drive.revision	src/desktop/native-host.ts	277	worker	connectors
+native	local.bootstrap	src/desktop/native-host.ts	278	worker	native
+native	local.onboard	src/desktop/native-host.ts	279	worker	native
+native	workspace.list	src/desktop/native-host.ts	280	worker	shell
+native	workspace.create	src/desktop/native-host.ts	281	worker	shell
+native	workspace.select	src/desktop/native-host.ts	287	worker	shell
+native	evidence.upload	src/desktop/native-host.ts	288	worker	memory
+native	socrates.ask	src/desktop/native-host.ts	289	worker	chat
+native	socrates.cancel	src/desktop/native-host.ts	294	worker	chat
+supervisor	shutdown	src/desktop/native-host.ts	301	main process only	native
+supervisor	source-access	src/desktop/native-host.ts	302	main process only	connectors
+supervisor	revoke-ai	src/desktop/native-host.ts	334	main process only	ai
+supervisor	initialize	src/desktop/native-host.ts	341	main process only	native
+supervisor	command	src/desktop/native-host.ts	342	main process only	native
+job	parse_document	src/lib/jobs/types.ts	2	see handlers.ts	memory
+job	chunk_document	src/lib/jobs/types.ts	3	see handlers.ts	memory
+job	embed_document_chunks	src/lib/jobs/types.ts	4	see handlers.ts	memory
+job	generate_source_package	src/lib/jobs/types.ts	5	see handlers.ts	memory
+job	generate_clarified_brief	src/lib/jobs/types.ts	6	see handlers.ts	memory
+job	generate_brain_graph	src/lib/jobs/types.ts	7	see handlers.ts	truth
+job	generate_product_brain	src/lib/jobs/types.ts	8	see handlers.ts	truth
+job	generate_live_doc	src/lib/jobs/types.ts	9	see handlers.ts	truth
+job	apply_accepted_change	src/lib/jobs/types.ts	10	see handlers.ts	truth
+job	precompute_socrates_suggestions	src/lib/jobs/types.ts	11	see handlers.ts	chat
+job	refresh_dashboard_snapshot	src/lib/jobs/types.ts	12	see handlers.ts	dashboard
+job	sync_communication_connector	src/lib/jobs/types.ts	13	see handlers.ts	connectors
+job	ingest_communication_batch	src/lib/jobs/types.ts	14	see handlers.ts	connectors
+job	index_communication_message	src/lib/jobs/types.ts	15	see handlers.ts	connectors
+job	index_project_context_entry	src/lib/jobs/types.ts	16	see handlers.ts	memory
+job	classify_message_insight	src/lib/jobs/types.ts	17	see handlers.ts	runtime
+job	classify_thread_insight	src/lib/jobs/types.ts	18	see handlers.ts	runtime
+job	generate_change_proposal_from_insight	src/lib/jobs/types.ts	19	see handlers.ts	truth
+job	sync_calendar_connection	src/lib/jobs/types.ts	20	see handlers.ts	connectors
+job	sync_google_drive_connection	src/lib/jobs/types.ts	21	see handlers.ts	connectors
+job	deep_research_run	src/lib/jobs/types.ts	22	see handlers.ts	research
+job	accepted_change_applied	src/lib/jobs/types.ts	32	see handlers.ts	truth
+job	pending	src/lib/jobs/types.ts	62	see handlers.ts	runtime

@@ -1,3 +1,4 @@
+import { diagnosticMessage } from "../../lib/jobs/provider-diagnostics.js";
 import { randomUUID } from "node:crypto";
 import { Prisma, type CommunicationProvider, type PrismaClient } from "@prisma/client";
 import type { AppEnv } from "../../config/env.js";
@@ -68,7 +69,7 @@ export class ConnectorsService {
       accountLabel: connector.accountLabel,
       status: connector.status,
       lastSyncedAt: connector.lastSyncedAt?.toISOString() ?? null,
-      lastError: sanitizeCommunicationErrorMessage(connector.lastError),
+      lastError: diagnosticMessage("connector", connector.lastError),
       createdAt: connector.createdAt.toISOString(),
       updatedAt: connector.updatedAt.toISOString(),
       readiness: getProviderReadiness(this.env, connector.provider, connector),
@@ -108,7 +109,7 @@ export class ConnectorsService {
       config: sanitizeConnectorConfig(connector.configJson),
       readiness: getProviderReadiness(this.env, connector.provider, connector),
       lastSyncedAt: connector.lastSyncedAt?.toISOString() ?? null,
-      lastError: sanitizeCommunicationErrorMessage(connector.lastError),
+      lastError: diagnosticMessage("connector", connector.lastError),
       createdAt: connector.createdAt.toISOString(),
       updatedAt: connector.updatedAt.toISOString(),
       counts: {
@@ -122,7 +123,7 @@ export class ConnectorsService {
         status: run.status,
         startedAt: run.startedAt?.toISOString() ?? null,
         finishedAt: run.finishedAt?.toISOString() ?? null,
-        errorMessage: sanitizeCommunicationErrorMessage(run.errorMessage),
+        errorMessage: diagnosticMessage("sync", run.errorMessage),
         summary: sanitizeSyncRunJson(run.summaryJson)
       }))
     };
@@ -268,7 +269,7 @@ export class ConnectorsService {
     this.assertProviderAllowedForBeta(provider);
     this.assertProviderEnabledForMvp(provider);
     if (query.error) {
-      throw new AppError(400, `OAuth authorization failed: ${query.error}`, "oauth_callback_failed");
+      throw new AppError(400, "OAuth authorization failed", "oauth_callback_failed");
     }
     if (!query.code || !query.state) {
       throw new AppError(400, "OAuth callback is missing code or state", "oauth_callback_invalid");
@@ -509,15 +510,11 @@ export class ConnectorsService {
     const credential = await this.credentialVault
       .getCredential(connector.provider, connector.id, connector.credentialsRef)
       .catch(() => null);
-    let providerRevocation: { providerRevoked: boolean; reason?: string } = {
-      providerRevoked: false,
-      reason: "Provider-side revocation is not supported; the local credential was removed."
-    };
+    let providerRevoked = false;
     if (credential) {
       try {
-        providerRevocation = adapter?.revoke
-          ? (await adapter.revoke({ connector, credential })) ?? providerRevocation
-          : providerRevocation;
+        const result = await adapter?.revoke?.({ connector, credential });
+        providerRevoked = result?.providerRevoked === true;
       } catch {
         await this.prisma.communicationConnector.update({
           where: { id: connector.id },
@@ -536,11 +533,13 @@ export class ConnectorsService {
       throw new AppError(500, "Connector credential cleanup failed", "communication_connector_credential_revoke_failed");
     }
 
+    const cleanupReason = providerRevoked ? null :
+      diagnosticMessage("connector", "cleanup_external");
     const revoked = await this.prisma.communicationConnector.update({
       where: { id: connector.id },
       data: {
         status: "revoked",
-        lastError: providerRevocation.providerRevoked ? null : providerRevocation.reason
+        lastError: cleanupReason
       }
     });
 
@@ -551,7 +550,7 @@ export class ConnectorsService {
       eventType: "communication_connector_revoked",
       entityType: "communication_connector",
       entityId: revoked.id,
-      payload: { provider: revoked.provider, providerRevoked: providerRevocation.providerRevoked, cleanupReason: providerRevocation.reason ?? null }
+      payload: { provider: revoked.provider, providerRevoked, cleanupReason }
     });
     await enqueueProjectDashboardRefreshByProjectId(this.prisma, this.jobs, projectId, "communication_connector_revoked", {
       skip: isMvpBetaMode(this.env)
@@ -659,7 +658,7 @@ export class ConnectorsService {
       scheduledAt: run.scheduledAt.toISOString(),
       startedAt: run.startedAt?.toISOString() ?? null,
       finishedAt: run.finishedAt?.toISOString() ?? null,
-      lastError: sanitizeCommunicationErrorMessage(run.lastError),
+      lastError: diagnosticMessage("job", run.lastError),
       createdAt: run.createdAt.toISOString(),
       updatedAt: (run.finishedAt ?? run.startedAt ?? run.createdAt).toISOString()
     }));
@@ -984,7 +983,7 @@ export class ConnectorsService {
       config: sanitizeConnectorConfig(connector.configJson),
       readiness: getProviderReadiness(this.env, connector.provider, connector),
       lastSyncedAt: connector.lastSyncedAt?.toISOString() ?? null,
-      lastError: sanitizeCommunicationErrorMessage(connector.lastError ?? null),
+      lastError: diagnosticMessage("connector", connector.lastError),
       createdAt: connector.createdAt?.toISOString() ?? null,
       updatedAt: connector.updatedAt?.toISOString() ?? null
     };
@@ -1013,7 +1012,7 @@ export class ConnectorsService {
       startedAt: run.startedAt?.toISOString() ?? null,
       finishedAt: run.finishedAt?.toISOString() ?? null,
       createdAt: run.createdAt?.toISOString() ?? null,
-      errorMessage: sanitizeCommunicationErrorMessage(run.errorMessage),
+      errorMessage: diagnosticMessage("sync", run.errorMessage),
       summary: sanitizeSyncRunJson(run.summaryJson)
     };
   }
@@ -1174,7 +1173,9 @@ function sanitizeSyncRunJson(value: unknown): unknown {
     if (SECRET_CONFIG_KEY_PATTERNS.some((pattern) => pattern.test(key))) {
       continue;
     }
-    sanitized[key] = sanitizeSyncRunJson(child);
+    sanitized[key] = /error|failure|warning|diagnostic|exception|stack/i.test(key)
+      ? diagnosticMessage("sync", child)
+      : sanitizeSyncRunJson(child);
   }
   return sanitized;
 }

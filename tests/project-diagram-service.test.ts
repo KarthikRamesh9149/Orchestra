@@ -35,7 +35,9 @@ function diagramRow(overrides: Record<string, unknown> = {}) {
 
 function createDeps() {
   const prisma = {
+    projectMember: { findFirst: vi.fn(async () => ({projectRole:"manager",project:{orgId}})) },
     project: {
+      findFirst: vi.fn(async () => ({name:"Project Alpha",description:null})),
       findUnique: vi.fn(async () => ({ id: projectId, orgId, name: "Project Alpha" }))
     },
     projectDiagram: {
@@ -50,6 +52,7 @@ function createDeps() {
     projectContextEntry: { count: vi.fn(async () => 0), findFirst: vi.fn(async () => null) },
     projectResponsibility: { findFirst: vi.fn(async () => null) },
     artifactVersion: {
+      findMany: vi.fn(async () => [{id:"66666666-6666-4666-8666-666666666666", status:"accepted",payloadJson:{__lineage:{v:1,refs:[{kind:"project",id:projectId}]}}}]),
       findFirst: vi.fn(async ({ where }: any) => {
         if (where.artifactType === "live_doc") {
           return {
@@ -59,6 +62,7 @@ function createDeps() {
             status: "accepted",
             versionNumber: 1,
             payloadJson: {
+              __lineage: {v:1,refs:[{kind:"project",id:projectId}]},
               generatedFromProductBrainId: "77777777-7777-4777-8777-777777777777",
               sourceRefs: [],
               sections: [
@@ -89,7 +93,7 @@ function createDeps() {
       findFirst: vi.fn(async () => ({ id: "55555555-5555-4555-8555-555555555555" }))
     },
     auditEvent: { create: vi.fn(async () => ({})) },
-    jobRun: { upsert: vi.fn(async () => ({})) },
+    jobRun: { upsert: vi.fn(async ({ create }) => ({ ...create, attemptCount: 0 })) },
     $transaction: vi.fn(async (callback: any) => callback(prisma))
   } as any;
   const generationProvider = {
@@ -109,6 +113,50 @@ function createDeps() {
 }
 
 describe("ProjectDiagramService", () => {
+  it("does not turn a private diagram into shared retrieval, an embed or a dashboard count", async () => {
+    const deps = createDeps();
+    const { prisma, generationProvider, projectService, auditService, jobs } = deps;
+    const service = new ProjectDiagramService(prisma, generationProvider, projectService, auditService, jobs);
+    const privateDiagram = diagramRow({
+      source: "socrates_generated",
+      lineageJson: {__lineage:{v:1,refs:[{kind:"socrates_message",id:"personal"}]}},
+      _count:{liveDocEmbeds:1}
+    });
+    prisma.projectDiagram.findFirst.mockResolvedValue(privateDiagram);
+    prisma.projectDiagram.findMany.mockResolvedValue([privateDiagram]);
+    prisma.socratesMessage = {findMany:vi.fn().mockResolvedValue([{id:"personal",role:"user",content:"My idea"}])};
+    await expect(service.getDiagram(projectId, diagramId, actorUserId)).resolves.toMatchObject({id:diagramId});
+    await expect(service.getDiagramsForRetrieval(projectId,"onboarding")).resolves.toEqual([]);
+    await expect(service.buildDiagramSummary(projectId)).resolves.toMatchObject({totalCount:0,embeddedCount:0});
+    await expect(service.embedDiagramInLiveDoc(projectId,"overview",diagramId,actorUserId,{sortOrder:0}))
+      .rejects.toMatchObject({statusCode:409});
+    expect(prisma.liveDocSectionDiagram.upsert).not.toHaveBeenCalled();
+    prisma.socratesMessage.findMany.mockResolvedValue([]);
+    await expect(service.getDiagram(projectId,diagramId,actorUserId)).rejects.toMatchObject({statusCode:404});
+  });
+
+  it("refuses a stale generated diagram at the provider return boundary", async () => {
+    const { prisma, generationProvider, projectService, auditService, jobs } = createDeps();
+    const service = new ProjectDiagramService(prisma, generationProvider, projectService, auditService, jobs);
+    generationProvider.generateObject.mockImplementation(async () => {
+      prisma.project.findFirst.mockResolvedValue({name:"Changed project",description:null});
+      return {title:"Restricted output",description:"Private",mermaidSource:"flowchart TD\n  A --> B"};
+    });
+    await expect(service.generateDiagram(projectId,actorUserId,{
+      diagramType:"flowchart",prompt:"Show the approval flow",sourceRefs:[],save:true
+    })).rejects.toMatchObject({statusCode:409});
+    expect(prisma.projectDiagram.create).not.toHaveBeenCalled();
+    expect(auditService.record).not.toHaveBeenCalled();
+  });
+
+  it("withholds legacy generated rows without provenance while preserving independent manual diagrams", async () => {
+    const { prisma, generationProvider, projectService, auditService, jobs } = createDeps();
+    const service = new ProjectDiagramService(prisma, generationProvider, projectService, auditService, jobs);
+    prisma.projectDiagram.findFirst.mockResolvedValueOnce(diagramRow({source:"socrates_generated"}));
+    await expect(service.getDiagram(projectId,diagramId,actorUserId)).rejects.toMatchObject({statusCode:404});
+    await expect(service.getDiagram(projectId,diagramId,actorUserId)).resolves.toMatchObject({id:diagramId});
+  });
+
   it("creates, lists, updates, soft-deletes, audits, and refreshes dashboard", async () => {
     const deps = createDeps();
     const service = new ProjectDiagramService(

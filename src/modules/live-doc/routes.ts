@@ -1,3 +1,5 @@
+import { internalProjectRead } from "../dashboard/internal-project-read.js";
+import { requireReviewedDigest } from "../changes/decision-snapshot.js";
 import type { FastifyPluginAsync } from "fastify";
 import { internalAuthGuard as authGuard, requireProjectRole, requireTruthApprover } from "../../app/auth.js";
 import { AppError } from "../../app/errors.js";
@@ -17,14 +19,14 @@ import {
 export const registerLiveDocRoutes: FastifyPluginAsync = async (app) => {
   app.get(
     "/projects/:projectId/live-doc/current",
-    authGuard(async (request) => {
+    internalProjectRead(async (request, retry) => {
       requireProjectRole(request, ["manager", "dev"]);
       const params = projectParamsSchema.parse(request.params);
       const query = liveDocCurrentQuerySchema.parse(request.query);
       const result = await request.appContext.services.liveDocService.getCurrent(
         params.projectId,
         request.authUser!.userId,
-        { forceRefresh: query.forceRefresh }
+        retry ? { readOnly: true } : { forceRefresh: query.forceRefresh }
       );
       return { data: result, meta: null, error: null };
     })
@@ -32,7 +34,7 @@ export const registerLiveDocRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/live-doc/source",
-    authGuard(async (request) => {
+    internalProjectRead(async (request) => {
       requireProjectRole(request, ["manager", "dev"]);
       const params = projectParamsSchema.parse(request.params);
       const result = await request.appContext.services.liveDocService.getPrimarySource(
@@ -76,7 +78,7 @@ export const registerLiveDocRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/live-doc/comments",
-    authGuard(async (request) => {
+    internalProjectRead(async (request) => {
       requireProjectRole(request, ["manager", "dev"]);
       const params = projectParamsSchema.parse(request.params);
       const query = listCommentsQuerySchema.parse(request.query);
@@ -91,7 +93,7 @@ export const registerLiveDocRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/live-doc/review-items",
-    authGuard(async (request) => {
+    internalProjectRead(async (request) => {
       requireProjectRole(request, ["manager", "dev"]);
       const params = projectParamsSchema.parse(request.params);
       const result = await request.appContext.services.liveDocService.listReviewItems(
@@ -104,7 +106,7 @@ export const registerLiveDocRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/live-doc/change-markers",
-    authGuard(async (request) => {
+    internalProjectRead(async (request) => {
       requireProjectRole(request, ["manager", "dev"]);
       const params = projectParamsSchema.parse(request.params);
       const result = await request.appContext.services.liveDocService.listChangeMarkers(
@@ -117,7 +119,7 @@ export const registerLiveDocRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/live-doc/sections/:sectionKey/review-items",
-    authGuard(async (request) => {
+    internalProjectRead(async (request) => {
       requireProjectRole(request, ["manager", "dev"]);
       const params = sectionParamsSchema.parse(request.params);
       const result = await request.appContext.services.liveDocService.listReviewItems(
@@ -137,7 +139,8 @@ export const registerLiveDocRoutes: FastifyPluginAsync = async (app) => {
       const result = await request.appContext.services.liveDocService.acceptReviewItem(
         params.projectId,
         params.proposalId,
-        request.authUser!.userId
+        request.authUser!.userId,
+        requireReviewedDigest(request.body)
       );
       return { data: result, meta: null, error: null };
     })
@@ -151,7 +154,8 @@ export const registerLiveDocRoutes: FastifyPluginAsync = async (app) => {
       const result = await request.appContext.services.liveDocService.rejectReviewItem(
         params.projectId,
         params.proposalId,
-        request.authUser!.userId
+        request.authUser!.userId,
+        requireReviewedDigest(request.body)
       );
       return { data: result, meta: null, error: null };
     })
@@ -174,7 +178,7 @@ export const registerLiveDocRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/live-doc/sections/:sectionKey/history",
-    authGuard(async (request) => {
+    internalProjectRead(async (request, retry) => {
       if (!shouldShowVersionHistory(request.appContext.env)) {
         throw new AppError(403, "Version history is disabled in MVP mode", "feature_disabled");
       }
@@ -183,7 +187,8 @@ export const registerLiveDocRoutes: FastifyPluginAsync = async (app) => {
       const result = await request.appContext.services.liveDocService.getSectionHistory(
         params.projectId,
         params.sectionKey,
-        request.authUser!.userId
+        request.authUser!.userId,
+        retry
       );
       return { data: result, meta: null, error: null };
     })
@@ -191,13 +196,14 @@ export const registerLiveDocRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/live-doc/sections/:sectionKey/provenance",
-    authGuard(async (request) => {
+    internalProjectRead(async (request, retry) => {
       requireProjectRole(request, ["manager", "dev"]);
       const params = sectionParamsSchema.parse(request.params);
       const result = await request.appContext.services.liveDocService.getSectionProvenance(
         params.projectId,
         params.sectionKey,
-        request.authUser!.userId
+        request.authUser!.userId,
+        retry
       );
       return { data: result, meta: null, error: null };
     })

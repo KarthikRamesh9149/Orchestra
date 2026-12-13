@@ -1,5 +1,5 @@
 import type { AgentContextPackBudgetPreset, AgentContextPackTaskType } from "@prisma/client";
-import { redactAgentContextText } from "./citations.js";
+import { redactAgentContextText, safeAgentProjection } from "./citations.js";
 import { isCurrentTruthEvidence } from "./source-selection.js";
 import type { AgentContextEvidenceCandidate, AgentContextPackSections } from "./types.js";
 
@@ -36,7 +36,7 @@ export function composeAgentContextPackSections(input: {
     confidence: candidate.confidence ?? null
   }));
 
-  return {
+  return safeAgentProjection({
     mission: {
       title: "Mission",
       items: [compact(input.taskPrompt)]
@@ -85,7 +85,7 @@ export function composeAgentContextPackSections(input: {
       title: "Limitations",
       items: input.limitations
     }
-  };
+  });
 }
 
 export function renderAgentContextBodyMarkdown(sections: AgentContextPackSections) {
@@ -95,7 +95,7 @@ export function renderAgentContextBodyMarkdown(sections: AgentContextPackSection
       return `${index + 1}. ${item.title} (${item.evidenceStatus}, ${ref})\n   - ${item.excerpt}\n   - Why it matters: ${item.whyItMatters}`;
     })
     .join("\n");
-  return [
+  return redactAgentContextText([
     `# ${sections.mission.title}`,
     sections.mission.items.map((item) => `- ${item}`).join("\n"),
     `## ${sections.currentAcceptedTruth.title}`,
@@ -112,7 +112,7 @@ export function renderAgentContextBodyMarkdown(sections: AgentContextPackSection
     sections.acceptanceChecklist.items.map((item) => `- [ ] ${item}`).join("\n"),
     `## ${sections.limitations.title}`,
     sections.limitations.items.map((item) => `- ${item}`).join("\n")
-  ].join("\n\n");
+  ].join("\n\n"));
 }
 
 function inferSurfaces(taskType: AgentContextPackTaskType, candidates: AgentContextEvidenceCandidate[]) {

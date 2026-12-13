@@ -1,4 +1,8 @@
 import type { PrismaClient } from "@prisma/client";
+import { deliverShare } from "./client-share-read.js";
+import { clientBrain, clientChanges, permittedInputs, visibleClientArtifact } from "./client-share-evidence.js";
+import { brainGraphSchema } from "../brain/schemas.js";
+import { withoutLineage } from "../../lib/retrieval/lineage.js";
 import { AppError } from "../../app/errors.js";
 import { AuditService } from "../audit/service.js";
 import { BrainService } from "../brain/service.js";
@@ -24,366 +28,353 @@ export class ClientViewService {
 
   // ─── Token resolution helper ────────────────────────────────────────────────
 
-  async resolveToken(rawToken: string) {
+  private async resolveToken(rawToken: string) {
     return this.clientSharesService.resolveShareByToken(rawToken);
   }
 
   // ─── Bootstrap ──────────────────────────────────────────────────────────────
 
   async getBootstrap(rawToken: string) {
-    const { share, project } = await this.resolveToken(rawToken);
-    const config = share.config;
+    return deliverShare(this.prisma, await this.resolveToken(rawToken), async ({ share, project }) => {
+      const config = share.config;
 
-    const navigation: NavItem[] = [{ key: "overview", label: "Overview" }];
-    if (config.showPreview && project.previewUrl) navigation.push({ key: "preview", label: "Preview" });
-    if (config.showBrain) navigation.push({ key: "brain", label: "Project Map" });
-    if (config.showDocuments) navigation.push({ key: "documents", label: "Shared Docs" });
-    if (config.enableSocrates) navigation.push({ key: "ask", label: "Ask" });
+      const navigation: NavItem[] = [{ key: "overview", label: "Overview" }];
+      if (config.showPreview && project.previewUrl) navigation.push({ key: "preview", label: "Preview" });
+      if (config.showBrain) navigation.push({ key: "brain", label: "Project Map" });
+      if (config.showDocuments) navigation.push({ key: "documents", label: "Shared Docs" });
 
-    return {
-      share: {
-        id: share.id,
-        name: share.name,
-        expiresAt: share.expiresAt?.toISOString() ?? null,
-        config: {
-          showPreview: config.showPreview,
-          showBrain: config.showBrain,
-          showGraph: config.showGraph,
-          showDocuments: config.showDocuments,
-          enableSocrates: config.enableSocrates
-        }
-      },
-      project: {
-        id: project.id,
-        name: project.name,
-        description: project.description,
-        previewUrl: config.showPreview ? project.previewUrl : null,
-        status: project.status
-      },
-      capabilities: {
-        preview: Boolean(config.showPreview && project.previewUrl),
-        brain: config.showBrain,
-        graph: config.showGraph,
-        documents: config.showDocuments,
-        socrates: config.enableSocrates
-      },
-      navigation
-    };
+      return {
+        share: {
+          id: share.id,
+          name: share.name,
+          expiresAt: share.expiresAt?.toISOString() ?? null,
+          config: {
+            showPreview: config.showPreview,
+            showBrain: config.showBrain,
+            showGraph: config.showGraph,
+            showDocuments: config.showDocuments,
+            enableSocrates: false
+          }
+        },
+        project: {
+          id: project.id,
+          name: project.name,
+          description: project.description,
+          previewUrl: config.showPreview ? project.previewUrl : null,
+          status: project.status
+        },
+        capabilities: {
+          preview: Boolean(config.showPreview && project.previewUrl),
+          brain: config.showBrain,
+          graph: config.showGraph,
+          documents: config.showDocuments,
+          socrates: false
+        },
+        ...(share.limitations ? { limitations: share.limitations } : {}),
+        navigation
+      };
+    });
   }
 
   // ─── Project summary ────────────────────────────────────────────────────────
 
   async getProjectSummary(rawToken: string) {
-    const { share, project } = await this.resolveToken(rawToken);
-    const config = share.config;
+    return deliverShare(this.prisma, await this.resolveToken(rawToken), async ({ share, project }) => {
+      const config = share.config;
 
-    const [brainArtifact, recentChanges, sharedDocCount] = await Promise.all([
-      this.prisma.artifactVersion.findFirst({
-        where: { projectId: project.id, artifactType: "product_brain", status: "accepted" },
-        orderBy: { versionNumber: "desc" }
-      }),
-      config.showAcceptedChangeSummaries
-        ? this.prisma.specChangeProposal.findMany({
-            where: { projectId: project.id, status: "accepted" },
-            orderBy: { acceptedAt: "desc" },
-            take: 5,
-            select: { title: true, summary: true, acceptedAt: true }
-          })
-        : Promise.resolve([]),
-      this.countSharedDocuments(project.id, config)
-    ]);
+      const [brainArtifact, recentChanges, shared] = await Promise.all([
+        clientBrain(this.prisma, share), clientChanges(this.prisma, share),
+        config.showDocuments ? this.getSharedDocuments(share) : Promise.resolve([])
+      ]);
 
-    return buildClientProjectSummary({
-      project: {
-        id: project.id,
-        name: project.name,
-        description: project.description,
-        previewUrl: config.showPreview ? project.previewUrl : null
-      },
-      brain: brainArtifact,
-      recentChanges,
-      sharedDocumentCount: sharedDocCount,
-      config
-    });
+      return buildClientProjectSummary({
+        project: {
+          id: project.id,
+          name: project.name,
+          description: project.description,
+          previewUrl: config.showPreview ? project.previewUrl : null
+        },
+        brain: brainArtifact,
+        recentChanges,
+        sharedDocumentCount: shared.length,
+        config
+      });
+    }, ({ updatedAt: _clock, ...summary }) => summary);
   }
 
   // ─── Brain ──────────────────────────────────────────────────────────────────
 
   async getBrain(rawToken: string) {
-    const { share, project } = await this.resolveToken(rawToken);
-    const config = share.config;
+    return deliverShare(this.prisma, await this.resolveToken(rawToken), async ({ share }) => {
+      const config = share.config;
 
-    if (!config.showBrain) {
-      throw new AppError(403, "Brain not enabled for this share", "client_share_feature_disabled");
-    }
+      if (!config.showBrain) {
+        throw new AppError(403, "Brain not enabled for this share", "client_share_feature_disabled");
+      }
 
-    const brainArtifact = await this.prisma.artifactVersion.findFirst({
-      where: { projectId: project.id, artifactType: "product_brain", status: "accepted" },
-      orderBy: { versionNumber: "desc" }
+      const brainArtifact = await clientBrain(this.prisma, share);
+      if (!brainArtifact) throw new AppError(404, "Product Brain not available yet", "brain_not_ready");
+      const recentChanges = await clientChanges(this.prisma, share);
+
+      return projectBrainForClient(brainArtifact, recentChanges, config);
     });
-
-    if (!brainArtifact) {
-      throw new AppError(404, "Product Brain not available yet", "brain_not_ready");
-    }
-
-    const recentChanges = config.showAcceptedChangeSummaries
-      ? await this.prisma.specChangeProposal.findMany({
-          where: { projectId: project.id, status: "accepted" },
-          orderBy: { acceptedAt: "desc" },
-          take: 5,
-          select: { title: true, summary: true, acceptedAt: true }
-        })
-      : [];
-
-    return projectBrainForClient(brainArtifact, recentChanges, config);
   }
 
   // ─── Brain graph ─────────────────────────────────────────────────────────────
 
   async getGraph(rawToken: string) {
-    const { share, project } = await this.resolveToken(rawToken);
-    const config = share.config;
+    return deliverShare(this.prisma, await this.resolveToken(rawToken), async ({ share, project }) => {
+      const config = share.config;
 
-    if (!config.showGraph) {
-      throw new AppError(403, "Graph not enabled for this share", "client_share_feature_disabled");
-    }
+      if (!config.showGraph) {
+        throw new AppError(403, "Graph not enabled for this share", "client_share_feature_disabled");
+      }
 
-    const graphArtifact = await this.prisma.artifactVersion.findFirst({
-      where: { projectId: project.id, artifactType: "brain_graph", status: "accepted" },
-      orderBy: { versionNumber: "desc" }
+      const graphArtifact = await this.prisma.artifactVersion.findFirst({
+        where: { projectId: project.id, artifactType: "brain_graph", status: "accepted" },
+        orderBy: { versionNumber: "desc" }
+      });
+
+      if (!graphArtifact) {
+        throw new AppError(404, "Brain graph not available yet", "graph_not_ready");
+      }
+
+      const graph = brainGraphSchema.safeParse(withoutLineage(graphArtifact.payloadJson));
+      if (!graph.success || !await visibleClientArtifact(this.prisma, share, graphArtifact)) {
+        return projectGraphForClient(graphArtifact, [], [], new Set());
+      }
+      const [nodes, edges] = await Promise.all([
+        this.prisma.brainNode.findMany({
+          where: { projectId: project.id, artifactVersionId: graphArtifact.id },
+          orderBy: { createdAt: "asc" }
+        }),
+        this.prisma.brainEdge.findMany({
+          where: { projectId: project.id, artifactVersionId: graphArtifact.id }
+        })
+      ]);
+
+      const links = await this.clientNodeLinks(share, graphArtifact.id);
+      const published = new Map(graph.data.nodes.map(node => [node.nodeKey, node]));
+      const visible = nodes.filter(node => {
+        const original = published.get(node.nodeKey), actual = links.get(node.id);
+        return node.nodeType !== "source_cluster" && original && original.title === node.title &&
+          original.summary === node.summary && original.nodeType === node.nodeType && original.status === node.status &&
+          actual?.size && original.linkedSectionIds.length === actual.size && original.linkedSectionIds.every(id => actual.has(id));
+      });
+      const keyById = new Map(visible.map(node => [node.id, node.nodeKey]));
+      const allowedEdges = edges.filter(row => graph.data.edges.some(edge => edge.edgeType === row.edgeType &&
+        edge.fromNodeKey === keyById.get(row.fromNodeId) && edge.toNodeKey === keyById.get(row.toNodeId)));
+      return projectGraphForClient(graphArtifact, visible, allowedEdges, new Set(keyById.keys()));
     });
-
-    if (!graphArtifact) {
-      throw new AppError(404, "Brain graph not available yet", "graph_not_ready");
-    }
-
-    const [nodes, edges] = await Promise.all([
-      this.prisma.brainNode.findMany({
-        where: { artifactVersionId: graphArtifact.id },
-        orderBy: { createdAt: "asc" }
-      }),
-      this.prisma.brainEdge.findMany({
-        where: { artifactVersionId: graphArtifact.id }
-      })
-    ]);
-
-    // Reuse existing BrainService client-safe node id logic
-    const clientSafeNodeIds = await this.getClientSafeNodeIds(project.id, graphArtifact.id, config);
-
-    return projectGraphForClient(graphArtifact, nodes, edges, clientSafeNodeIds);
   }
 
   // ─── Documents ──────────────────────────────────────────────────────────────
 
   async listDocuments(rawToken: string) {
-    const { share, project } = await this.resolveToken(rawToken);
-    const config = share.config;
+    return deliverShare(this.prisma, await this.resolveToken(rawToken), async ({ share }) => {
+      const config = share.config;
 
-    if (!config.showDocuments) {
-      throw new AppError(403, "Documents not enabled for this share", "client_share_feature_disabled");
-    }
+      if (!config.showDocuments) {
+        throw new AppError(403, "Documents not enabled for this share", "client_share_feature_disabled");
+      }
 
-    const documents = await this.getSharedDocuments(project.id, config);
-    return projectDocumentListForClient(documents);
+      const documents = await this.getSharedDocuments(share);
+      return projectDocumentListForClient(documents);
+    });
   }
 
   async getDocumentView(rawToken: string, documentId: string) {
-    const { share, project } = await this.resolveToken(rawToken);
-    const config = share.config;
+    return deliverShare(this.prisma, await this.resolveToken(rawToken), async ({ share, project }) => {
+      const config = share.config;
 
-    if (!config.showDocuments) {
-      throw new AppError(403, "Documents not enabled for this share", "client_share_feature_disabled");
-    }
+      if (!config.showDocuments) {
+        throw new AppError(403, "Documents not enabled for this share", "client_share_feature_disabled");
+      }
 
-    const document = await this.assertDocumentIsShared(documentId, project.id, config);
-    const currentVersion = await this.resolveClientCurrentDocumentVersion(document, project.id);
+      const document = await this.assertDocumentIsShared(documentId, project.id, config);
+      const currentVersion = await this.resolveClientCurrentDocumentVersion(document, share);
 
-    const sections = await this.prisma.documentSection.findMany({
-      where: { documentVersionId: currentVersion.id, parseRevision: currentVersion.parseRevision },
-      orderBy: { orderIndex: "asc" }
+      const sections = await this.prisma.documentSection.findMany({
+        where: { projectId: project.id, documentVersionId: currentVersion.id, parseRevision: currentVersion.parseRevision },
+        orderBy: { orderIndex: "asc" }
+      });
+
+      const changes = await clientChanges(this.prisma, share, sections.map(section => section.id));
+      const bySection = new Map<string, string[]>();
+      for (const change of changes) for (const id of new Set(change.sectionIds)) {
+        const summaries = bySection.get(id) ?? [];
+        if (summaries.length < 5) summaries.push(change.summary);
+        bySection.set(id, summaries);
+      }
+      const clientSections = sections.map(section => projectSectionForClient(section, bySection.get(section.id) ?? []));
+
+      return {
+        document: {
+          id: document.id,
+          title: document.title,
+          kind: document.kind,
+          currentVersionId: document.currentVersionId,
+          updatedAt: document.updatedAt.toISOString()
+        },
+        sections: clientSections
+      };
     });
-
-    const clientSections = await Promise.all(
-      sections.map(async (section) => {
-        const changeSummaries = config.showAcceptedChangeSummaries
-          ? await this.getSectionAcceptedChangeSummaries(project.id, section.id)
-          : [];
-        return projectSectionForClient(section, changeSummaries);
-      })
-    );
-
-    return {
-      document: {
-        id: document.id,
-        title: document.title,
-        kind: document.kind,
-        currentVersionId: document.currentVersionId,
-        updatedAt: document.updatedAt.toISOString()
-      },
-      sections: clientSections
-    };
   }
 
   async getAnchor(rawToken: string, documentId: string, anchorId: string) {
-    const { share, project } = await this.resolveToken(rawToken);
-    const config = share.config;
+    return deliverShare(this.prisma, await this.resolveToken(rawToken), async ({ share, project }) => {
+      const config = share.config;
 
-    if (!config.showDocuments) {
-      throw new AppError(403, "Documents not enabled for this share", "client_share_feature_disabled");
-    }
-
-    const document = await this.assertDocumentIsShared(documentId, project.id, config);
-    const currentVersion = await this.resolveClientCurrentDocumentVersion(document, project.id);
-
-    const section = await this.prisma.documentSection.findFirst({
-      where: {
-        anchorId,
-        projectId: project.id,
-        documentVersionId: currentVersion.id,
-        parseRevision: currentVersion.parseRevision
+      if (!config.showDocuments) {
+        throw new AppError(403, "Documents not enabled for this share", "client_share_feature_disabled");
       }
+
+      const document = await this.assertDocumentIsShared(documentId, project.id, config);
+      const currentVersion = await this.resolveClientCurrentDocumentVersion(document, share);
+
+      const section = await this.prisma.documentSection.findFirst({
+        where: {
+          anchorId,
+          projectId: project.id,
+          documentVersionId: currentVersion.id,
+          parseRevision: currentVersion.parseRevision
+        }
+      });
+
+      if (!section) {
+        throw new AppError(404, "Anchor not found", "anchor_not_found");
+      }
+
+      const changeSummaries = (await clientChanges(this.prisma, share, [section.id])).slice(0, 5).map(row => row.summary);
+
+      return projectSectionForClient(section, changeSummaries);
     });
-
-    if (!section) {
-      throw new AppError(404, "Anchor not found", "anchor_not_found");
-    }
-
-    const changeSummaries = config.showAcceptedChangeSummaries
-      ? await this.getSectionAcceptedChangeSummaries(project.id, section.id)
-      : [];
-
-    return projectSectionForClient(section, changeSummaries);
   }
 
   async searchDocument(rawToken: string, documentId: string, q: string, limit = 20) {
-    const { share, project } = await this.resolveToken(rawToken);
-    const config = share.config;
+    return deliverShare(this.prisma, await this.resolveToken(rawToken), async ({ share, project }) => {
+      const config = share.config;
 
-    if (!config.showDocuments) {
-      throw new AppError(403, "Documents not enabled for this share", "client_share_feature_disabled");
-    }
-
-    const document = await this.assertDocumentIsShared(documentId, project.id, config);
-    const currentVersion = await this.resolveClientCurrentDocumentVersion(document, project.id);
-
-    const normalizedQ = q.toLowerCase();
-    const sections = await this.prisma.documentSection.findMany({
-      where: {
-        documentVersionId: currentVersion.id,
-        parseRevision: currentVersion.parseRevision,
-        normalizedText: { contains: normalizedQ }
-      },
-      orderBy: { orderIndex: "asc" },
-      take: Math.min(limit, 50)
-    });
-
-    return sections.map((section) => ({
-      sectionId: section.id,
-      anchorId: section.anchorId,
-      pageNumber: section.pageNumber,
-      headingPath: section.headingPath,
-      excerpt: section.normalizedText.slice(0, 300),
-      openTarget: {
-        targetType: "document_section" as const,
-        targetRef: {
-          documentId: document.id,
-          documentVersionId: currentVersion.id,
-          anchorId: section.anchorId,
-          ...(section.pageNumber ? { pageNumber: section.pageNumber } : {})
-        }
+      if (!config.showDocuments) {
+        throw new AppError(403, "Documents not enabled for this share", "client_share_feature_disabled");
       }
-    }));
+
+      const document = await this.assertDocumentIsShared(documentId, project.id, config);
+      const currentVersion = await this.resolveClientCurrentDocumentVersion(document, share);
+
+      const normalizedQ = q.toLowerCase();
+      const sections = await this.prisma.documentSection.findMany({
+        where: {
+          projectId: project.id,
+          documentVersionId: currentVersion.id,
+          parseRevision: currentVersion.parseRevision,
+          normalizedText: { contains: normalizedQ }
+        },
+        orderBy: { orderIndex: "asc" },
+        take: Math.min(limit, 50)
+      });
+
+      return sections.map((section) => ({
+        sectionId: section.id,
+        anchorId: section.anchorId,
+        pageNumber: section.pageNumber,
+        headingPath: section.headingPath,
+        excerpt: section.normalizedText.slice(0, 300),
+        openTarget: {
+          targetType: "document_section" as const,
+          targetRef: {
+            documentId: document.id,
+            documentVersionId: currentVersion.id,
+            anchorId: section.anchorId,
+            ...(section.pageNumber ? { pageNumber: section.pageNumber } : {})
+          }
+        }
+      }));
+    });
   }
 
   async getProvenance(rawToken: string, documentId: string, anchorId: string) {
-    const { share, project } = await this.resolveToken(rawToken);
-    const config = share.config;
+    return deliverShare(this.prisma, await this.resolveToken(rawToken), async ({ share, project }) => {
+      const config = share.config;
 
-    if (!config.showDocuments) {
-      throw new AppError(403, "Documents not enabled for this share", "client_share_feature_disabled");
-    }
-
-    const document = await this.assertDocumentIsShared(documentId, project.id, config);
-    const currentVersion = await this.resolveClientCurrentDocumentVersion(document, project.id);
-
-    const section = await this.prisma.documentSection.findFirst({
-      where: {
-        anchorId,
-        projectId: project.id,
-        documentVersionId: currentVersion.id,
-        parseRevision: currentVersion.parseRevision
+      if (!config.showDocuments) {
+        throw new AppError(403, "Documents not enabled for this share", "client_share_feature_disabled");
       }
+
+      const document = await this.assertDocumentIsShared(documentId, project.id, config);
+      const currentVersion = await this.resolveClientCurrentDocumentVersion(document, share);
+
+      const section = await this.prisma.documentSection.findFirst({
+        where: {
+          anchorId,
+          projectId: project.id,
+          documentVersionId: currentVersion.id,
+          parseRevision: currentVersion.parseRevision
+        }
+      });
+      if (!section) throw new AppError(404, "Section not found", "anchor_not_found");
+
+      // Adjacent sections (±2) from same document version
+      const adjacent = await this.prisma.documentSection.findMany({
+        where: {
+          projectId: project.id,
+          documentVersionId: section.documentVersionId,
+          parseRevision: section.parseRevision,
+          orderIndex: { gte: section.orderIndex - 2, lte: section.orderIndex + 2 },
+          id: { not: section.id }
+        },
+        orderBy: { orderIndex: "asc" }
+      });
+
+      const changeSummaries = (await clientChanges(this.prisma, share, [section.id])).slice(0, 5).map(row => row.summary);
+
+      return {
+        sectionId: section.id,
+        anchorId: section.anchorId,
+        headingPath: section.headingPath,
+        text: section.normalizedText,
+        acceptedChangeSummaries: projectSectionForClient(section, changeSummaries).acceptedChangeSummaries,
+        // No internal refs exposed in adjacentSections
+        adjacentSections: adjacent.map((s) => ({
+          sectionId: s.id,
+          anchorId: s.anchorId,
+          headingPath: s.headingPath,
+          text: s.normalizedText
+        }))
+      };
     });
-    if (!section) throw new AppError(404, "Section not found", "anchor_not_found");
-
-    // Adjacent sections (±2) from same document version
-    const adjacent = await this.prisma.documentSection.findMany({
-      where: {
-        documentVersionId: section.documentVersionId,
-        parseRevision: section.parseRevision,
-        orderIndex: { gte: section.orderIndex - 2, lte: section.orderIndex + 2 },
-        id: { not: section.id }
-      },
-      orderBy: { orderIndex: "asc" }
-    });
-
-    const changeSummaries = config.showAcceptedChangeSummaries
-      ? await this.getSectionAcceptedChangeSummaries(project.id, section.id)
-      : [];
-
-    return {
-      sectionId: section.id,
-      anchorId: section.anchorId,
-      headingPath: section.headingPath,
-      text: section.normalizedText,
-      acceptedChangeSummaries: changeSummaries,
-      // No internal refs exposed in adjacentSections
-      adjacentSections: adjacent.map((s) => ({
-        sectionId: s.id,
-        anchorId: s.anchorId,
-        headingPath: s.headingPath,
-        text: s.normalizedText
-      }))
-    };
   }
 
   // ─── Socrates ────────────────────────────────────────────────────────────────
 
-  requireSocratesEnabled(config: ClientShareConfig) {
-    if (!config.enableSocrates) {
-      throw new AppError(403, "Socrates not enabled for this share", "client_socrates_disabled");
-    }
+  requireSocratesEnabled(_config: ClientShareConfig): never {
+    throw new AppError(403, "Socrates requires signed-in project access.", "client_socrates_disabled");
   }
 
   // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-  private async getSharedDocuments(projectId: string, config: ClientShareConfig) {
-    const base = { projectId, visibility: "shared_with_client" as const };
-
-    if (config.allowedDocumentIds.length > 0) {
-      return this.prisma.document.findMany({
-        where: {
-          ...base,
-          id: { in: config.allowedDocumentIds }
-        },
-        orderBy: { updatedAt: "desc" }
-      });
-    }
-
-    return this.prisma.document.findMany({
-      where: base,
-      orderBy: { updatedAt: "desc" }
+  private async getSharedDocuments(share: ResolvedShare) {
+    const { projectId, config } = share;
+    const documents = await this.prisma.document.findMany({
+      where: { projectId, visibility: "shared_with_client", archivedAt: null,
+        ...(config.allowedDocumentIds.length ? { id: { in: config.allowedDocumentIds } } : {}) },
+      orderBy: [{ updatedAt: "desc" }, { id: "asc" }]
     });
-  }
-
-  private async countSharedDocuments(projectId: string, config: ClientShareConfig) {
-    const base = { projectId, visibility: "shared_with_client" as const };
-    if (config.allowedDocumentIds.length > 0) {
-      return this.prisma.document.count({
-        where: { ...base, id: { in: config.allowedDocumentIds } }
+    const visible: typeof documents = [];
+    for (let index = 0; index < documents.length; index += 256) {
+      const page = documents.slice(index, index + 256);
+      const versions = await this.prisma.documentVersion.findMany({
+        where: { projectId, id: { in: page.flatMap(row => row.currentVersionId ? [row.currentVersionId] : []) },
+          status: { in: ["ready", "partial"] } },
+        select: { id: true, documentId: true, parseRevision: true }
       });
+      const grants = await permittedInputs(this.prisma, share, versions.map(version => [{
+        kind: "document_version", id: version.id, revision: version.parseRevision
+      }]));
+      const owners = new Map(versions.filter((_, i) => grants[i]).map(row => [row.id, row.documentId]));
+      visible.push(...page.filter(row => row.currentVersionId && owners.get(row.currentVersionId) === row.id));
     }
-    return this.prisma.document.count({ where: base });
+    return visible;
   }
 
   private async assertDocumentIsShared(
@@ -392,7 +383,7 @@ export class ClientViewService {
     config: ClientShareConfig
   ) {
     const document = await this.prisma.document.findFirst({
-      where: { id: documentId, projectId, visibility: "shared_with_client" }
+      where: { id: documentId, projectId, archivedAt: null, visibility: "shared_with_client" }
     });
 
     if (!document) {
@@ -409,8 +400,9 @@ export class ClientViewService {
 
   private async resolveClientCurrentDocumentVersion(
     document: { id: string; currentVersionId: string | null },
-    projectId: string
+    share: ResolvedShare
   ) {
+    const { projectId } = share;
     if (!document.currentVersionId) {
       throw new AppError(404, "Document version not available", "document_version_not_found");
     }
@@ -435,92 +427,39 @@ export class ClientViewService {
       );
     }
 
+    if (!(await permittedInputs(this.prisma, share, [[{
+      kind: "document_version", id: currentVersion.id, revision: currentVersion.parseRevision,
+      hash: currentVersion.checksumSha256
+    }]]))[0]) throw new AppError(404, "Document not found", "client_document_not_shared");
     return currentVersion;
   }
 
-  private async getSectionAcceptedChangeSummaries(projectId: string, sectionId: string): Promise<string[]> {
-    const links = await this.prisma.specChangeLink.findMany({
-      where: {
-        projectId,
-        linkType: "document_section",
-        linkRefId: sectionId,
-        proposal: { status: "accepted" }
-      },
-      include: {
-        proposal: { select: { summary: true } }
-      },
-      take: 5
+  private async clientNodeLinks(share: ResolvedShare, artifactVersionId: string) {
+    const documents = await this.getSharedDocuments(share);
+    const versions = await this.prisma.documentVersion.findMany({
+      where: { projectId: share.projectId, id: { in: documents.flatMap(d => d.currentVersionId ? [d.currentVersionId] : []) },
+        status: { in: ["ready", "partial"] } },
+      select: { id: true, parseRevision: true }
     });
-    return links.map((link) => link.proposal.summary);
-  }
-
-  private async getClientSafeNodeIds(
-    projectId: string,
-    artifactVersionId: string,
-    config: ClientShareConfig
-  ): Promise<Set<string>> {
-    // Nodes are client-safe if they are supported by at least one shared_with_client document section
-    const documents = await this.prisma.document.findMany({
-      where: {
-        projectId,
-        visibility: "shared_with_client",
-        ...(config.allowedDocumentIds.length > 0 ? { id: { in: config.allowedDocumentIds } } : {})
-      },
-      select: { id: true, currentVersionId: true }
-    });
-
-    const currentVersionIds = documents
-      .map((document) => document.currentVersionId)
-      .filter((value): value is string => Boolean(value));
-
-    if (currentVersionIds.length === 0) return new Set();
-
-    const sharedVersionIds = await this.prisma.documentVersion
-      .findMany({
-        where: {
-          id: { in: currentVersionIds },
-          projectId,
-          status: { in: ["ready", "partial"] }
-        },
-        select: { id: true, parseRevision: true }
-      })
-      .then((versions) => versions.map((v) => ({ id: v.id, parseRevision: v.parseRevision })));
-
-    if (sharedVersionIds.length === 0) return new Set();
-
-    const sharedSectionIds = await this.prisma.documentSection
-      .findMany({
-        where: {
-          projectId,
-          OR: sharedVersionIds.map((version) => ({
-            documentVersionId: version.id,
-            parseRevision: version.parseRevision
-          }))
-        },
-        select: { id: true }
-      })
-      .then((sections) => new Set(sections.map((s) => s.id)));
-
     const links = await this.prisma.brainSectionLink.findMany({
-      where: {
-        projectId,
-        artifactVersionId
-      },
+      where: { projectId: share.projectId, artifactVersionId },
       select: { brainNodeId: true, documentSectionId: true }
     });
-
-    const linkedSectionsByNode = new Map<string, string[]>();
-    for (const link of links) {
-      linkedSectionsByNode.set(link.brainNodeId, [
-        ...(linkedSectionsByNode.get(link.brainNodeId) ?? []),
-        link.documentSectionId
-      ]);
+    const sections = versions.length && links.length ? await this.prisma.documentSection.findMany({
+      where: { projectId: share.projectId, id: { in: [...new Set(links.map(link => link.documentSectionId))] },
+        OR: versions.map(row => ({ documentVersionId: row.id, parseRevision: row.parseRevision })) },
+      select: { id: true }
+    }) : [];
+    const allowed = new Set(sections.map(row => row.id));
+    const denied = new Set<string>();
+    const byNode = new Map<string, Set<string>>();
+    for (const { brainNodeId, documentSectionId } of links) {
+      if (!allowed.has(documentSectionId)) denied.add(brainNodeId);
+      const ids = byNode.get(brainNodeId) ?? new Set<string>();
+      ids.add(documentSectionId);
+      byNode.set(brainNodeId, ids);
     }
-
-    return new Set(
-      [...linkedSectionsByNode.entries()]
-        .filter(([, sectionIds]) => sectionIds.length > 0 && sectionIds.every((sectionId) => sharedSectionIds.has(sectionId)))
-        .map(([brainNodeId]) => brainNodeId)
-    );
+    for (const id of denied) byNode.delete(id);
+    return byNode;
   }
 }

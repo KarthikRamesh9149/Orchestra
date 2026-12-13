@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { withAuthenticatedRequest } from "../src/lib/auth/request-context.js";
+import { lockAccountSession } from "../src/lib/auth/session-revocation.js";
 import { AuthService } from "../src/modules/auth/service.js";
 import { hashPassword, verifyPassword } from "../src/lib/auth/password.js";
 
@@ -13,6 +15,25 @@ const env = {
 } as any;
 
 describe("account verification and password security", () => {
+  it("checks the exact authenticated account and both expiry clocks through the operation", async () => {
+    const request = { userId: "user", orgId: "org", sessionId: "family", organizationMembershipId: "grant",
+      accessExpiresAt: Date.now() / 1000 + 80 };
+    const db = { $queryRaw: vi.fn().mockResolvedValue([{ expiresAt: new Date(Date.now() + 120000) }]) };
+    const run = () => lockAccountSession(db as never, "user", "org");
+    for (const change of [{ userId: "wrong" }, { orgId: "other" }, { sessionId: undefined },
+      { organizationMembershipId: undefined }, { accessExpiresAt: undefined }, { accessExpiresAt: 0 }])
+      await expect(withAuthenticatedRequest({ ...request, ...change }, run)).rejects.toMatchObject({ code: "session_revoked" });
+    db.$queryRaw.mockResolvedValueOnce([]).mockResolvedValueOnce([{ expiresAt: new Date(0) }]);
+    for (let i = 0; i < 2; i++) await expect(withAuthenticatedRequest(request, run)).rejects.toMatchObject({ code: "session_revoked" });
+    const finish = await withAuthenticatedRequest(request, run);
+    expect(finish).toBeTypeOf("function");
+    finish!();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(request.accessExpiresAt * 1000);
+    try {
+      expect(() => finish!()).toThrowError(expect.objectContaining({ code: "session_revoked" }));
+    } finally { clock.mockRestore(); }
+  });
+
   it("stores only the verification-token hash and deletes it when email delivery fails", async () => {
     let createData: any;
     const prisma: any = {
@@ -74,6 +95,7 @@ describe("account verification and password security", () => {
         update: vi.fn(async ({ data }: any) => { newHash = data.passwordHash; })
       },
       refreshToken: { updateMany: vi.fn(async () => ({ count: 3 })) },
+      $queryRaw: vi.fn(async () => [{ id: "active" }]),
       $transaction: vi.fn(async (callback: any) => callback(prisma))
     };
     const audit = { record: vi.fn(), recordWithClient: vi.fn() } as any;
@@ -81,6 +103,12 @@ describe("account verification and password security", () => {
     await expect(service.changePassword({ userId: "user-1", orgId: "org-secondary", currentPassword: "CurrentPassword123!", newPassword: "NewPassword456!" })).resolves.toEqual({ changed: true, sessionsRevoked: true });
     expect(prisma.user.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ organizationMemberships: { some: { organizationId: "org-secondary", isActive: true } } }) }));
     expect(await verifyPassword("NewPassword456!", newHash)).toBe(true);
+    prisma.$queryRaw.mockResolvedValueOnce([]);
+    await expect(service.changePassword({ userId: "user-1", orgId: "org-secondary",
+      currentPassword: "CurrentPassword123!", newPassword: "NewPassword456!" }))
+      .rejects.toMatchObject({ code: "current_password_invalid" });
+    expect(prisma.user.update).toHaveBeenCalledTimes(1);
+    expect(prisma.refreshToken.updateMany).toHaveBeenCalledTimes(1);
     expect(prisma.refreshToken.updateMany).toHaveBeenCalledWith({ where: { userId: "user-1", revokedAt: null }, data: { revokedAt: expect.any(Date), revokeReason: "password_changed" } });
   });
 });

@@ -1,4 +1,5 @@
-import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
+import { AnimatePresence, motion } from "framer-motion";
+import { useMotionPreference } from "../hooks/useMotionPreference";
 import {
   ArrowUp,
   Paperclip,
@@ -8,7 +9,7 @@ import {
   ThumbsUp,
   TriangleAlert,
 } from "lucide-react";
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { SocratesLogo } from "../components/ui/SocratesLogo";
 import { useToastStore } from "../components/ui/Toaster";
@@ -17,6 +18,7 @@ import { ApiError } from "../lib/api/client";
 import {
   cancelSocratesV1,
   getSocratesHistory,
+  isSocratesAccessDenied,
   listSocratesSessions,
   prewarmSocratesV1,
   streamSocratesV1,
@@ -24,14 +26,20 @@ import {
   createDocumentUploadOperationId,
   reconcileDocumentUpload,
   type SocratesHistoryMessage,
+  type SocratesQuestionSource,
   type SocratesScope,
   type SocratesSessionSummary,
 } from "../lib/api/socrates";
 import { resolveOpenTarget, safeMarkdownUrl, targetForCitation, type ResolvedOpenTarget } from "../lib/socratesPresentation";
 import { saveSocratesFeedback, type SocratesFeedbackReason } from "../lib/api/feedback";
-import { DeepResearchButton, DeepResearchMinimizedPill, DeepResearchModal } from "../components/socrates/DeepResearch";
 import {
+  DeepResearchButton, DeepResearchMinimizedPill, DeepResearchModal, discardResearchStart,
+  isResearchRunId, type DeepResearchPhase, type PendingResearchStart,
+} from "../components/socrates/DeepResearch";
+import {
+  CHAT_MESSAGE_LIMIT,
   chatDraftKey,
+  suggestQuestion,
   useChatStore,
   makeMessageId,
   type Citation,
@@ -49,11 +57,58 @@ interface ActiveChatRequest {
   controller: AbortController;
   assistantMessageId: string | null;
   partialAnswer: string;
+  invalidated?: boolean;
+  completionRead?: Promise<SocratesHistoryMessage[]>;
   cancelRequested: boolean;
   cancelPromise: Promise<boolean> | null;
 }
 
 const activeChatRequests = new Map<string, ActiveChatRequest>();
+// The router can replace the whole page as well as the composer. Every new
+// selection gets a fresh object. Never retain an old selection or write focus
+// instructions to storage, the URL or history.
+const firstTurnFocus = new WeakMap<Record<string, string | null>, number>();
+// A first-turn Stop can finish before the newly assigned session has mounted.
+// Carry only its acknowledgement across that single handoff, never any text.
+let firstTurnStop: {sessionId: string; assistantId: string; confirmed: boolean} | null = null;
+const stopStatus = (confirmed: boolean) => confirmed
+  ? "Response stopped." : "Cancellation wasn’t confirmed. Reload to check the response.";
+// A later route read, permission failure or send supersedes a pending
+// reconciliation. An older promise must not restore content after withdrawal.
+const reconciliationReads = new Map<string, AbortController>();
+function cancelReconciliation(sessionId: string) {
+  reconciliationReads.get(sessionId)?.abort();
+  reconciliationReads.delete(sessionId);
+}
+function withdrawRequest(sessionId: string) {
+  if (firstTurnStop?.sessionId === sessionId) firstTurnStop = null;
+  cancelReconciliation(sessionId);
+  const request = activeChatRequests.get(sessionId);
+  if (!request) return;
+  request.invalidated = true;
+  request.partialAnswer = "";
+  request.baseMessages = [];
+  activeChatRequests.delete(sessionId);
+  request.controller.abort();
+}
+
+// A first turn can move from /chat to /chat/:id before a read settles.
+// Apply project authorization results even after the initiating route unmounts.
+function sourceWithdrawn(error: ApiError) {
+  return error.status !== 401 && error.status !== 403 &&
+    (error.code === "source_access_changed" || error.code === "socrates_message_not_found" ||
+      (error.status === 404 && error.code === "socrates_feedback_message_not_found"));
+}
+
+function handleChatDenial(projectId: string, error: unknown) {
+  if (!isSocratesAccessDenied(error)) return false;
+  const chat = useChatStore.getState();
+  if (sourceWithdrawn(error)) chat.invalidateSources(projectId);
+  else if (error.status === 404 && ["session_not_found", "socrates_session_not_found"].includes(error.code)) return false;
+  else chat.revokeProjectAccess(projectId, error.message);
+  return true;
+}
+
 const streamObservers = new Set<() => void>();
 let streamPaintPending = false;
 function publishStream() {
@@ -67,10 +122,11 @@ function publishStream() {
 // Identity resets must stop work even while no chat route is mounted.
 useChatStore.subscribe((state, previous) => {
   if (state.generation === previous.generation && state.projectId === previous.projectId) return;
+  firstTurnStop = null;
+  for (const id of reconciliationReads.keys()) cancelReconciliation(id);
   for (const [id, request] of activeChatRequests) {
     if (request.generation !== state.generation || request.projectId !== state.projectId) {
-      request.controller.abort();
-      activeChatRequests.delete(id);
+      withdrawRequest(id);
     }
   }
   publishStream();
@@ -89,7 +145,35 @@ function AnswerMarkdown({ content, streaming = false, citations, openTargets, pr
   );
 }
 
-function historyMessageToUi(message: SocratesHistoryMessage): Message | null {
+// Older providers could write arbitrary follow-ups and warning text. A
+// server-generated degradation notice is independent of that channel.
+function answerGuidance(payload?: SocratesHistoryMessage["answerPayloadJson"]) {
+  const model = payload?.modelMetadata;
+  if (model?.provider && model.provider !== "deterministic" && !model.degraded && model.guidanceVersion !== 1) {
+    return { suggestions: [], limitations: [] };
+  }
+  return { suggestions: payload?.suggested_prompts ?? [], limitations: payload?.limitations ?? [] };
+}
+
+// A history row can be shown without being eligible to seed another chat.
+// Only a unique user-authored turn in this session can carry a question pin.
+function consistentQuestionHistory(sessionId: string, rows: SocratesHistoryMessage[]) {
+  const guid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
+  return guid.test(sessionId) && rows.every(row => row.sessionId === sessionId && guid.test(row.id)) &&
+    new Set(rows.map(row => row.id.toLowerCase())).size === rows.length;
+}
+
+function reusableQuestion(message: SocratesHistoryMessage) {
+  return message.role === "user" && !message.withheld && message.answerPayloadJson === null &&
+    (message.responseStatus === null || message.responseStatus === "completed") &&
+    !message.citations?.length && !message.openTargets?.length && !message.feedback?.length && !!message.content.trim();
+}
+
+function historyMessageToUi(message: SocratesHistoryMessage, canReview: boolean): Message | null {
+  if (message.withheld) return {
+    id: message.id, role: message.role, timestamp: message.createdAt, withheld: true,
+    content: "This message is unavailable because its sources or permissions changed or could not be verified. Ask again to check current evidence.",
+  };
   if (message.role === "assistant" && message.responseStatus === "streaming" && !message.content.trim()) return null;
   const payload = message.answerPayloadJson;
   const citations = payload?.citations?.length
@@ -123,11 +207,11 @@ function historyMessageToUi(message: SocratesHistoryMessage): Message | null {
     content: message.content.trim() || (message.responseStatus === "failed" ? FAILED_ANSWER : ""),
     timestamp: message.createdAt,
     isError: message.responseStatus === "failed",
+    originalQuestion: canReview && reusableQuestion(message),
     citations,
     openTargets,
-    suggestions: payload?.suggested_prompts ?? [],
+    ...answerGuidance(payload),
     confidence: payload?.confidence,
-    limitations: payload?.limitations ?? [],
     artifact: payload?.artifact ?? undefined,
     sourceStates: payload?.sourceStates ?? {},
     modelMetadata: payload?.modelMetadata ?? {},
@@ -147,11 +231,22 @@ function summaryToConversation(summary: SocratesSessionSummary): Conversation {
   };
 }
 
-function historyToConversation(sessionId: string, history: SocratesHistoryMessage[], summary?: SocratesSessionSummary): Conversation {
+function historyToConversation(sessionId: string, history: SocratesHistoryMessage[]): Conversation {
+  // Reject an ambiguous transcript before it can publish a question,
+  // reply, preview, or duplicate keyboard target. UUID case is immaterial.
+  const seen = new Set<string>();
+  for (const row of history) {
+    const id = typeof row?.id === "string" ? row.id.toLowerCase() : "";
+    if (!id || /\s/.test(id) || seen.has(id) || (row.sessionId && row.sessionId !== sessionId)) {
+      throw new ApiError({ status: 409, code: "ambiguous_history", message: "The conversation could not be verified." });
+    }
+    seen.add(id);
+  }
   // Treat the server response as authoritative, but normalize ordering here as
   // a final guard against cache/proxy reordering and same-timestamp rows.
+  const canReview = consistentQuestionHistory(sessionId, history);
   const messages = history
-    .map(historyMessageToUi)
+    .map(row => historyMessageToUi(row, canReview))
     .filter((message): message is Message => Boolean(message))
     .sort((left, right) => {
       const timestampOrder = Date.parse(left.timestamp) - Date.parse(right.timestamp);
@@ -163,9 +258,9 @@ function historyToConversation(sessionId: string, history: SocratesHistoryMessag
   const latest = messages[messages.length - 1];
   return {
     id: sessionId,
-    title: summary?.title ?? firstUser?.content.slice(0, 72) ?? "Socrates chat",
-    preview: summary?.preview ?? latest?.content.slice(0, 120) ?? "",
-    timestamp: summary?.updatedAt ?? latest?.timestamp ?? new Date().toISOString(),
+    title: firstUser?.content.slice(0, 72) ?? "Socrates chat",
+    preview: latest?.content.slice(0, 120) ?? "",
+    timestamp: latest?.timestamp ?? new Date().toISOString(),
     messageCount: history.length,
     hasArtifacts: messages.some((message) => Boolean(message.artifact)),
     messages,
@@ -203,6 +298,7 @@ function requestServerCancellation(projectId: string, sessionId: string, request
 // ─── Typing indicator ─────────────────────────────────────────────────────────
 
 function TypingIndicator() {
+  const reduceMotion = useMotionPreference();
   return (
     <div className="flex items-center gap-2 py-1" role="status" aria-live="polite">
       <span className="flex items-center gap-1.5" aria-hidden="true">
@@ -211,7 +307,7 @@ function TypingIndicator() {
             key={i}
             className="h-2 w-2 rounded-full"
             style={{ background: "var(--teal)" }}
-            animate={{ scale: [0.5, 1, 0.5], opacity: [0.3, 1, 0.3] }}
+            animate={reduceMotion ? undefined : { scale: [0.5, 1, 0.5], opacity: [0.3, 1, 0.3] }}
             transition={{ duration: 0.9, repeat: Infinity, delay: i * 0.3, ease: "easeInOut" }}
           />
         ))}
@@ -232,17 +328,17 @@ function formatTime(iso: string) {
 }
 
 const UserMessage = memo(function UserMessage({ msg }: { msg: Message }) {
-  const prefersReducedMotion = useReducedMotion();
+  const prefersReducedMotion = useMotionPreference();
   return (
     <motion.div
-      initial={{ opacity: 0, y: 8 }}
+      initial={prefersReducedMotion ? false : { opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0 }}
       transition={prefersReducedMotion ? { duration: 0 } : { duration: 0.2, ease: "easeOut" }}
       className="flex justify-end"
     >
       <div className="max-w-[90%] sm:max-w-[65%]">
         <div className="rounded-2xl rounded-br-md px-4 py-3" style={{ background: "var(--bg-hover)", border: "1px solid var(--border-soft)" }}>
-          <p className="font-sans text-[14px] leading-relaxed text-[var(--text-default)]">{msg.content}</p>
+          <p id={`question-${msg.id}`} className="font-sans text-[14px] leading-relaxed text-[var(--text-default)]">{msg.content}</p>
         </div>
         <p className="mt-1 text-right font-mono text-[10px] text-[var(--text-muted)]">{formatTime(msg.timestamp)}</p>
       </div>
@@ -299,7 +395,7 @@ function extractEvidenceFallback(msg: Message) {
   if (msg.isStreaming || !msg.modelMetadata?.degraded) return null;
   // Persisted answers and non-UI clients keep the full server explanation.
   // Move that exact opening note into the one visible warning on this view.
-  const note = /^## Evidence-only fallback\r?\n\r?\n(The AI synthesis provider is unavailable,[^\r\n]+)\r?\n\r?\n(?=\S)/.exec(msg.content);
+  const note = /^## Evidence-only fallback\r?\n\r?\n(The AI synthesis provider is unavailable,[^\r\n]+|I could not verify the generated answer against its citations\. Review these excerpts before using them\.)\r?\n\r?\n(?=\S)/.exec(msg.content);
   return note ? { explanation: note[1], body: msg.content.slice(note[0].length) } : null;
 }
 
@@ -312,11 +408,11 @@ const AssistantMessage = memo(function AssistantMessage({
 }: {
   msg: Message;
   isTyping?: boolean;
-  onSuggestion?: (prompt: string) => void;
+  onSuggestion?: (prompt: string, messageId: string) => void;
   projectId?: string;
   sessionId?: string;
 }) {
-  const prefersReducedMotion = useReducedMotion();
+  const prefersReducedMotion = useMotionPreference();
   const [citationOpen, setCitationOpen] = useState<number | null>(null);
   const [feedback, setFeedback] = useState(msg.feedback);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
@@ -324,6 +420,8 @@ const AssistantMessage = memo(function AssistantMessage({
   const [correctionText, setCorrectionText] = useState(msg.feedback?.correctionText ?? "");
   const [feedbackBusy, setFeedbackBusy] = useState(false);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const feedbackRequest = useRef<symbol | null>(null);
+  useLayoutEffect(() => () => { feedbackRequest.current = null; }, [projectId, sessionId, msg.id]);
   const openTargets = msg.openTargets ?? [];
   const citationTargets = new Set((msg.citations ?? []).map((citation) => targetForCitation(citation, openTargets)));
   const standaloneTargets = openTargets.filter((target) => !citationTargets.has(target));
@@ -335,6 +433,15 @@ const AssistantMessage = memo(function AssistantMessage({
   const evidenceQuote = primarySource ? singleCitation?.excerpt : undefined;
   const { warnings, details } = msg.isStreaming ? { warnings: [], details: [] } : answerNotices(msg);
   const fallback = extractEvidenceFallback(msg);
+  const sectionLinks = standaloneTargets.length > 0 && (
+    <div className="mt-3 flex flex-wrap items-center gap-3" aria-label="Evidence links">
+      {standaloneTargets.map((target, index) => (
+        <OpenTargetLink key={target.id ?? `${target.targetType}-${index}`} target={target} />
+      ))}
+    </div>
+  );
+  const groupSections = fallback && msg.citations?.some(c => targetForCitation(c, openTargets)) &&
+    standaloneTargets.length > 2 && standaloneTargets.every(target => target.targetType === "live_doc_section" && resolveOpenTarget(target));
   const degraded = msg.modelMetadata?.degraded;
   const evidenceOnly = fallback || msg.citations?.length || warnings.some((warning) => /evidence.only|retrieved evidence/i.test(warning));
   const warningPanel = !msg.isStreaming && (warnings.length > 0 || degraded) ? (
@@ -355,7 +462,16 @@ const AssistantMessage = memo(function AssistantMessage({
   ) : null;
 
   const submitFeedback = async (reason: SocratesFeedbackReason, correction?: string) => {
-    if (!projectId || !sessionId || feedbackBusy) return;
+    if (!projectId || !sessionId || feedbackBusy || feedbackRequest.current) return;
+    const request = Symbol();
+    const {generation} = useChatStore.getState();
+    const current = () => {
+      const chat = useChatStore.getState();
+      return feedbackRequest.current === request && chat.generation === generation &&
+        chat.projectId === projectId && chat.activeId === sessionId && !chat.accessError;
+    };
+    feedbackRequest.current = request;
+    if (!current()) { feedbackRequest.current = null; return; }
     setFeedbackBusy(true);
     setFeedbackError(null);
     try {
@@ -363,18 +479,28 @@ const AssistantMessage = memo(function AssistantMessage({
         reason,
         correctionText: correction?.trim() || null,
       });
+      if (!current()) return;
       setFeedback(saved);
       setFeedbackOpen(false);
     } catch (caught) {
+      if (!current() || handleChatDenial(projectId, caught)) return;
+      if (caught instanceof ApiError && caught.status === 404) {
+        // A deleted session loses its draft. Other personal drafts remain.
+        const chat = useChatStore.getState();
+        chat.removeConversation(projectId, sessionId);
+        chat.invalidateSources(projectId);
+        return;
+      }
       setFeedbackError(caught instanceof Error ? caught.message : "Feedback could not be saved.");
     } finally {
-      setFeedbackBusy(false);
+      if (current()) setFeedbackBusy(false);
+      if (feedbackRequest.current === request) feedbackRequest.current = null;
     }
   };
 
   return (
     <motion.div
-      initial={{ opacity: 0, y: 8 }}
+      initial={prefersReducedMotion ? false : { opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0 }}
       transition={prefersReducedMotion ? { duration: 0 } : { duration: 0.2, ease: "easeOut" }}
       className="flex flex-col gap-2"
@@ -431,13 +557,14 @@ const AssistantMessage = memo(function AssistantMessage({
                 );})}
               </div>
             )}
-            {standaloneTargets.length > 0 && (
-              <div className="mt-3 flex flex-wrap items-center gap-3" aria-label="Evidence links">
-                {standaloneTargets.map((target, index) => (
-                  <OpenTargetLink key={target.id ?? `${target.targetType}-${index}`} target={target} />
-                ))}
-              </div>
-            )}
+            {groupSections ? (
+              <details className="desk-answer-details">
+                <summary className="cursor-pointer text-xs text-[var(--text-muted)]">
+                  Related Live Doc sections ({standaloneTargets.length})
+                </summary>
+                {sectionLinks}
+              </details>
+            ) : sectionLinks}
             {!degraded ? warningPanel : null}
             {!msg.isStreaming && (details.length > 0 || evidenceQuote || (msg.confidence && msg.citations?.length)) ? (
               <details className="desk-answer-details">
@@ -463,7 +590,7 @@ const AssistantMessage = memo(function AssistantMessage({
                   <button
                     key={i}
                     type="button"
-                    onClick={() => onSuggestion(prompt)}
+                    onClick={() => onSuggestion(prompt, msg.id)}
                     className="flex items-center gap-1.5 rounded-full border px-3 py-1.5 transition-all duration-150 hover:-translate-y-px hover:border-[var(--terracotta)]"
                     style={{ borderColor: "var(--border-soft)", background: "var(--bg-card)" }}
                   >
@@ -497,6 +624,8 @@ const AssistantMessage = memo(function AssistantMessage({
 const SOURCE_SCOPES: SocratesScope[] = ["All", "Slack", "GitHub", "Docs"];
 
 interface ChatInputProps {
+  focusDraft: boolean;
+  conversationId?: string;
   value: string;
   onChange: (v: string) => void;
   onSend: () => void;
@@ -511,6 +640,8 @@ interface ChatInputProps {
 }
 
 function ChatInput({
+  focusDraft,
+  conversationId,
   value,
   onChange,
   onSend,
@@ -524,32 +655,63 @@ function ChatInput({
   isUploading,
 }: ChatInputProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const composerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [focused, setFocused] = useState(false);
+  const tooLong = value.length > CHAT_MESSAGE_LIMIT;
+  const sendDisabled = !isGenerating && (tooLong || !value.trim() || attachDisabled);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const {projectId, generation, lastActiveByProject: selection} = useChatStore.getState();
+    const resume = projectId && conversationId && selection[projectId] === conversationId &&
+      firstTurnFocus.get(selection) === generation;
+    firstTurnFocus.delete(selection);
+    if (focusDraft || (resume && document.activeElement === document.body)) {
+      textareaRef.current?.focus({preventScroll:true});
+    }
+  }, [focusDraft, conversationId]);
+
+  useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 144)}px`;
-  }, [value]);
+    const sizeComposer = () => {
+      const short = window.innerHeight <= 520;
+      el.style.height = "auto";
+      el.style.height = `${Math.min(el.scrollHeight, short ? Math.max(42, window.innerHeight * 0.18) : 144)}px`;
+      // Keep the editing controls together when a quote or additional lines
+      // grow the field. Leave readers alone while they are reading an answer.
+      if (short && document.activeElement === el) {
+        const panel = el.closest<HTMLElement>("[data-chat-scroll]");
+        const card = composerRef.current?.getBoundingClientRect();
+        if (!panel || !card) return;
+        const viewport = panel.getBoundingClientRect();
+        if (card.top < viewport.top || card.height > viewport.height) panel.scrollTop += card.top - viewport.top;
+        else if (card.bottom > viewport.bottom) panel.scrollTop += card.bottom - viewport.bottom;
+      }
+    };
+    sizeComposer();
+    window.addEventListener("resize", sizeComposer);
+    return () => window.removeEventListener("resize", sizeComposer);
+  }, [value, focused]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       if (isGenerating) onStop();
-      else onSend();
+      else if (!sendDisabled) onSend();
     }
   };
 
   return (
     <div
-      className="flex-shrink-0 pb-3 pt-3 sm:pb-6"
+      className="flex-shrink-0 pb-3 pt-3 sm:pb-6 [@media(max-height:520px)]:py-1"
       style={{ background: "linear-gradient(to top, var(--bg-page) 60%, transparent)" }}
     >
       <div className="mx-auto max-w-[720px] px-3 sm:px-6">
         <div
-          className="rounded-2xl border transition-all duration-150"
+          ref={composerRef}
+          data-socrates-composer=""
+          className="rounded-2xl border transition-all duration-150 [@media(max-height:520px)]:!p-2"
           style={{
             background: "var(--bg-card)",
             borderColor: focused ? "var(--terracotta)" : "var(--border-soft)",
@@ -561,6 +723,9 @@ function ChatInput({
         >
           <textarea
             ref={textareaRef}
+            aria-label="Ask Socrates anything about your project…"
+            aria-invalid={tooLong || undefined}
+            aria-describedby={tooLong ? "chat-message-limit" : undefined}
             value={value}
             onChange={(e) => {
               onChange(e.target.value);
@@ -570,13 +735,16 @@ function ChatInput({
             onBlur={() => setFocused(false)}
             placeholder="Ask Socrates anything about your project…"
             rows={1}
-            className="w-full resize-none bg-transparent font-sans text-[14px] outline-none"
+            className="w-full resize-none bg-transparent font-sans text-[14px] outline-none [@media(max-height:520px)]:block"
             style={{
               color: "var(--text-default)",
               maxHeight: 144,
               overflowY: "auto",
             }}
           />
+          {tooLong && <p id="chat-message-limit" role="alert" className="mt-1 text-xs text-[var(--terracotta-text)]">
+            Your message has {value.length.toLocaleString("en-US")} characters. Shorten it to {CHAT_MESSAGE_LIMIT.toLocaleString("en-US")} or fewer to send.
+          </p>}
           <div className="mt-2 flex flex-col items-stretch gap-2 sm:flex-row sm:items-center sm:justify-between">
             {/* Source scope toggles + Deep Research */}
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -621,11 +789,7 @@ function ChatInput({
                 className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-default)] disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {isUploading ? (
-                  <motion.span
-                    className="h-3.5 w-3.5 rounded-full border-2 border-current border-t-transparent"
-                    animate={{ rotate: 360 }}
-                    transition={{ duration: 0.7, repeat: Infinity, ease: "linear" }}
-                  />
+                  <span aria-hidden className="h-3.5 w-3.5 rounded-full border-2 border-current border-t-transparent motion-safe:animate-spin" />
                 ) : (
                   <Paperclip size={14} strokeWidth={1.7} />
                 )}
@@ -636,12 +800,12 @@ function ChatInput({
                 whileHover={{ scale: value.trim() || isGenerating ? 1.06 : 1 }}
                 whileTap={{ scale: 0.94 }}
                 onClick={isGenerating ? onStop : onSend}
-                disabled={!value.trim() && !isGenerating}
+                disabled={sendDisabled}
                 className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full text-white transition-all"
                 style={{
                   background: value.trim() || isGenerating ? "var(--terracotta)" : "var(--text-default)",
-                  opacity: !value.trim() && !isGenerating ? 0.25 : 1,
-                  cursor: !value.trim() && !isGenerating ? "not-allowed" : "pointer",
+                  opacity: sendDisabled ? 0.25 : 1,
+                  cursor: sendDisabled ? "not-allowed" : "pointer",
                 }}
               >
                 {isGenerating ? (
@@ -665,7 +829,7 @@ function ArtifactsHero() {
   return (
     <div className="flex max-w-full flex-col items-center text-center">
       <p className="mb-3 text-sm font-medium text-[var(--text-muted)]">Ask your project</p>
-      <h1 data-testid="socrates-hero-word" className="font-sans text-[clamp(2.5rem,6vw,5.5rem)] font-semibold leading-none tracking-[-0.075em] text-[var(--text-default)]">
+      <h1 data-testid="socrates-hero-word" className="font-sans text-[clamp(2.375rem,6vw,5.5rem)] font-semibold leading-none tracking-[-0.075em] text-[var(--text-default)]">
         Socrates
       </h1>
       <div className="mt-5 h-px w-12 bg-[var(--terracotta-text)]" aria-hidden="true"/>
@@ -688,7 +852,7 @@ const SUGGESTION_POOL = [
 
 function RotatingSuggestion({ paused, onSelect }: { paused: boolean; onSelect: (p: string) => void }) {
   const [index, setIndex] = useState(0);
-  const prefersReducedMotion = useReducedMotion();
+  const prefersReducedMotion = useMotionPreference();
   const [focused, setFocused] = useState(false);
 
   useEffect(() => {
@@ -730,11 +894,54 @@ function RotatingSuggestion({ paused, onSelect }: { paused: boolean; onSelect: (
 // ─── Chat page ────────────────────────────────────────────────────────────────
 
 export function ChatPage() {
+  const { activeProject, user } = useAuth();
+  const path = useParams<{ "*": string }>()["*"];
+  const [params] = useSearchParams();
+  const denied = useChatStore(state => state.projectId === activeProject?.id ? state.accessError : null);
+  const generation = useChatStore(state => state.generation);
+  // A denial from the rail, a background stream or this route must unmount
+  // the same composer and dispose of its uploads, dialogs and local excerpts.
+  if (denied) return <HistoryError message={denied} retry={() => useChatStore.setState({accessError: null})} />;
+  return <WorkspaceChat key={JSON.stringify([user?.id, user?.orgId, activeProject?.id, activeProject?.projectRole, generation])}
+    routeKey={JSON.stringify([path, params.getAll("message")])} />;
+}
+
+function WorkspaceChat({routeKey}: {routeKey: string}) {
+  // Keep only a pending receipt and navigation ID across chat threads.
+  // Reports still require fresh reads. Changing authority discards both.
+  const pendingStart: PendingResearchStart = useRef(null);
+  useLayoutEffect(() => () => discardResearchStart(pendingStart), []);
+  const [recentRunId, rememberRun] = useState<string | null>(null);
+  return <ProjectChat key={routeKey} pendingStart={pendingStart} recentRunId={recentRunId} onRememberRun={rememberRun} />;
+}
+
+function HistoryError({message, retry}: {message: string; retry: () => void}) {
+  const description = useId();
+  const action = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (document.activeElement === document.body) action.current?.focus();
+  }, []);
+  return (
+    <div className="flex h-full items-center justify-center px-6" role="alert">
+      <div className="max-w-md rounded-xl border border-[rgba(200,74,74,0.35)] bg-[rgba(200,74,74,0.05)] px-5 py-4 text-center">
+        <TriangleAlert className="mx-auto mb-2" size={18} style={{ color: "#C84A4A" }} />
+        <p id={description} className="font-sans text-[14px] text-[var(--text-default)]">{message}</p>
+        <button ref={action} aria-describedby={description} className="desk-secondary mt-3" type="button" onClick={retry}>Retry history</button>
+      </div>
+    </div>
+  );
+}
+
+function ProjectChat({pendingStart, recentRunId, onRememberRun}: {
+  pendingStart: PendingResearchStart;
+  recentRunId: string | null;
+  onRememberRun: (id: string | null) => void;
+}) {
   const chatParams = useParams<{ "*": string }>();
   const conversationId = chatParams["*"]?.split("/")[0] || undefined;
   const [searchParams, setSearchParams] = useSearchParams();
-  const researchParam = searchParams.get("researchRun");
-  const savedResearchRun = researchParam && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(researchParam) ? researchParam : null;
+  const researchParams = searchParams.getAll("researchRun");
+  const savedResearchRun = researchParams.length === 1 && isResearchRunId(researchParams[0]) ? researchParams[0] : null;
   const setResearchRun = (id: string | null) => setSearchParams(current => {
     const next = new URLSearchParams(current);
     if (id) next.set("researchRun", id); else next.delete("researchRun");
@@ -761,11 +968,26 @@ export function ChatPage() {
       : null
   );
   const addToast = useToastStore((s) => s.add);
-  const prefersReducedMotion = useReducedMotion();
+  const prefersReducedMotion = useMotionPreference();
 
   const [messages, setMessages] = useState<Message[]>([]);
   const [isTyping, setIsTyping] = useState(false);
-  const [input, setInput] = useState(storedDraft);
+  // Older inbound links may still include a question. Consume it once,
+  // remove it from history, and preserve the user's draft across reloads.
+  const legacyQuestion = searchParams.get("prefill")?.trim();
+  const sourceQuestion = useRef<ReturnType<typeof useChatStore.getState>["sourceQuestion"]>(useChatStore.getState().sourceQuestion ?? (
+    !conversationId && projectId && legacyQuestion && legacyQuestion.length + (storedDraft ? storedDraft.length + 2 : 0) <= CHAT_MESSAGE_LIMIT
+      ? {projectId, text: legacyQuestion} : null
+  ));
+  const hasQuestion = !conversationId && sourceQuestion.current?.projectId === projectId;
+  const initialInput = hasQuestion ? [storedDraft, sourceQuestion.current?.text].filter(Boolean).join("\n\n") : storedDraft;
+  const [input, setInput] = useState(initialInput);
+  const inputRevision = useRef(0);
+  useLayoutEffect(() => {
+    // Keep the suggestion only in this composer. Leaving or reloading the
+    // page restores the user's existing draft without a copied source excerpt.
+    if (sourceQuestion.current) useChatStore.setState({sourceQuestion: null});
+  }, []);
   // New chat records the selection before Router commits its navigation. A
   // keystroke can still reach this old route in that interval; persist it for
   // the explicitly selected new chat, never overwrite the previous draft.
@@ -775,8 +997,9 @@ export function ChatPage() {
       state.lastActiveByProject !== initialDraftSelection.current && state.lastActiveByProject[projectId] === null);
   };
   const updateDraftInput = (value: string) => {
+    inputRevision.current++;
     setInput(value);
-    if (projectId) setDraft(projectId, isNewChatNavigationPending() ? null : draftConversationId, value);
+    if (projectId && !sourceQuestion.current) setDraft(projectId, isNewChatNavigationPending() ? null : draftConversationId, value);
   };
   const scope = useChatStore((state) => state.sourceScope);
   const setScope = useChatStore((state) => state.setSourceScope);
@@ -791,20 +1014,95 @@ export function ChatPage() {
     return () => { uploadRef.current?.controller?.abort(); uploadRef.current = null; };
   }, [projectId]);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
-  const [deepResearchOpen, setDeepResearchOpen] = useState(false);
-  const [deepResearchMinimized, setDeepResearchMinimized] = useState(false);
+  const resumeStart = !savedResearchRun && !!pendingStart.current;
+  const [deepResearchOpen, setDeepResearchOpen] = useState(resumeStart);
+  const [deepResearchMinimized, setDeepResearchMinimized] = useState(resumeStart);
   const [deepResearchElapsed, setDeepResearchElapsed] = useState(0);
-  const [historyLoading, setHistoryLoading] = useState(false);
+  const [researchPhase, setResearchPhase] = useState<DeepResearchPhase>(resumeStart ? "starting" : "configure");
+  const [historyLoading, setHistoryLoading] = useState(Boolean(conversationId));
+  const [historyAttempt, setHistoryAttempt] = useState(0);
+  const authorized = useRef(false);
+  const authorizationRead = useRef<Promise<void> | null>(null);
+  const questionRead = useRef<AbortController | null>(null);
+  const [reviewingId, setReviewingId] = useState<string | null>(null);
+  useLayoutEffect(() => () => { questionRead.current?.abort(); }, []);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const pinnedToBottom = useRef(true);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+  const [shortViewport, setShortViewport] = useState(() => window.innerHeight <= 520);
+  useLayoutEffect(() => {
+    // A focused reader control may have scrolled the document before the
+    // route changed. Chat owns its own scrollport below the project header.
+    if (document.scrollingElement) document.scrollingElement.scrollTop = 0;
+    const resize = () => setShortViewport(window.innerHeight <= 520);
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, []);
+  const trackReadingPosition = (event: React.UIEvent<HTMLDivElement>) => {
+    const node = event.currentTarget;
+    // A short window shares its scrollport with the composer. Being near
+    // it does not mean that the reader has finished reading the answer.
+    pinnedToBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight < (shortViewport ? 2 : 80);
+    setShowJumpToLatest(!pinnedToBottom.current);
+  };
+  const handleConversationKey = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.target !== event.currentTarget || event.defaultPrevented ||
+        event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const pane = event.currentTarget;
+    // Commit a single step before a streaming update can change the
+    // layout. Overlap successive pages so a short answer and its source
+    // remain readable together. Leave nested controls' native keys alone.
+    const end = Math.max(0, pane.scrollHeight - pane.clientHeight);
+    const step = Math.max(1, Math.floor(pane.clientHeight * 0.6));
+    let next: number;
+    switch (event.key) {
+      case "Home": next = 0; break;
+      case "End": next = end; break;
+      case "PageUp": next = Math.max(0, pane.scrollTop - step); break;
+      case "PageDown": next = Math.min(end, pane.scrollTop + step); break;
+      default: return;
+    }
+    event.preventDefault();
+    pane.scrollTop = next;
+    pinnedToBottom.current = next === end && (event.key === "End" || event.key === "PageDown");
+    setShowJumpToLatest(next < end);
+  };
   const requestInFlightRef = useRef(false);
   const mountedRef = useRef(false);
   useLayoutEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   const visibleRoute = useRef({ projectId, conversationId });
   visibleRoute.current = { projectId, conversationId };
   const hasMessages = messages.length > 0;
+  const firstUnavailableReply = messages.find(row => row.role === "assistant" && row.withheld);
+  const canRevisitQuestions = !!conversationId && !!firstUnavailableReply && messages.some(row => row.originalQuestion);
+  const targetIds = searchParams.getAll("message");
+  const targetRequested = Boolean(conversationId && targetIds.length);
+  const matchingRows = targetRequested && targetIds.length === 1
+    ? messages.filter(row => row.id === targetIds[0]) : [];
+  const linkedMessage = matchingRows.length === 1 && !matchingRows[0].withheld ? matchingRows[0] : null;
+  const linkedRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!targetRequested || historyLoading || historyError) return;
+    linkedRef.current?.focus({preventScroll:true});
+    linkedRef.current?.scrollIntoView?.({block:"center"});
+  }, [targetRequested, historyLoading, historyError, linkedMessage?.id]);
+  const [announcement, setAnnouncement] = useState("");
+  const wasReplying = useRef(false);
+  const previousWithdrawals = useRef(new Set<string>());
+  useEffect(() => {
+    const withdrawals = new Set(messages.filter(row => row.withheld).map(row => row.id));
+    const last = messages[messages.length - 1];
+    if ([...withdrawals].some(id => !previousWithdrawals.current.has(id))) {
+      setAnnouncement("Some messages were removed. Sources or permissions changed or could not be verified.");
+    } else if (isTyping) {
+      setAnnouncement("");
+    } else if (wasReplying.current && last?.role === "assistant" && !last.isStreaming && !last.withheld) {
+      setAnnouncement(last.isError ? "The response did not complete." : "Socrates finished answering.");
+    }
+    previousWithdrawals.current = withdrawals;
+    wasReplying.current = isTyping;
+  }, [isTyping, messages]);
 
   // Each route instance observes the authorized request, rather than relying
   // on callbacks captured by the instance that initiated it. Transient tokens
@@ -812,11 +1110,13 @@ export function ChatPage() {
   useEffect(() => {
     const paint = () => {
       const state = useChatStore.getState();
-      if (!projectId || state.projectId !== projectId) return;
+      if (!projectId || state.projectId !== projectId || !authorized.current) return;
       // A first message can receive its server ID while this route is away.
       // Follow the remembered selection on remount, not a stale route callback.
       if (!conversationId && state.activeId) {
-        navigate(`/chat/${state.activeId}`, { replace: true });
+        // The first status read may still be pending when the chat restores.
+        const research = savedResearchRun ? `?researchRun=${savedResearchRun}` : "";
+        navigate(`/chat/${state.activeId}${research}`, { replace: true });
         return;
       }
       const pending = activeChatRequests.get(conversationId ?? `pending:${projectId}`);
@@ -830,27 +1130,45 @@ export function ChatPage() {
     streamObservers.add(paint);
     paint();
     return () => { streamObservers.delete(paint); };
-  }, [projectId, conversationId, navigate]);
+  }, [projectId, conversationId, navigate, savedResearchRun]);
 
   // Clear the render cache before paint when the active tenant changes.
   useLayoutEffect(() => {
     if (!projectId) return;
-    if (useChatStore.getState().projectId === projectId) return;
-    setProject(projectId);
+    const previous = useChatStore.getState();
+    setProject(projectId, activeProject?.projectRole);
+    if (!conversationId && sourceQuestion.current?.projectId === projectId && useChatStore.getState().activeId) {
+      setActiveId(null);
+    }
+    if (previous.projectId === projectId) return;
     setMessages([]);
     setIsTyping(false);
     setActiveConvId(null);
     setHistoryError(null);
-  }, [projectId, setProject]);
+  }, [projectId, activeProject?.projectRole, setProject, setActiveId, conversationId]);
 
   // Warm the short-lived, project-scoped evidence snapshot while the user is
   // reading or typing. This never blocks chat rendering and performs no model
   // call; it only coalesces the reads Socrates would otherwise repeat.
   useEffect(() => {
-    if (!projectId || historyLoading) return;
+    if (!projectId || historyLoading || !authorized.current) return;
     const controller = new AbortController();
+    const { generation } = useChatStore.getState();
     const windowWithIdle = window as Window & { requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number; cancelIdleCallback?: (id: number) => void };
-    const run = () => { void prewarmSocratesV1(projectId, controller.signal).catch(() => undefined); };
+    const run = () => {
+      if (controller.signal.aborted) return;
+      void prewarmSocratesV1(projectId, controller.signal).catch(error => {
+        const state = useChatStore.getState();
+        if (controller.signal.aborted || !mountedRef.current || !authorized.current ||
+            state.projectId !== projectId || state.generation !== generation) return;
+        // Warmup is optional, but an explicit loss of access still applies to
+        // the visible answer. An older server may not implement this route.
+        if (error instanceof ApiError && (error.status === 401 || error.status === 403 ||
+            (error.status === 404 && error.code === "project_not_found"))) {
+          state.revokeProjectAccess(projectId, error.message);
+        }
+      });
+    };
     if (windowWithIdle.requestIdleCallback) {
       const idleId = windowWithIdle.requestIdleCallback(run, { timeout: 1500 });
       return () => { controller.abort(); windowWithIdle.cancelIdleCallback?.(idleId); };
@@ -859,133 +1177,150 @@ export function ChatPage() {
     return () => { controller.abort(); window.clearTimeout(timeoutId); };
   }, [historyLoading, projectId]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!projectId) return;
     const controller = new AbortController();
+    const { signal } = controller;
+    const generation = useChatStore.getState().generation;
+    const current = () => !signal.aborted && useChatStore.getState().generation === generation &&
+      useChatStore.getState().projectId === projectId;
+    authorized.current = false;
     setHistoryLoading(true);
     setHistoryError(null);
-    const loadSessions = async () => {
-      try {
-        const summaries = await listSocratesSessions(projectId, controller.signal);
-        if (!controller.signal.aborted) setConversations(summaries.map(summaryToConversation));
-      } catch (caught) {
-        if (!controller.signal.aborted && caught instanceof ApiError && [401, 403].includes(caught.status)) {
-          for (const request of activeChatRequests.values()) request.controller.abort();
-          activeChatRequests.clear();
-          useChatStore.getState().resetContinuity();
+    if (conversationId) cancelReconciliation(conversationId);
+    // The rail and the route must agree. Never reuse an earlier title, body,
+    // citation, upload or attachment while a new route is awaiting permission.
+    useChatStore.setState({ conversations: [] });
+    setMessages([]);
+    setIsTyping(false);
+    setActiveConvId(conversationId ?? null);
+
+    const load = async () => {
+      if (conversationId) {
+        try {
+          const inFlight = activeChatRequests.get(conversationId);
+          let history = await getSocratesHistory(projectId, conversationId, signal);
+          if (!current()) return;
+          // A returning reader can race the final history read of the same
+          // stream. Honor either withdrawal, otherwise use the later request.
+          if (inFlight?.completionRead && !history.some(row => row.withheld)) {
+            history = await inFlight.completionRead;
+            if (!current()) return;
+          }
+          const conversation = historyToConversation(conversationId, history);
+          if (history.some(message => message.withheld)) withdrawRequest(conversationId);
+          if (firstTurnStop?.sessionId === conversationId) {
+            const {assistantId, confirmed} = firstTurnStop;
+            firstTurnStop = null;
+            if (!history.some(row => row.id === assistantId)) {
+              conversation.messages.push({id: assistantId, role: "assistant", content: stopStatus(confirmed),
+                timestamp: new Date().toISOString(), isError: true});
+            }
+          }
+          const pending = activeChatRequests.get(conversationId);
+          if (pending) {
+            // Keep only the current unsaved question alongside the freshly
+            // authorized prefix. Never resurrect an old assistant response.
+            const question = pending.baseMessages[pending.baseMessages.length - 1];
+            const rows = conversation.messages.filter(row => row.id !== pending.assistantMessageId);
+            if (question && !rows.some(row => row.id.toLowerCase() === question.id.toLowerCase())) rows.push(question);
+            pending.baseMessages = rows;
+            // The first accepted user message may precede the session summary.
+            // Preserve only that in-flight question and the authorized prefix.
+            conversation.messages = rows;
+          }
+          authorized.current = true;
+          upsertConversation(conversation);
+          setActiveId(conversationId);
+          setMessages(pending ? [...pending.baseMessages, streamingMessage(pending)] : conversation.messages);
+          setIsTyping(Boolean(pending));
+        } catch (caught) {
+          if (!current()) return;
+          authorized.current = false;
+          if (handleChatDenial(projectId, caught)) return;
+          withdrawRequest(conversationId);
+          if (caught instanceof ApiError && (caught.status === 404 || caught.code === "ambiguous_history")) {
+            useChatStore.getState().removeConversation(projectId, conversationId);
+          }
           setMessages([]);
-          setInput("");
+          setIsTyping(false);
+          setHistoryError(caught instanceof Error ? caught.message : "This conversation could not be loaded.");
+          return;
+        } finally {
+          if (current()) setHistoryLoading(false);
         }
-        if (!controller.signal.aborted && !conversationId) {
+      }
+      try {
+        const summaries = await listSocratesSessions(projectId, signal);
+        if (!current()) return;
+        setConversations(summaries.filter(row => row.projectId === projectId).map(summaryToConversation));
+        if (!conversationId) {
+          authorized.current = true;
+          publishStream();
+        }
+      } catch (caught) {
+        if (!current()) return;
+        if (handleChatDenial(projectId, caught)) {
+          authorized.current = false;
+          return;
+        }
+        if (!conversationId || !authorized.current) {
           setHistoryError(caught instanceof Error ? caught.message : "Conversation history could not be loaded.");
         }
       } finally {
-        if (!controller.signal.aborted && !conversationId) setHistoryLoading(false);
+        if (!signal.aborted && !conversationId) setHistoryLoading(false);
       }
     };
+    authorizationRead.current = load();
+    return () => { authorized.current = false; authorizationRead.current = null; controller.abort(); };
+  }, [conversationId, projectId, historyAttempt, setActiveId, setConversations, upsertConversation]);
 
-    const loadHistory = async () => {
-      if (!conversationId) return;
-      // Capture the optimistic/remount-safe cache before a later session-list
-      // response replaces summaries. History is intentionally loaded first so
-      // the active conversation paints without waiting for the 30-chat rail.
-      const cachedConversation = useChatStore.getState().conversations.find((item) => item.id === conversationId);
-      try {
-        const history = await getSocratesHistory(projectId, conversationId, controller.signal);
-        if (controller.signal.aborted) return;
-        const summary = useChatStore.getState().conversations.find((item) => item.id === conversationId);
-        const serverConversation = historyToConversation(conversationId, history, summary ? {
-          id: summary.id,
-          projectId,
-          pageContext: "dashboard_project",
-          title: summary.title,
-          preview: summary.preview,
-          messageCount: summary.messageCount,
-          createdAt: summary.timestamp,
-          updatedAt: summary.timestamp,
-        } : undefined);
-        const local = cachedConversation ?? useChatStore.getState().conversations.find((item) => item.id === conversationId);
-        const activeRequest = activeChatRequests.get(conversationId);
-        const reconciled = (local?.messages.filter((message) => !message.isStreaming).length ?? 0) > serverConversation.messages.length
-          ? local!
-          : serverConversation;
-        upsertConversation(reconciled);
-        setMessages(activeRequest ? [...reconciled.messages, streamingMessage(activeRequest)] : reconciled.messages);
-        setIsTyping(Boolean(activeRequest));
-        setActiveConvId(conversationId);
-        setActiveId(conversationId);
-      } catch (caught) {
-        if (controller.signal.aborted) return;
-        if (caught instanceof ApiError && [401, 403, 404].includes(caught.status)) {
-          useChatStore.getState().removeConversation(projectId, conversationId);
-          activeChatRequests.get(conversationId)?.controller.abort();
-          activeChatRequests.delete(conversationId);
-          setMessages([]);
-        } else if (!cachedConversation?.messages.length) setMessages([]);
-        setIsTyping(false);
-        setHistoryError(caught instanceof Error ? caught.message : "This conversation could not be loaded.");
-      } finally {
-        if (!controller.signal.aborted) setHistoryLoading(false);
-      }
-    };
+  const accessBlocked = Boolean(historyError && !authorized.current);
+  useLayoutEffect(() => {
+    if (!accessBlocked) return;
+    const upload = uploadRef.current;
+    uploadRef.current = null;
+    upload?.controller?.abort();
+    setUploadNotice(null);
+    setUploadFailed(false);
+    setIsUploading(false);
+    discardResearchStart(pendingStart);
+    setDeepResearchOpen(false);
+    setDeepResearchMinimized(false);
+  }, [accessBlocked, pendingStart]);
 
-    if (conversationId) {
-      void loadHistory().finally(() => {
-        if (!controller.signal.aborted) void loadSessions();
-      });
-    } else {
-      void loadSessions();
-    }
-
-    return () => controller.abort();
-  }, [conversationId, projectId, setActiveId, setConversations, setProject, upsertConversation]);
-
-  // Render cached state immediately while the authoritative history loads.
+  // Only a successfully hydrated route may observe later stream completions.
   useEffect(() => {
-    if (conversationId) {
-      const conv = routedConversation;
-      if (conv) {
-        const pending = activeChatRequests.get(conv.id);
-        setMessages(pending ? [...conv.messages, streamingMessage(pending)] : conv.messages);
-        setIsTyping(Boolean(pending));
-        setActiveConvId(conv.id);
-        setActiveId(conv.id);
-      } else {
-        setMessages([]);
-        setIsTyping(false);
-        setActiveConvId(conversationId);
-      }
-    } else {
-      setMessages([]);
-      setIsTyping(false);
-      setActiveConvId(null);
-    }
-  }, [conversationId, routedConversation, setActiveId]);
+    if (!authorized.current || !conversationId) return;
+    const pending = activeChatRequests.get(conversationId);
+    if (pending) setMessages([...pending.baseMessages, streamingMessage(pending)]);
+    else setMessages(routedConversation?.messages ?? []);
+    setIsTyping(Boolean(pending));
+  }, [conversationId, routedConversation]);
 
   // Keep drafts scoped to both workspace and conversation. The persisted
   // store survives route unmounts and reloads within the signed-in tab.
   useEffect(() => {
-    setInput(storedDraft);
+    if (!sourceQuestion.current) setInput(storedDraft);
   }, [draftConversationId, projectId, storedDraft]);
 
-  // Handle prefill from dashboard links
   useEffect(() => {
-    const prefill = searchParams.get("prefill");
-    if (prefill) {
-      const value = prefill;
-      setInput(value);
-      if (projectId) setDraft(projectId, draftConversationId, value);
-    }
-  }, []); // eslint-disable-line
+    if (!searchParams.has("prefill")) return;
+    const clean = new URLSearchParams(searchParams);
+    clean.delete("prefill");
+    setSearchParams(clean, {replace: true});
+    if (!hasQuestion && legacyQuestion) addToast("Open a new chat with room in the draft to use this question.", "info");
+  }, [searchParams, setSearchParams, hasQuestion, legacyQuestion, addToast]);
 
   useEffect(() => {
-    if (pinnedToBottom.current) bottomRef.current?.scrollIntoView({ behavior: "auto" });
-  }, [messages, isTyping]);
+    if (!targetRequested && pinnedToBottom.current) bottomRef.current?.scrollIntoView({ behavior: "auto" });
+  }, [messages, isTyping, targetRequested]);
 
-  const sendMessage = async (text: string) => {
+  const sendMessage = async (text: string, suggestion?: Extract<SocratesQuestionSource, {kind: "suggestion"}>) => {
     // Wait for the new route rather than submit a new-chat draft into the old
     // server session while its navigation is still pending.
-    if (isNewChatNavigationPending()) return;
+    if (isNewChatNavigationPending() || !authorized.current) return;
+    if (text.length > CHAT_MESSAGE_LIMIT) return;
     const trimmed = text.trim();
     const currentConvId = activeConvId ?? conversationId ?? null;
     const submittedDraftId = draftConversationId;
@@ -996,10 +1331,12 @@ export function ChatPage() {
       return;
     }
 
+    if (currentConvId) cancelReconciliation(currentConvId);
+    firstTurnStop = null;
     requestInFlightRef.current = true;
     const generation = useChatStore.getState().generation;
     const selectionAtSubmit = useChatStore.getState().lastActiveByProject;
-    const isCurrentIdentity = () => generation === useChatStore.getState().generation && useChatStore.getState().projectId === projectId;
+    const isCurrentIdentity = () => !activeRequest.invalidated && generation === useChatStore.getState().generation && useChatStore.getState().projectId === projectId;
     const isVisible = () => mountedRef.current && isCurrentIdentity() && visibleRoute.current.projectId === projectId &&
       (visibleRoute.current.conversationId ?? null) === (convId ?? null);
     let convId = currentConvId;
@@ -1011,8 +1348,15 @@ export function ChatPage() {
     };
     const baseMessages = [...messages.filter((message) => message.id !== "typing"), userMsg];
 
-    setInput("");
-    clearDraft(projectId, submittedDraftId);
+    const handoff = hasQuestion ? sourceQuestion.current : null;
+    const submittedRevision = inputRevision.current;
+    // Clicking a follow-up submits a separate prompt. Never clear the user's
+    // draft or copy a generated prompt into it after a failed request.
+    if (!suggestion) {
+      sourceQuestion.current = null;
+      setInput("");
+      clearDraft(projectId, submittedDraftId);
+    }
 
     const controller = new AbortController();
     const activeRequest: ActiveChatRequest = {
@@ -1036,11 +1380,13 @@ export function ChatPage() {
     try {
       const answer = await streamSocratesV1(projectId, trimmed, convId, {
         scope,
+        questionSource: suggestion ?? handoff?.questionSource,
         signal: controller.signal,
         handlers: {
           onMessageCreated: (message) => {
             if (!isCurrentIdentity()) { controller.abort(); return; }
             activeRequest.assistantMessageId = message.assistantMessageId;
+            if (message.userMessageId) userMsg.id = message.userMessageId;
             const acceptedSessionId = message.sessionId ?? convId;
             if (!acceptedSessionId) return;
             if (!convId) {
@@ -1064,6 +1410,11 @@ export function ChatPage() {
               if (stillOnNewChat && selectionUnchanged) {
                 setActiveConvId(convId);
                 setActiveId(convId);
+                // Keying by route removes the focused composer on the first accepted
+                // turn. Carry focus only when the user is still working there.
+                if (document.activeElement?.closest("[data-socrates-composer]")) {
+                  firstTurnFocus.set(useChatStore.getState().lastActiveByProject, generation);
+                }
                 navigate(`/chat/${convId}`, { replace: true });
               }
             } else {
@@ -1097,20 +1448,30 @@ export function ChatPage() {
         citations: answer.citations ?? [],
         openTargets: answer.open_targets ?? [],
         confidence: answer.confidence ?? "medium",
-        limitations: answer.limitations ?? [],
+        ...answerGuidance(answer),
         artifact: answer.artifact ?? undefined,
         sourceStates: answer.sourceStates ?? {},
         modelMetadata: answer.modelMetadata ?? {},
-        suggestions: answer.suggested_prompts,
       };
     } catch (error) {
       if (!isCurrentIdentity()) return;
+      const key = chatDraftKey(projectId, submittedDraftId);
+      const untouched = inputRevision.current === submittedRevision && !(key in useChatStore.getState().drafts);
+      if (isSocratesAccessDenied(error) && sourceWithdrawn(error) && !activeRequest.assistantMessageId && !suggestion && storedDraft && untouched) {
+        // Restore only the original authored text, never the withdrawn quote.
+        setDraft(projectId, submittedDraftId, storedDraft);
+      }
+      if (handleChatDenial(projectId, error)) return;
       if (!activeRequest.assistantMessageId) {
-        if (isVisible()) {
-          setMessages(messages.filter((message) => message.id !== "typing"));
-          setInput(text);
+        if (isVisible()) setMessages(activeRequest.baseMessages.slice(0, -1));
+        if (!suggestion && untouched) {
+          if (isVisible()) {
+            sourceQuestion.current = handoff;
+            setInput(text);
+          }
+          // Only the user's pre-handoff draft can cross a navigation or reload.
+          if (!handoff || storedDraft) setDraft(projectId, submittedDraftId, handoff ? storedDraft : text);
         }
-        setDraft(projectId, submittedDraftId, text);
         addToast(error instanceof Error ? error.message : "Socrates could not accept that message.", "error");
         return;
       }
@@ -1118,15 +1479,17 @@ export function ChatPage() {
         let cancellationConfirmed = false;
         try {
           cancellationConfirmed = Boolean(await activeRequest.cancelPromise);
-        } catch {
+        } catch (denial) {
+          if (!isCurrentIdentity() || handleChatDenial(projectId, denial)) return;
           addToast("Cancellation wasn’t confirmed. Reload to check the response.", "error");
+        }
+        if (!currentConvId && convId && isCurrentIdentity()) {
+          firstTurnStop = {sessionId: convId, assistantId: activeRequest.assistantMessageId, confirmed: cancellationConfirmed};
         }
         assistantMsg = {
           id: activeRequest.assistantMessageId ?? makeMessageId(),
           role: "assistant",
-          content: cancellationConfirmed
-            ? "Response stopped."
-            : "Cancellation wasn’t confirmed. Reload to check the response.",
+          content: stopStatus(cancellationConfirmed),
           timestamp: new Date().toISOString(),
           isError: true,
         };
@@ -1150,7 +1513,7 @@ export function ChatPage() {
 
     if (!convId || !isCurrentIdentity()) return;
     const settledConvId = convId;
-    const finalMessages = [...baseMessages, assistantMsg];
+    const finalMessages = [...activeRequest.baseMessages, assistantMsg];
     const storeFinalMessages = (nextMessages: Message[]) => {
       if (!isCurrentIdentity()) return;
       updateConversation(settledConvId, (c: Conversation) => ({
@@ -1169,16 +1532,31 @@ export function ChatPage() {
     if (isVisible()) setMessages(finalMessages);
     storeFinalMessages(finalMessages);
 
-    void getSocratesHistory(projectId, settledConvId).then((authoritative) => {
-      const persistedMessages = historyToConversation(settledConvId, authoritative).messages;
-      const hasUnfinishedAssistant = authoritative.some(
-        (message) => message.role === "assistant" && message.responseStatus === "streaming"
-      );
-      if (hasUnfinishedAssistant || persistedMessages.length < finalMessages.length) return;
-      storeFinalMessages(persistedMessages);
-      if (isVisible()) setMessages(persistedMessages);
-    }).catch(() => {
-      // The completed mutation response remains authoritative; route hydration retries this read.
+    const check = new AbortController();
+    cancelReconciliation(settledConvId);
+    reconciliationReads.set(settledConvId, check);
+    activeRequest.completionRead = getSocratesHistory(projectId, settledConvId, check.signal);
+    void activeRequest.completionRead.then((rows) => {
+      if (check.signal.aborted || !isCurrentIdentity()) return;
+      const verified = historyToConversation(settledConvId, rows);
+      // Cancellation is a local status, not a retained answer. Keep it only
+      // when the backend has no assistant row or withheld material to display.
+      if (assistantMsg.isError && !rows.some(row => row.withheld || row.id === assistantMsg.id)) {
+        verified.messages.push(assistantMsg);
+      }
+      updateConversation(settledConvId, () => verified);
+      if (isVisible()) setMessages(verified.messages);
+    }).catch(caught => {
+      if (check.signal.aborted || !isCurrentIdentity()) return;
+      if (handleChatDenial(projectId, caught)) return;
+      useChatStore.getState().removeConversation(projectId, settledConvId);
+      if (isVisible()) {
+        authorized.current = false;
+        setMessages([]);
+        setHistoryError(caught instanceof Error ? caught.message : "This conversation could not be verified.");
+      }
+    }).finally(() => {
+      if (reconciliationReads.get(settledConvId) === check) reconciliationReads.delete(settledConvId);
     });
   };
 
@@ -1186,22 +1564,82 @@ export function ChatPage() {
   // state. Streaming a new answer need not rerender old Markdown/citations.
   const sendRef = useRef(sendMessage);
   useLayoutEffect(() => { sendRef.current = sendMessage; });
-  const onSuggestion = useCallback((prompt: string) => { void sendRef.current(prompt); }, []);
+  const onSuggestion = useCallback((prompt: string, messageId: string) => {
+    void sendRef.current(prompt, {kind: "suggestion", messageId});
+  }, []);
 
   const stopGeneration = () => {
     const convId = activeConvId ?? conversationId;
-    if (convId && projectId) {
-      const request = activeChatRequests.get(convId);
-      if (request) {
-        requestServerCancellation(projectId, convId, request);
-        addToast(request.assistantMessageId ? "Stopping Socrates…" : "Waiting for Socrates to accept the response, then stopping it…", "info");
+    if (!projectId) return;
+    const request = activeChatRequests.get(convId ?? `pending:${projectId}`);
+    if (!request || request.projectId !== projectId || request.cancelRequested) return;
+    if (convId) requestServerCancellation(projectId, convId, request);
+    else request.cancelRequested = true; // onMessageCreated will supply both server IDs.
+    addToast(request.cancelPromise ? "Stopping Socrates…" : "Waiting for Socrates to accept the response, then stopping it…", "info");
+  };
+
+  const reviewQuestion = async (question: Message) => {
+    if (!projectId || !conversationId || !question.originalQuestion || !authorized.current ||
+        questionRead.current || requestInFlightRef.current || isUploading || isNewChatNavigationPending()) return;
+    const check = authorizationRead.current;
+    const { generation } = useChatStore.getState();
+    const controller = new AbortController();
+    const current = () => {
+      const state = useChatStore.getState();
+      return !controller.signal.aborted && check === authorizationRead.current && authorized.current &&
+        state.projectId === projectId && state.activeId === conversationId && state.generation === generation &&
+        !state.accessError && !requestInFlightRef.current && !isNewChatNavigationPending();
+    };
+    questionRead.current = controller;
+    setReviewingId(question.id);
+    try {
+      // The visible old turn may have changed since opening this session. The
+      // fresh draft must never include the unavailable answer or its sources.
+      const rows = await getSocratesHistory(projectId, conversationId, controller.signal);
+      if (!current()) return;
+      const originals = rows.filter(row => row.id === question.id);
+      // A question and reply can share a timestamp. The owner selects a
+      // specific question, so no association depends on transcript ordering.
+      const prior = originals[0];
+      if (!consistentQuestionHistory(conversationId, rows) || originals.length !== 1 ||
+          !reusableQuestion(prior) || prior.content.trim() !== question.content ||
+          !rows.some(row => row.id === firstUnavailableReply?.id && row.role === "assistant" && row.withheld)) {
+        useChatStore.getState().invalidateSources(projectId);
+        return;
       }
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(question.content));
+      if (!current()) return;
+      const questionDigest = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+      if (useChatStore.getState().drafts[chatDraftKey(projectId, null)]) {
+        addToast("You already have a draft in a new chat. Send or clear it first.", "info");
+        return;
+      }
+      const error = suggestQuestion(projectId, prior.content.trim(), "All", {
+        kind: "prior_question", sessionId: conversationId, messageId: prior.id, questionDigest
+      });
+      if (error) addToast(error, "info");
+      else navigate("/chat");
+    } catch (error) {
+      if (current() && !handleChatDenial(projectId, error)) useChatStore.getState().invalidateSources(projectId);
+    } finally {
+      if (questionRead.current === controller) questionRead.current = null;
+      if (!controller.signal.aborted) setReviewingId(null);
     }
   };
 
   const handleAttach = async (file: File, retry = false) => {
     const projectId = activeProject?.id;
-    if (uploadRef.current?.controller) return;
+    // A file picker can return while the route's first read is settling.
+    // Wait for that exact read without starting an upload on a denied route.
+    const check = authorizationRead.current;
+    const { generation } = useChatStore.getState();
+    const sameRoute = () => {
+      const state = useChatStore.getState();
+      return mountedRef.current && check === authorizationRead.current && authorized.current &&
+        state.projectId === projectId && state.generation === generation && !state.accessError;
+    };
+    if (!authorized.current && check) await check;
+    if (!sameRoute() || uploadRef.current?.controller) return;
     if (!projectId) {
       addToast("Open or create a project first.", "info");
       return;
@@ -1216,7 +1654,7 @@ export function ChatPage() {
     const controller = new AbortController();
     attempt.controller = controller;
     uploadRef.current = attempt;
-    const current = () => mountedRef.current && uploadRef.current === attempt && visibleRoute.current.projectId === projectId;
+    const current = () => sameRoute() && uploadRef.current === attempt && attempt.controller === controller;
     setIsUploading(true);
     setUploadFailed(false);
     setUploadNotice(retry ? "Checking previous upload…" : "0% uploaded");
@@ -1228,9 +1666,11 @@ export function ChatPage() {
           if (result.status === "failed") throw new Error("The file was received but processing failed. Open Memory to review it; it has not been uploaded again.");
           received = true;
         } catch (error) {
-          if (!(error instanceof ApiError && error.status === 404)) throw error;
+          if (!(error instanceof ApiError && error.status === 404 && error.code === "upload_operation_not_found")) throw error;
         }
       }
+      if (!current()) return;
+      if (controller.signal.aborted) throw new ApiError({ status: 0, code: "cancelled", message: "Upload stopped." });
       if (!received) await uploadDoc(projectId, file, {
         signal: controller.signal, operationId: attempt.operationId,
         onProgress: ({ percent, phase }) => { if (current()) setUploadNotice(phase === "processing" ? "File sent — waiting for server confirmation…" : `${percent ?? 0}% uploaded`); },
@@ -1238,72 +1678,101 @@ export function ChatPage() {
       if (current()) { setUploadNotice("File received. Open Memory for processing status."); addToast(`Received "${file.name}" in project memory.`, "success"); uploadRef.current = null; }
     } catch (error) {
       if (current()) {
+        if (error instanceof ApiError && error.status === 403 && error.code === "manager_access_required") {
+          // Upload privileges can be stricter than chat privileges. Forget the
+          // file and all rendered context. The new generation reopens only a
+          // freshly authorized history and preserves independent typed drafts.
+          uploadRef.current = null;
+          useChatStore.setState({ generation: generation + 1, conversations: [], sourceQuestion: null });
+          addToast("You don’t have permission to upload files here. Checking chat access again.", "error");
+          return;
+        }
+        if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+          uploadRef.current = null;
+          useChatStore.getState().revokeProjectAccess(projectId, error.message);
+          return;
+        }
         const code = error && typeof error === "object" && "code" in error ? error.code : null;
         setUploadNotice(code === "cancelled" ? "Upload stopped. The server may already have received the file; check before retrying." : error instanceof Error ? error.message : "Upload failed.");
         setUploadFailed(true);
       }
     } finally {
-      attempt.controller = null;
-      if (mountedRef.current && visibleRoute.current.projectId === projectId) setIsUploading(false);
+      if (attempt.controller === controller) attempt.controller = null;
+      if (sameRoute() && (!uploadRef.current || uploadRef.current === attempt)) setIsUploading(false);
     }
   };
 
   return (
-    <div className="flex h-full flex-col" style={{ background: "var(--bg-page)" }}>
+    <div className="flex h-full min-h-0 flex-col [@media(max-height:520px)]:block [@media(max-height:520px)]:overflow-y-auto"
+      data-chat-scroll="" tabIndex={shortViewport ? 0 : undefined} onScroll={shortViewport ? trackReadingPosition : undefined}
+      onKeyDown={shortViewport ? handleConversationKey : undefined}
+      role="region" aria-label="Conversation and question" style={{ background: "var(--bg-page)" }}>
+      <p role="status" aria-label="Socrates update" aria-atomic="true" className="sr-only">{announcement}</p>
       {/* Scrollable chat area */}
-      <div className="flex-1 overflow-y-auto" onScroll={(event) => {
-        const node = event.currentTarget;
-        pinnedToBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80;
-        setShowJumpToLatest(!pinnedToBottom.current);
-      }}>
-        <AnimatePresence mode="wait">
+      {targetRequested && !historyLoading && !historyError && !linkedMessage && (
+        <div tabIndex={-1} ref={linkedRef} role="alert" className="p-4 text-sm">The linked message is unavailable in this conversation.</div>
+      )}
+      <div className="flex-1 overflow-y-auto [@media(max-height:520px)]:overflow-visible" onScroll={shortViewport ? undefined : trackReadingPosition}>
+        {/* A removed answer must leave the DOM immediately, including on permission loss. */}
           {historyLoading && conversationId && !hasMessages ? (
             <div className="flex h-full items-center justify-center" role="status">
               <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--text-muted)]">Loading conversation…</p>
             </div>
           ) : historyError && !hasMessages ? (
-            <div className="flex h-full items-center justify-center px-6" role="alert">
-              <div className="max-w-md rounded-xl border border-[rgba(200,74,74,0.35)] bg-[rgba(200,74,74,0.05)] px-5 py-4 text-center">
-                <TriangleAlert className="mx-auto mb-2" size={18} style={{ color: "#C84A4A" }} />
-                <p className="font-sans text-[14px] text-[var(--text-default)]">{historyError}</p>
-              </div>
-            </div>
+            <HistoryError message={historyError} retry={() => setHistoryAttempt(value => value + 1)} />
           ) : !hasMessages ? (
             <motion.div
               key="hero"
-              initial={{ opacity: 0 }}
+              initial={prefersReducedMotion ? false : { opacity: 0 }}
               animate={{ opacity: 1 }}
-              exit={{ opacity: 0, y: -12 }}
               transition={prefersReducedMotion ? { duration: 0 } : { duration: 0.2 }}
-              className="flex h-full min-h-[300px] items-center justify-center"
+              className="flex h-full min-h-[300px] items-center justify-center [@media(max-height:520px)]:sr-only"
             >
               <ArtifactsHero />
             </motion.div>
           ) : (
             <motion.div
               key="messages"
-              initial={{ opacity: 0 }}
+              initial={prefersReducedMotion || messages.some(message => message.withheld) ? false : { opacity: 0 }}
               animate={{ opacity: 1 }}
               transition={prefersReducedMotion ? { duration: 0 } : { duration: 0.15 }}
               className="mx-auto max-w-[820px] px-4 py-6 sm:px-8 sm:py-9"
             >
               <div className="flex flex-col gap-6">
-                <AnimatePresence mode="sync">
-                  {messages.map((msg) =>
-                    msg.isStreaming ? (
+                  {messages.map(msg => {
+                    const content = msg.withheld ? (
+                      <div key={msg.id} className="border-l-2 border-[var(--desk-rule)] pl-3 text-sm text-[var(--text-default)]">
+                        <p>{msg.content}</p>
+                        {canRevisitQuestions && msg === firstUnavailableReply && (
+                          <p className="mt-1.5 text-[var(--text-muted)]">
+                            “Review question in a new chat” opens an unsent draft with just your question.
+                          </p>
+                        )}
+                      </div>
+                    ) : msg.isStreaming ? (
                       <AssistantMessage key={msg.id} msg={msg} isTyping={isTyping} />
                     ) : msg.role === "user" ? (
-                      <UserMessage key={msg.id} msg={msg} />
+                      canRevisitQuestions && msg.originalQuestion ? (
+                        <div key={msg.id} role="group" aria-label="Original question" className="flex flex-col items-end">
+                          <div className="w-full"><UserMessage msg={msg} /></div>
+                          <button type="button" className="desk-link mt-1 min-h-9" disabled={isTyping || isUploading || !!reviewingId}
+                            aria-describedby={`question-${msg.id}`} onClick={() => void reviewQuestion(msg)}>
+                            {reviewingId === msg.id ? "Checking question…" : "Review question in a new chat"}
+                          </button>
+                        </div>
+                      ) : <UserMessage key={msg.id} msg={msg} />
                     ) : (
                       <AssistantMessage key={msg.id} msg={msg} projectId={projectId ?? undefined} sessionId={conversationId ?? undefined} onSuggestion={onSuggestion} />
-                    )
-                  )}
-                </AnimatePresence>
+                    );
+                    return msg === linkedMessage
+                      ? <div key={msg.id} ref={linkedRef} role="group" aria-label="Linked message" tabIndex={-1}
+                          className="rounded-lg border border-[var(--terracotta-text)] p-3">{content}</div>
+                      : content;
+                  })}
                 <div ref={bottomRef} />
               </div>
             </motion.div>
           )}
-        </AnimatePresence>
       </div>
 
       {hasMessages && showJumpToLatest ? <button type="button" className="mx-auto rounded-full border border-[var(--border-soft)] bg-[var(--bg-card)] px-3 py-1.5 text-xs text-[var(--text-default)]" onClick={() => {
@@ -1316,45 +1785,67 @@ export function ChatPage() {
       {!hasMessages && !historyLoading && !historyError && (
         <RotatingSuggestion
           paused={input.length > 0}
-          onSelect={updateDraftInput}
+          onSelect={prompt => {
+            if (!projectId) return;
+            sourceQuestion.current = {projectId, text: prompt};
+            updateDraftInput(prompt);
+          }}
         />
       )}
 
-      {/* Input bar */}
-      {uploadNotice && <div className="mx-auto flex w-full max-w-[820px] items-center gap-3 px-6 font-sans text-[12px] text-[var(--text-muted)]">
-        <p role={uploadFailed ? "alert" : "status"}>{uploadNotice}</p>
-        {isUploading && <button type="button" onClick={() => uploadRef.current?.controller?.abort()} className="text-[var(--terracotta-text)]">Cancel upload</button>}
-        {uploadFailed && !isUploading && <button type="button" onClick={() => { const attempt = uploadRef.current; if (attempt) void handleAttach(attempt.file, true); }} className="text-[var(--terracotta-text)]">Check upload and retry</button>}
-      </div>}
-      <ChatInput
-        value={input}
-        onChange={updateDraftInput}
-        onSend={() => void sendMessage(input)}
-        onStop={stopGeneration}
-        isGenerating={isTyping}
-        onDeepResearch={() => { setDeepResearchOpen(true); setDeepResearchMinimized(false); }}
-        scope={scope}
-        onScopeChange={setScope}
-        onAttach={(file) => void handleAttach(file)}
-        attachDisabled={!activeProject?.id}
-        isUploading={isUploading}
-      />
+      {/* Do not offer sending, research or file actions after permission loss. */}
+      {!accessBlocked && <>
+        {hasQuestion && <div className="mx-auto flex w-full max-w-[820px] flex-wrap items-center justify-between gap-2 px-6 py-2 text-xs text-[var(--text-muted)]">
+          <span>This question and your edits are temporary.</span>
+          <button type="button" className="desk-link min-h-8" onClick={() => {
+            inputRevision.current++;
+            sourceQuestion.current = null;
+            setInput(storedDraft);
+          }}>{storedDraft ? "Restore my draft" : "Discard question"}</button>
+        </div>}
+        {uploadNotice && <div className="mx-auto flex w-full max-w-[820px] flex-wrap items-center gap-3 px-6 font-sans text-[12px] text-[var(--text-muted)] [overflow-wrap:anywhere]">
+          <p role={uploadFailed ? "alert" : "status"}>{uploadNotice}</p>
+          {isUploading && <button type="button" onClick={() => uploadRef.current?.controller?.abort()} className="text-[var(--terracotta-text)]">Cancel upload</button>}
+          {uploadFailed && !isUploading && <button type="button" onClick={() => { const attempt = uploadRef.current; if (attempt) void handleAttach(attempt.file, true); }} className="text-[var(--terracotta-text)]">Check upload and retry</button>}
+        </div>}
+        <DeepResearchMinimizedPill
+          visible={(deepResearchOpen || !!savedResearchRun) && deepResearchMinimized}
+          elapsedSeconds={deepResearchElapsed}
+          phase={researchPhase}
+          onView={() => setDeepResearchMinimized(false)}
+        />
+        <ChatInput
+          focusDraft={hasQuestion}
+          conversationId={conversationId}
+          value={input}
+          onChange={updateDraftInput}
+          onSend={() => void sendMessage(input)}
+          onStop={stopGeneration}
+          isGenerating={isTyping}
+          onDeepResearch={() => { setDeepResearchOpen(true); setDeepResearchMinimized(false); }}
+          scope={scope}
+          onScopeChange={setScope}
+          onAttach={(file) => void handleAttach(file)}
+          attachDisabled={!activeProject?.id || !authorized.current}
+          isUploading={isUploading}
+        />
 
-      <DeepResearchModal
-        projectId={activeProject?.id ?? ""}
-        existingRunId={savedResearchRun}
-        onRunOpened={setResearchRun}
-        open={!!activeProject?.id && (deepResearchOpen || !!savedResearchRun)}
-        minimized={deepResearchMinimized}
-        onClose={() => { setDeepResearchOpen(false); setDeepResearchMinimized(false); if (savedResearchRun) setResearchRun(null); }}
-        onMinimize={() => setDeepResearchMinimized(true)}
-        onElapsedChange={setDeepResearchElapsed}
-      />
-      <DeepResearchMinimizedPill
-        visible={(deepResearchOpen || !!savedResearchRun) && deepResearchMinimized}
-        elapsedSeconds={deepResearchElapsed}
-        onView={() => setDeepResearchMinimized(false)}
-      />
+        <DeepResearchModal
+          projectId={activeProject?.id ?? ""}
+          pendingStart={pendingStart}
+          existingRunId={savedResearchRun}
+          recentRunId={recentRunId}
+          onRememberRun={onRememberRun}
+          onRunOpened={setResearchRun}
+          onConfigureNew={() => { setDeepResearchOpen(true); setResearchRun(null); }}
+          open={!!activeProject?.id && (deepResearchOpen || !!savedResearchRun)}
+          minimized={deepResearchMinimized}
+          onClose={() => { setDeepResearchOpen(false); setDeepResearchMinimized(false); if (savedResearchRun) setResearchRun(null); }}
+          onMinimize={() => setDeepResearchMinimized(true)}
+          onElapsedChange={setDeepResearchElapsed}
+          onPhaseChange={setResearchPhase}
+        />
+      </>}
     </div>
   );
 }

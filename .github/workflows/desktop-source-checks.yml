@@ -32,7 +32,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6, Node 24
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - name: Install locked dependencies
         run: |
           npm ci
@@ -47,6 +47,7 @@ jobs:
         run: |
           node scripts/desktop/inventory.mjs --check
           node scripts/desktop/verify-import.mjs --check
+          node scripts/desktop/mission-trace.mjs --check
       - name: Prepare bounded Mac fixture path on the disposable Linux runner
         # These tests use a short path for macOS Unix-domain socket limits.
         # This creates only a runner-owned private test directory, not app state.
@@ -71,6 +72,8 @@ jobs:
           npm --prefix apps/beta-web test
           npm --prefix apps/beta-web run test:styles
           npm --prefix apps/beta-web run build
+      - name: Chromium journeys, accessibility and visual comparisons
+        run: npm --prefix apps/beta-web run test:e2e -- --retries=0 --workers=2
       - name: Extension build
         run: npm --prefix apps/vscode-extension run build
       - name: Fresh isolated database and migrations
@@ -103,7 +106,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6, Node 24
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       # No install or lifecycle scripts. Audit each locked tree even if
       # another tree fails, without suppressing any severity or exit code.
       - name: Backend dependency audit

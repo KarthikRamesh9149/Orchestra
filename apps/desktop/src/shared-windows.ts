@@ -14,17 +14,22 @@ import {registerProjectTransferUI} from './project-transfer-ui.js';
 import {sharedNetwork} from './shared-network.js';
 
 const connectSchema=z.object({name:z.string().trim().min(1).max(100),origin:sharedOriginSchema}).strict();
-export function registerSharedWindows(options:{local:BrowserWindow;resources:string;preload:string;store:SharedConnectionStore;packaged:boolean}){
+export function registerSharedWindows(options:{local:BrowserWindow;resources:string;preload:string;store:SharedConnectionStore;packaged:boolean;verified:()=>boolean}){
  const windows=new Map<string,{window:BrowserWindow;transport:SharedHttp}>();
- const controlSession=session.fromPartition('orchestra-shared-control-'+randomUUID(),{cache:false});
- const controlNetwork=sharedNetwork(controlSession);
- const resumed=()=>{for(const row of windows.values())row.transport.revalidate();};
+ let control:ReturnType<typeof sharedNetwork>|undefined;
+ const controlNetwork:ReturnType<typeof sharedNetwork>=(url,init)=>{
+  if(!options.verified())throw new Error('Native verification required');
+  control??=sharedNetwork(session.fromPartition('orchestra-shared-control-'+randomUUID(),{cache:false}));
+  return control(url,init);
+ };
+ const resumed=()=>{if(options.verified())for(const row of windows.values())row.transport.revalidate();};
  powerMonitor.on('resume',resumed);
- const trustedLocal=(event:Electron.IpcMainInvokeEvent)=>event.sender===options.local.webContents&&event.senderFrame===options.local.webContents.mainFrame&&isTrustedFrame(event.senderFrame?.url??'',true);
- const trustedShared=(event:Electron.IpcMainInvokeEvent)=>[...windows.values()].find(row=>row.window.webContents===event.sender&&event.senderFrame===row.window.webContents.mainFrame&&isTrustedFrame(event.senderFrame?.url??'',true));
- registerProjectTransferUI('orchestra:shared-transfer',event=>{const row=trustedShared(event);return row?{window:row.window,send:request=>row.transport.handle(request,true)}:undefined;});
+ const trustedLocal=(event:Electron.IpcMainInvokeEvent)=>options.verified()&&!options.local.isDestroyed()&&event.sender===options.local.webContents&&event.senderFrame===options.local.webContents.mainFrame&&isTrustedFrame(event.senderFrame?.url??'',true);
+ const trustedShared=(event:Electron.IpcMainInvokeEvent)=>options.verified()?[...windows.values()].find(row=>!row.window.isDestroyed()&&row.window.webContents===event.sender&&event.senderFrame===row.window.webContents.mainFrame&&isTrustedFrame(event.senderFrame?.url??'',true)):undefined;
+ registerProjectTransferUI('orchestra:shared-transfer',event=>{const row=trustedShared(event);return row?{window:row.window,session:()=>row.transport.transferSession(),send:request=>row.transport.handle(request,true)}:undefined;});
  let changing=false;
  async function open(connection:SavedConnection){
+  if(!options.verified())throw new Error('Native verification required');
   const existing=windows.get(connection.id);if(existing&&!existing.window.isDestroyed()){existing.window.show();existing.window.focus();return;}
   // No persist: prefix: cookies, localStorage, HTTP caches and drafts remain memory-only.
   const isolated=session.fromPartition('orchestra-shared-'+connection.id+'-'+randomUUID(),{cache:false});
@@ -33,17 +38,20 @@ export function registerSharedWindows(options:{local:BrowserWindow;resources:str
    onOffline:value=>{if(!window.isDestroyed())window.webContents.send('orchestra:shared-offline',value);},
    invalidateView:()=>{if(!window.isDestroyed())window.webContents.reload();}
   });
-  isolated.protocol.handle('orchestra',request=>new URL(request.url).pathname.startsWith('/v1/')?transport.handle(request):assetResponse(join(options.resources,'ui'),request.url,request.method));
+  isolated.protocol.handle('orchestra',request=>{
+   if(!options.verified())return new Response(null,{status:503});
+   return new URL(request.url).pathname.startsWith('/v1/')?transport.handle(request):assetResponse(join(options.resources,'ui'),request.url,request.method);
+  });
   const title=`Orchestra · ${connection.name} · ${connection.origin}`;
   const window=new BrowserWindow({title,width:1280,height:850,show:false,webPreferences:{session:isolated,preload:options.preload,sandbox:true,contextIsolation:true,nodeIntegration:false,webSecurity:true,devTools:!options.packaged,additionalArguments:['--orchestra-shared='+encodeURIComponent(JSON.stringify(connection))]}});
   windows.set(connection.id,{window,transport});
   window.on('page-title-updated',event=>event.preventDefault());
   let externalPrompt=false;
-  const outside=async(url:string)=>{if(externalPrompt)return;externalPrompt=true;try{await openConfirmedExternal(url,async destination=>(await dialog.showMessageBox(window,{type:'question',message:'Open this source in your browser?',detail:destination,buttons:['Cancel','Open browser'],defaultId:0,cancelId:0})).response===1,destination=>shell.openExternal(destination));}finally{externalPrompt=false;}};
+  const outside=async(url:string)=>{if(!options.verified()||externalPrompt)return;externalPrompt=true;try{await openConfirmedExternal(url,async destination=>(await dialog.showMessageBox(window,{type:'question',message:'Open this source in your browser?',detail:destination,buttons:['Cancel','Open browser'],defaultId:0,cancelId:0})).response===1,destination=>shell.openExternal(destination));}finally{externalPrompt=false;}};
   window.webContents.setWindowOpenHandler(({url})=>{void outside(url).catch(()=>{});return {action:'deny'};});
   window.webContents.on('will-navigate',(event,url)=>{if(!isTrustedFrame(url,true)){event.preventDefault();void outside(url).catch(()=>{});}});
   window.webContents.on('will-attach-webview',event=>event.preventDefault());
-  isolated.on('will-download',(event,item,contents)=>{authorizeSharedDownload(event,item,connection.origin,contents===window.webContents);});
+  isolated.on('will-download',(event,item,contents)=>{authorizeSharedDownload(event,item,connection.origin,options.verified()&&contents===window.webContents);});
   window.on('closed',()=>{transport.close();windows.delete(connection.id);void isolated.clearStorageData();void isolated.clearCache();isolated.protocol.unhandle('orchestra');});
   await window.loadURL('orchestra://app/');window.show();
  }
@@ -78,5 +86,6 @@ export function registerSharedWindows(options:{local:BrowserWindow;resources:str
  });
  ipcMain.handle('orchestra:shared-close',event=>{const row=trustedShared(event);if(!row)throw new Error('Unauthorized frame');options.local.show();options.local.focus();row.window.close();});
  ipcMain.handle('orchestra:shared-copy',async(event,value:unknown)=>{if(!trustedShared(event))throw new Error('Unauthorized frame');try{copyPlainText(value,text=>clipboard.writeText(text));return {ok:true,data:{copied:true}};}catch{return {ok:false,error:{message:'Text could not be copied.'}};}});
- return ()=>{powerMonitor.removeListener('resume',resumed);for(const row of windows.values()){row.transport.close();row.window.close();}};
+ // Main tracks every window until its normal close has flushed drafts.
+ return ()=>{powerMonitor.removeListener('resume',resumed);for(const row of windows.values())row.transport.close();};
 }

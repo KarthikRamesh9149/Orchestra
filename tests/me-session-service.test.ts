@@ -7,6 +7,8 @@ const otherSessionId = "22222222-2222-4222-8222-222222222222";
 
 function createService() {
   const prisma = {
+    $transaction: vi.fn(async (fn: any) => fn(prisma)),
+    $queryRaw: vi.fn(async () => [{ id: actor.userId }]),
     user: {
       findUnique: vi.fn(async () => ({ id: actor.userId, orgId: actor.orgId, isActive: true }))
     },

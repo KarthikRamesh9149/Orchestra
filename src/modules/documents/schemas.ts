@@ -31,6 +31,13 @@ export const documentParamsSchema = z.object({
   documentId: z.string().guid()
 });
 
+// Existing service clients may fetch the current file directly. Interactive
+// saves bind their displayed revision and can recheck it without more bytes.
+export const originalFileQuerySchema = z.object({
+  versionId: z.string().guid().optional(),
+  verify: z.literal("1").optional()
+}).strict().refine(query => !query.verify || !!query.versionId);
+
 export const uploadOperationParamsSchema = z.object({
   projectId: z.string().guid(),
   operationId: z.string().guid()

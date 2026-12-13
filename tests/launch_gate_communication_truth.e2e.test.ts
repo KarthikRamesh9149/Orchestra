@@ -8,7 +8,20 @@ import { MessageInsightsService } from "../src/modules/communications/message-in
 import { DashboardService } from "../src/modules/dashboard/service.js";
 import { DocumentService } from "../src/modules/documents/service.js";
 import { ProjectService } from "../src/modules/projects/service.js";
+import { proposalDigest } from "../src/lib/retrieval/lineage-digest.js";
 import { hybridRetrieve } from "../src/lib/retrieval/hybrid.js";
+
+// The real multi-actor PostgreSQL qualification exercises transitive evidence access.
+vi.mock("../src/lib/retrieval/lineage.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../src/lib/retrieval/lineage.js")>(),
+  assertProposalLineage: vi.fn().mockResolvedValue(undefined),
+  authorizeLineage: vi.fn(async (_db, projectId, actorId, groups: unknown[]) =>
+    groups.map(group => projectId === P_ID && actorId === MANAGER_ID && Array.isArray(group))),
+  authorizeProjectLineage: vi.fn(async (_db, projectId, groups: unknown[]) =>
+    groups.map(group => projectId === P_ID && Array.isArray(group))),
+  sealLineage: vi.fn(async (_db, _project, _actor, refs) => ({ v: 1, refs: refs.map((ref: object) => ({ hash: "fixture", ...ref })) })),
+  sealProjectLineage: vi.fn(async (_db, _project, refs) => ({ v: 1, refs: refs.map((ref: object) => ({ hash: "fixture", ...ref })) }))
+}));
 
 // ─── Fixture IDs ──────────────────────────────────────────────────────────────
 const P_ID = "proj-launch";
@@ -166,6 +179,42 @@ function buildMockPrisma(store: ReturnType<typeof createStore>): any {
   const self: any = {};
 
   self.$transaction = async (cb: (tx: any) => Promise<any>) => cb(self);
+  self.$queryRaw = async (query: TemplateStringsArray, projectId: string, actorUserId: string) => {
+    if (Array.isArray(query) && query.join("").includes("/* dashboard snapshot */")) return [{ snapshot: "1:2:" }];
+    if (Array.isArray(query) && query.join("").includes("/* dashboard delivery */")) {
+      const [userId, orgId] = [projectId, actorUserId];
+      return userId === MANAGER_ID && orgId === ORG_ID && store.projectMembers.get(`${P_ID}:${userId}`)?.isActive
+        ? [{ id: userId, snapshot: "1:2:" }] : [];
+    }
+    if (Array.isArray(query) && query.join("").includes("FROM artifact_versions")) {
+      const row = store.artifactVersions.get(projectId);
+      return row?.projectId === actorUserId && row.artifactType === "product_brain" && row.acceptedAt &&
+        ["accepted", "superseded"].includes(row.status) ? [{ payloadJson: structuredClone(row.payloadJson) }] : [];
+    }
+    if (Array.isArray(query) && query.join("").includes("FROM spec_change_proposals")) {
+      const row = store.specChangeProposals.get(projectId);
+      return row?.projectId === actorUserId ? [{ id: row.id }] : [];
+    }
+    if (Array.isArray(query) && query.join("").includes("FROM document_sections")) {
+      const section = store.documentSections.get(projectId);
+      return section?.projectId === actorUserId ? [{ id: section.id }] : [];
+    }
+    if (Array.isArray(query) && query.join("").includes("/* effective project grants */")) {
+      return [...store.projectMembers.values()]
+        .filter(member => member.projectId === projectId && member.isActive && member.user.isActive &&
+          (actorUserId == null || member.userId === actorUserId))
+        .map(member => ({
+          id: member.id, userId: member.userId, orgId: ORG_ID, projectRole: member.projectRole,
+          canApproveTruthChanges: member.projectRole === "manager" ||
+            (member.projectRole === "dev" && !!member.canApproveTruthChanges)
+        }));
+    }
+    if (Array.isArray(query) && query.join("").includes("FROM project_members pm")) {
+      const member = store.projectMembers.get(`${projectId}:${actorUserId}`);
+      return member?.isActive ? [member] : [];
+    }
+    return [];
+  };
   self.$queryRawUnsafe = vi.fn().mockResolvedValue([]);
   self.$executeRawUnsafe = vi.fn().mockResolvedValue(1);
 
@@ -206,7 +255,10 @@ function buildMockPrisma(store: ReturnType<typeof createStore>): any {
         let proposals = Array.from(store.specChangeProposals.values()).filter((p: any) => p.projectId === id);
         if (statusFilter) proposals = proposals.filter((p: any) => statusFilter.includes(p.status));
         proposals.sort((a: any, b: any) => (b.updatedAt?.getTime?.() ?? 0) - (a.updatedAt?.getTime?.() ?? 0));
-        result.changeProposals = proposals;
+        result.changeProposals = proposals.map((proposal: any) => ({
+          ...proposal,
+          links: Array.from(store.specChangeLinks.values()).filter((link: any) => link.specChangeProposalId === proposal.id)
+        }));
       }
       if (args.include.decisions !== undefined) {
         const statusFilter = args.include.decisions?.where?.status?.in;
@@ -508,6 +560,10 @@ function buildMockPrisma(store: ReturnType<typeof createStore>): any {
     findMany: async (args: any) => {
       const where = args?.where ?? {};
       let proposals = Array.from(store.specChangeProposals.values());
+      if (where.generatedFromMessageInsights) {
+        const insight = store.messageInsights.get(where.generatedFromMessageInsights.some.id);
+        proposals = proposals.filter(p => p.id === insight?.generatedProposalId);
+      }
       if (where.projectId) proposals = proposals.filter((p: any) => p.projectId === where.projectId);
       if (where.proposalType) proposals = proposals.filter((p: any) => p.proposalType === where.proposalType);
       if (where.status?.in) proposals = proposals.filter((p: any) => where.status.in.includes(p.status));
@@ -541,7 +597,7 @@ function buildMockPrisma(store: ReturnType<typeof createStore>): any {
         if (args.where.status && p.status !== args.where.status) continue;
         if (args.where.updatedAt && p.updatedAt?.getTime() !== args.where.updatedAt.getTime()) continue;
         Object.assign(p, args.data);
-        p.updatedAt = new Date();
+        p.updatedAt = args.data.updatedAt ?? new Date();
         count += 1;
       }
       return { count };
@@ -635,6 +691,8 @@ function buildMockPrisma(store: ReturnType<typeof createStore>): any {
   };
 
   self.document = {
+    findMany: async ({ where }: any) => [...store.documents.values()].filter(row =>
+      row.projectId === where.projectId && !row.archivedAt && row.currentVersionId),
     findFirstOrThrow: async (args: any) => {
       const where = args?.where ?? {};
       for (const d of store.documents.values()) {
@@ -670,6 +728,11 @@ function buildMockPrisma(store: ReturnType<typeof createStore>): any {
   };
 
   self.documentSection = {
+    findFirst: async (args: any) => {
+      const section = store.documentSections.get(args.where.id);
+      if (!section || section.projectId !== args.where.projectId) return null;
+      return { ...section, documentVersion: store.documentVersions.get(section.documentVersionId) };
+    },
     count: async (args: any) => {
       const where = args?.where ?? {};
       let sections = Array.from(store.documentSections.values());
@@ -692,6 +755,8 @@ function buildMockPrisma(store: ReturnType<typeof createStore>): any {
   };
 
   self.decisionRecord = {
+    findMany: async ({ where }: any) => [...store.decisionRecords.values()].filter(row =>
+      row.projectId === where.projectId && row.status === "accepted" && row.acceptedBy && row.acceptedAt),
     findFirst: async () => null,
     create: async (args: any) => {
       const id = genId("decision");
@@ -706,6 +771,8 @@ function buildMockPrisma(store: ReturnType<typeof createStore>): any {
     }
   };
 
+  self.fdeReadinessFinding = { findMany: async () => [] };
+  self.projectResponsibility = { findMany: async () => [] };
   self.dashboardSnapshot = {
     findFirst: async () => null,
     create: async (args: any) => {
@@ -728,6 +795,7 @@ function buildMockPrisma(store: ReturnType<typeof createStore>): any {
   };
 
   self.liveDocSectionRevision = {
+    findMany: async () => [],
     upsert: async () => null
   };
 
@@ -783,7 +851,18 @@ describe("Launch-gate loop: Ingest → Classify → Propose → Accept → Apply
 
     const mockBrainSvc = {
       generateBrainGraph: vi.fn().mockResolvedValue(undefined),
-      generateProductBrain: vi.fn().mockImplementation(async () => {
+      generateProductBrain: vi.fn().mockImplementation(async (projectId: string, _actor: unknown, trigger: string) => {
+        expect(projectId).toBe(P_ID);
+        expect(trigger).toBe(proposalId);
+        const accepted = store.specChangeProposals.get(trigger);
+        expect(accepted?.status).toBe("accepted");
+        // This fixture deliberately separates the source summary from
+        // the actual requirement the manager accepted.
+        expect(accepted.newUnderstandingJson.text).toBe("Explicit manager sign-off required during approval flow");
+        expect(accepted.summary).not.toBe(accepted.newUnderstandingJson.text);
+        const links = [...store.specChangeLinks.values()].filter(link => link.specChangeProposalId === trigger)
+          .sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+          .map(({linkType, linkRefId, relationship, projectId}) => ({linkType, linkRefId, relationship, projectId}));
         // Supersede brain v1
         const v1 = store.artifactVersions.get(BRAIN_V1_ID);
         if (v1) v1.status = "superseded";
@@ -795,11 +874,16 @@ describe("Launch-gate loop: Ingest → Classify → Propose → Accept → Apply
           artifactType: "product_brain",
           status: "accepted",
           versionNumber: 2,
-          payloadJson: { whatTheProductIs: "Updated product brain v2", mainFlows: [], modules: [], constraints: [], integrations: [] },
+          payloadJson: {
+            whatTheProductIs: "Updated product brain v2", whoItIsFor: [], mainFlows: [], modules: [],
+            constraints: [], integrations: [], unresolvedAreas: [], acceptedDecisions: [], evidenceRefs: [],
+            recentAcceptedChanges: [{ proposalId: trigger, title: accepted.title, summary: accepted.newUnderstandingJson.text }],
+            __lineage: { v: 1, refs: [{ kind: "change_proposal", id: trigger, hash: proposalDigest(accepted, links) }] }
+          },
           acceptedAt: new Date(),
           createdAt: new Date()
         };
-        store.artifactVersions.set(BRAIN_V2_ID, v2);
+        store.artifactVersions.set(BRAIN_V2_ID, structuredClone(v2));
         return v2;
       })
     } as unknown as BrainService;
@@ -809,6 +893,12 @@ describe("Launch-gate loop: Ingest → Classify → Propose → Accept → Apply
         const msg = store.communicationMessages.get(msgId);
         const thread = msg ? store.communicationThreads.get(msg.threadId) : null;
         return {
+          lineage: { v: 1, refs: [
+            { kind: "message", id: msgId, hash: msg?.bodyHash ?? "hash-1" },
+            { kind: "thread_subject", id: thread?.id ?? "t-unknown", hash: "fixture-thread" },
+            { kind: "document_section", id: SECTION_ID },
+            { kind: "brain_node", id: BRAIN_NODE_ID }
+          ] },
           target: {
             id: msgId,
             bodyText: msg?.bodyText ?? "",
@@ -993,6 +1083,11 @@ describe("Launch-gate loop: Ingest → Classify → Propose → Accept → Apply
     expect(storedProposal).toBeDefined();
     expect(storedProposal.status).toBe("needs_review");
     expect(storedProposal.sourceMessageCount).toBe(1);
+    expect(storedProposal.oldUnderstandingJson).toEqual({
+      documentSectionId: SECTION_ID, revisionId: null,
+      content: store.documentSections.get(SECTION_ID).normalizedText,
+      inferred: { text: "Two-manager approval on activation" }
+    });
 
     const links = Array.from(store.specChangeLinks.values()).filter((l: any) => l.specChangeProposalId === proposalId);
     const linkTypes = links.map((l: any) => l.linkType);
@@ -1051,6 +1146,9 @@ describe("Launch-gate loop: Ingest → Classify → Propose → Accept → Apply
 
     const storedProposal = store.specChangeProposals.get(proposalId);
     expect(storedProposal?.acceptedBrainVersionId).toBe(BRAIN_V2_ID);
+    expect(brainV2?.payloadJson.recentAcceptedChanges).toEqual([
+      { proposalId, title: storedProposal.title, summary: "Explicit manager sign-off required during approval flow" }
+    ]);
   });
 
   // ─── Stage G immutability ─────────────────────────────────────────────────────
@@ -1079,10 +1177,10 @@ describe("Launch-gate loop: Ingest → Classify → Propose → Accept → Apply
   // ─── Stage I: Socrates retrieval ──────────────────────────────────────────────
   it("Stage I: hybridRetrieve with includeCommunications returns the ingested message", async () => {
     // Set up chunk query mock to return our message
-    const chunkSql = `message_id = '${messageId}'`;
+    const sourceBodyHash = store.communicationMessages.get(messageId).bodyHash;
     prisma.$queryRawUnsafe = vi.fn().mockResolvedValue([
       {
-        message_id: messageId,
+        message_id: messageId, body_hash: sourceBodyHash, metadata_json: {sourceBodyHash},
         thread_id: threadId,
         content: "Final decision from Fireflies transcript: explicit manager sign-off before account activation",
         contextual_content: "Client Kickoff Transcript Sarah Client 00:12:04 explicit manager sign-off before account activation",
@@ -1121,6 +1219,7 @@ describe("Launch-gate loop: Ingest → Classify → Propose → Accept → Apply
     const commResult = results.find((r: any) => r.id === messageId);
     expect(commResult).toBeDefined();
     expect(commResult!.sourceType).toBe("communication_message");
+    expect(commResult!.sourceBodyHash).toBe(sourceBodyHash);
   });
 
   // ─── Stage J: Dashboard ───────────────────────────────────────────────────────

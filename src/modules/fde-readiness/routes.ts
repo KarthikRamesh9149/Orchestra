@@ -1,3 +1,4 @@
+import { internalProjectRead } from "../dashboard/internal-project-read.js";
 import type { FastifyPluginAsync } from "fastify";
 import { internalAuthGuard } from "../../app/auth.js";
 import {
@@ -136,11 +137,11 @@ export const registerFdeReadinessRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/fde-readiness/decision-links",
-    internalAuthGuard(async (request) => {
+    internalProjectRead(async (request) => {
       const params = fdeReadinessParamsSchema.parse(request.params);
       const data = await request.appContext.services.fdeReadinessService.listDecisionEngineeringLinks(params.projectId, actorFrom(request));
       return { data, meta: null, error: null };
-    })
+    }, ({ data: { generatedAt: _clock, ...content } }) => content)
   );
 
   app.post(
@@ -148,7 +149,9 @@ export const registerFdeReadinessRoutes: FastifyPluginAsync = async (app) => {
     internalAuthGuard(async (request, reply) => {
       const params = fdeReadinessParamsSchema.parse(request.params);
       const body = decisionEngineeringLinkInputSchema.parse(request.body ?? {});
-      const data = await request.appContext.services.fdeReadinessService.createDecisionEngineeringLink(params.projectId, actorFrom(request), body);
+      const data = await request.appContext.services.fdeReadinessService.createDecisionEngineeringLink(
+        params.projectId, actorFrom(request), body, request.projectAuthorization
+      );
       reply.code(201);
       return { data, meta: null, error: null };
     })

@@ -20,6 +20,8 @@ function serviceWithChunks(chunks: any[]) {
 
 function serviceWithHybridEvidence(chunks: any[]) {
   const prisma: any = {
+    projectMember: { findFirst: vi.fn(async () => ({ projectRole: "manager", project: { orgId: "org-1" } })) },
+    documentVersion: { findMany: vi.fn(async () => [{ id: "version-1", document: { currentVersionId: "version-1" } }]) },
     $queryRawUnsafe: vi.fn(async (sql: string) => {
       if (sql.includes("ORDER BY dc.embedding")) {
         return [
@@ -73,6 +75,8 @@ function serviceForBetaAnswer(chunks: any[], envOverrides: Record<string, unknow
     socratesOpenTarget: { create: vi.fn(async () => undefined) }
   };
   const prisma: any = {
+    projectMember: { findFirst: vi.fn(async () => ({ projectRole: "manager", project: { orgId: "org-1" } })) },
+    documentVersion: { findMany: vi.fn(async () => [{ id: "version-1", document: { currentVersionId: "version-1" } }]) },
     project: {
       findUniqueOrThrow: vi.fn(async () => ({ id: "project-1", orgId: "org-1" }))
     },
@@ -127,7 +131,7 @@ function chunk(input: { content: string; title?: string; heading?: string; chunk
     documentVersion: {
       id: "version-1",
       document: {
-        id: "document-1",
+        id: "document-1", currentVersionId: "version-1", archivedAt: null,
         title: input.title ?? "Beta PRD"
       }
     }
@@ -135,6 +139,17 @@ function chunk(input: { content: string; title?: string; heading?: string; chunk
 }
 
 describe("Socrates beta document retrieval", () => {
+  it("keeps raw hybrid retrieval failures out of the fallback log", async () => {
+    const { service } = serviceWithChunks([]);
+    const warn = vi.fn();
+    service.logger = { warn };
+    vi.spyOn(service, "findBetaHybridDocumentEvidence").mockRejectedValueOnce(new Error("private.example.invalid/fixture/document"));
+    expect(await service.findBetaDocumentEvidence("project-1", "Where is the workshop?", "viewer")).toEqual([]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("private.example.invalid");
+    expect(warn.mock.calls[0]![0]).toEqual({ code: "handler_failed", projectId: "project-1" });
+  });
+
   it("abstains for unsupported generic questions instead of returning recent chunks", async () => {
     const { service } = serviceWithChunks([
       chunk({ content: "The project supports email authentication and account setup." })
@@ -183,6 +198,16 @@ describe("Socrates beta document retrieval", () => {
     expect(result).toEqual([first, second]);
   });
 
+  it("never embeds an unattributed or unauthorized beta query", async () => {
+    const { service, prisma, embeddings } = serviceWithHybridEvidence([chunk({ content: "Synthetic evidence." })]);
+    prisma.projectMember.findFirst.mockResolvedValue(null);
+    for (const actor of [undefined, "removed"]) {
+      await expect(service.findBetaHybridDocumentEvidence("project-1", "private query", actor))
+        .rejects.toMatchObject({ code: "source_access_changed" });
+    }
+    expect(embeddings.embedText).not.toHaveBeenCalled();
+  });
+
   it("uses hybrid document retrieval before lexical fallback when wording differs", async () => {
     const semantic = chunk({
       content: "Users can reset credentials through a secure password recovery email.",
@@ -190,7 +215,7 @@ describe("Socrates beta document retrieval", () => {
     });
     const { service, prisma, embeddings } = serviceWithHybridEvidence([semantic]);
 
-    const result = await service.findBetaDocumentEvidence("project-1", "How do forgotten login details get restored?");
+    const result = await service.findBetaDocumentEvidence("project-1", "How do forgotten login details get restored?", "user-1");
 
     expect(embeddings.embedText).toHaveBeenCalledWith("How do forgotten login details get restored?");
     expect(prisma.$queryRawUnsafe).toHaveBeenCalled();
@@ -401,5 +426,17 @@ describe("Socrates beta document retrieval", () => {
     expect(generationProvider.generateObject).not.toHaveBeenCalled();
     expect(tx.socratesCitation.create).not.toHaveBeenCalled();
     expect(tx.socratesOpenTarget.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("Beta current-source enforcement", () => {
+  it.each(["archived", "superseded", "parse", "orphan provider"])("withholds %s chunks from lexical and vector prompts", async change => {
+    const item: any = chunk({ content: "Customer onboarding needs email." });
+    if (change === "archived") item.documentVersion.document.archivedAt = new Date();
+    if (change === "superseded") item.documentVersion.document.currentVersionId = "replacement";
+    if (change === "parse") { item.documentVersion.parseRevision = 2; item.parseRevision = 1; }
+    if (change === "orphan provider") item.documentVersion.sourceLabel = "google_drive";
+    const harness = serviceWithHybridEvidence([item]);
+    expect(await harness.service.findBetaDocumentEvidence("project-1", "What does onboarding need?")).toEqual([]);
   });
 });

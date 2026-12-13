@@ -5,9 +5,52 @@ import {
   requireAuthorizedProjectRole,
   requireAuthorizedTruthApprover
 } from "../src/lib/auth/authorization.js";
+import type { Prisma } from "@prisma/client";
+import { withAuthenticatedRequest } from "../src/lib/auth/request-context.js";
+import { authorizeLineage, authorizeSharedDocumentRead } from "../src/lib/retrieval/lineage.js";
 import { blockClientInternalAccess } from "../src/app/auth.js";
 
 describe("centralized membership authorization", () => {
+  it("limits a signed project client to shared document roots and denies every internal group", async () => {
+    const identity = { userId: "viewer", orgId: "org", organizationMembershipId: "membership", sessionId: "session" };
+    const grant = vi.fn().mockResolvedValue({ projectRole: "client", project: { orgId: "org" } });
+    const session = vi.fn().mockResolvedValue({ id: "session" });
+    const versions = vi.fn().mockResolvedValue([
+      { id: "shared", parseRevision: 1, document: { currentVersionId: "shared" } },
+      { id: "derived", parseRevision: 1, document: { currentVersionId: "derived" },
+        lineageJson: { __lineage: { v: 1, refs: [{ kind: "socrates_message", id: "private" }] } } }
+    ]);
+    const db = {
+      projectMember: { findFirst: grant }, refreshToken: { findFirst: session },
+      documentVersion: { findMany: versions },
+      documentChunk: { findMany: vi.fn().mockResolvedValue([{ id: "chunk", documentVersionId: "shared", parseRevision: 1 }]) },
+      documentSection: { findMany: vi.fn().mockResolvedValue([{ id: "section", documentVersionId: "shared", parseRevision: 1 }]) }
+    } as unknown as Prisma.TransactionClient;
+    const groups = [[], ...["shared", "private", "derived"].map(id => [{ kind: "document_version", id }]),
+      [{ kind: "document_chunk", id: "chunk" }], [{ kind: "document_section", id: "section" }],
+      [{ kind: "project", id: "project" }], [{ kind: "socrates_message", id: "private" }],
+      [{ kind: "document_version", id: "shared" }, { kind: "member", id: "owner" }]];
+    await withAuthenticatedRequest(identity, async () => {
+      const denied = groups.map(() => false);
+      expect(await authorizeLineage(db, "project", identity.userId, groups)).toEqual(denied);
+      expect(versions).not.toHaveBeenCalled();
+      const shared = () => authorizeSharedDocumentRead(db, "project", identity.userId, groups);
+      expect(await shared()).toEqual([true, true, false, false, true, true, false, false, false]);
+      expect(versions.mock.calls[0][0].where.document).toMatchObject({
+        projectId: "project", visibility: "shared_with_client", archivedAt: null
+      });
+      expect(grant.mock.calls.at(-1)?.[0].where.project).toMatchObject({
+        orgId: identity.orgId, status: { not: "archived" },
+        organization: { memberships: { some: {
+          id: identity.organizationMembershipId, isActive: true, workspaceRoleDefault: { not: "client" }
+        } } }
+      });
+      session.mockResolvedValue(null);
+      expect(await shared()).toEqual(denied);
+      expect(versions).toHaveBeenCalledOnce();
+    });
+  });
+
   it("[FIX-36] shares a concurrent active-project authorization read but rechecks later calls", async () => {
     const prisma = {
       projectMember: {
@@ -134,7 +177,7 @@ describe("centralized membership authorization", () => {
         projectId: "project-1",
         userId: "user-1",
         isActive: true,
-        project: { orgId: "org-active" },
+        project: { orgId: "org-active", status: { not: "archived" } },
         user: { isActive: true }
       },
       select: expect.objectContaining({ projectRole: true, canApproveTruthChanges: true })
@@ -181,6 +224,15 @@ describe("centralized membership authorization", () => {
     expect(() => requireAuthorizedTruthApprover(corruptedClient)).toThrowError(
       expect.objectContaining({ code: "truth_approver_required" })
     );
+  });
+
+  it.each(["manager", "dev"] as const)("keeps a workspace client out despite their %s project grant", projectRole => {
+    const request = { authUser: { workspaceRoleDefault: "client" }, projectAuthorization: { projectRole } } as any;
+    expect(() => blockClientInternalAccess(request)).toThrowError(
+      expect.objectContaining({ code: "client_internal_access_forbidden" })
+    );
+    request.authUser.workspaceRoleDefault = "dev";
+    expect(() => blockClientInternalAccess(request)).not.toThrow();
   });
 
   it("uses the project role to keep project clients out of internal routes", () => {

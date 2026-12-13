@@ -1,7 +1,16 @@
+import { bindRevision } from "../src/lib/retrieval/revision-identity.js";
+import { stableBodyHash } from "../src/lib/communications/idempotency.js";
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import { lineageDigest } from "../src/lib/retrieval/lineage-digest.js";
 import { LiveDocService } from "../src/modules/live-doc/service.js";
+import { withAuthenticatedRequest } from "../src/lib/auth/request-context.js";
+import { verifyAiDispatch } from "../src/lib/ai/dispatch.js";
+
+const liveDocSource = { __lineage: { v: 1, refs: [{ kind: "artifact", id: "live-doc-1",
+  hash: lineageDigest({ __lineage: { v: 1, refs: [] } }) }] } };
 
 const productBrainPayload = {
+  __lineage: { v: 1, refs: [] },
   whatTheProductIs: "A project brain for client-facing software teams.",
   whoItIsFor: ["Managers", "Developers"],
   mainFlows: ["Collect source docs", "Accept reviewed changes"],
@@ -24,7 +33,13 @@ describe("LiveDocService", () => {
 
   beforeEach(() => {
     prisma = {
+      projectMember: { findFirst: vi.fn(async () => ({ projectRole: "manager", project: { orgId: "org-1" } })) },
+      projectDiagram: { findMany: vi.fn(async () => [{ id: "diagram-1", source: "user_created",
+        linkedDocumentSectionIdsJson: [], linkedBrainNodeIdsJson: [], linkedContextEntryIdsJson: [] }]) },
       artifactVersion: {
+        findMany: vi.fn(async () => ["brain-1", "live-doc-1", "artifact-1"].map(id => ({
+          id, status: "accepted", payloadJson: id === "brain-1" ? productBrainPayload : { __lineage: { v: 1, refs: [] } }
+        }))),
         findFirst: vi.fn(),
         updateMany: vi.fn(),
         create: vi.fn()
@@ -34,13 +49,17 @@ describe("LiveDocService", () => {
         upsert: vi.fn()
       },
       documentVersion: {
-        findFirst: vi.fn()
+        findFirst: vi.fn(),
+        findMany: vi.fn(async () => [{ id: "ver-1", checksumSha256: "test-version", parseRevision: 2,
+          document: { currentVersionId: "ver-1" } }])
       },
+      brainNode: { findMany: vi.fn(async () => [{ id: "node-1", artifactVersionId: "brain-1", sectionLinks: [] }]) },
       documentSection: {
         findMany: vi.fn(async () => [])
       },
       specChangeProposal: {
-        findMany: vi.fn(async () => [])
+        findMany: vi.fn(async (args: any) => args.where.id?.in ?
+          ["proposal-1", "proposal-pending", "proposal-rejected"].map(id => ({ id, sourceMessageCount: 0, links: [] })) : [])
       },
       specChangeLink: {
         findMany: vi.fn(async () => [])
@@ -58,7 +77,7 @@ describe("LiveDocService", () => {
       },
       liveDocSectionDraft: {
         findUnique: vi.fn(),
-        upsert: vi.fn(),
+        create: vi.fn(),
         findMany: vi.fn(async () => [])
       },
       liveDocComment: {
@@ -69,22 +88,27 @@ describe("LiveDocService", () => {
         findMany: vi.fn(async () => [])
       },
       projectCodingRequirements: {
+        findMany: vi.fn(async () => [{ id: "coding-1", artifactVersionId: "artifact-1", mermaidDiagramId: "diagram-1" }]),
         findFirst: vi.fn(async () => null)
       },
       project: {
+        findUnique: vi.fn(async () => ({ orgId: "org-1" })),
         findUniqueOrThrow: vi.fn(async () => ({ id: "project-1", orgId: "org-1", name: "Project Alpha" }))
       },
+      $queryRaw: vi.fn(async () => [{ projectRole: "manager" }]),
       $transaction: vi.fn(async (callback: (tx: any) => Promise<any>) => callback(prisma))
     };
 
     projectService = {
-      ensureProjectAccess: vi.fn(async () => ({ projectRole: "manager" }))
+      ensureProjectAccess: vi.fn(async () => ({ projectRole: "manager", project: { orgId: "org-1" } }))
     };
     auditService = {
-      record: vi.fn(async () => undefined)
+      record: vi.fn(async () => undefined),
+      recordWithClient: vi.fn(async () => undefined)
     };
     changeProposalService = {
-      createOrUpdateSystemProposal: vi.fn(async () => ({
+      stageSystemProposal: vi.fn(async () => ({ id: "proposal-1", eventType: "change_proposal_created" })),
+      finishSystemProposal: vi.fn(async () => ({
         id: "proposal-1",
         title: "Live doc update: Product Overview",
         status: "needs_review"
@@ -97,36 +121,73 @@ describe("LiveDocService", () => {
     service = new LiveDocService(prisma, generationProvider, projectService, auditService, changeProposalService);
   });
 
-  it("lists communication-derived change markers with Slack provenance", async () => {
+  function slackEvidence(change = "valid") {
     const createdAt = new Date("2026-05-29T01:00:00.000Z");
-    prisma.specChangeProposal.findMany.mockResolvedValue([
-      {
-        id: "proposal-1",
-        title: "Update onboarding requirement",
-        summary: "Slack clarified that manager approval is required.",
-        status: "needs_review",
-        oldUnderstandingJson: { text: "Approval optional" },
-        newUnderstandingJson: { text: "Manager approval required" },
-        acceptedAt: null,
-        createdAt,
-        accepter: null,
-        links: [
-          { linkType: "message", linkRefId: "message-1" },
-          { linkType: "document_section", linkRefId: "section-1" }
-        ]
-      }
-    ]);
-    prisma.communicationMessage.findMany.mockResolvedValue([
-      {
-        id: "message-1",
-        threadId: "thread-1",
-        senderLabel: "PM",
-        sentAt: createdAt,
-        bodyText: "For onboarding, manager approval is required before activation.",
-        providerPermalink: "https://example.slack.com/archives/C123/p1"
-      }
-    ]);
+    const bodyText = "For onboarding, manager approval is required before activation.";
+    const message = {
+      id: "message-1", threadId: "thread-1", senderLabel: "PM", sentAt: createdAt,
+      bodyText, bodyHash: stableBodyHash(bodyText), bodyHtml: null, provider: "slack",
+      projectId: "project-1", connectorId: "connector", isDeletedByProvider: false,
+      providerMessageId: "C123:1", providerPermalink: "https://example.slack.com/archives/C123/p1",
+      thread: { projectId: "project-1", connectorId: "connector", provider: "slack" },
+      connector: { projectId: "project-1", status: "connected", provider: "slack",
+        credentialsRef: null, configJson: { desktop: true, channelIds: ["C123"] } }
+    };
+    const proposal = {
+      id: "proposal-1", title: "Update onboarding requirement",
+      summary: "Slack clarified that manager approval is required.",
+      status: "needs_review", sourceMessageCount: 1, acceptedAt: null, createdAt, accepter: null,
+      oldUnderstandingJson: { text: "Approval optional" }, newUnderstandingJson: { text: "Manager approval required" },
+      lineageJson: { __lineage: { v: 1, refs: [
+        { kind: "message", id: message.id, hash: message.bodyHash },
+        { kind: "document_section", id: "section-1", hash: "ver-1", revision: 2 }
+      ] } },
+      links: [
+        { id: "link-1", linkType: "message", linkRefId: "message-1", projectId: "project-1", relationship: "source" },
+        { id: "link-2", linkType: "document_section", linkRefId: "section-1", projectId: "project-1", relationship: "affected" }
+      ]
+    };
+    const brainId = "11111111-1111-1111-1111-111111111111";
+    const artifact = { id: "live-doc-1", status: "accepted", payloadJson: {
+      generatedFromProductBrainId: brainId, sourceRefs: [], sections: [{
+        sectionKey: "overview", sectionLabel: "Overview", type: "body", anchorId: "overview",
+        content: "The approved overview", sourceRefs: [{refType:"change_proposal",refId:proposal.id,label:proposal.title}]
+      }], __lineage: { v:1, refs:[{kind:"artifact", id:brainId, hash:lineageDigest(productBrainPayload)}] }
+    }};
+    vi.spyOn(service as any, "ensureCurrentArtifact").mockResolvedValue(artifact);
+    const observed = vi.fn();
+    prisma.artifactVersion.findMany.mockImplementation(async () => observed.mock.calls.length && change === "artifact"
+      ? [] : [artifact, {id:brainId,status:"accepted",payloadJson:productBrainPayload}]);
+    prisma.documentSection.findMany.mockResolvedValue([{id:"section-1",documentVersionId:"ver-1",parseRevision:2}]);
+    prisma.specChangeProposal.findMany.mockImplementation(async ({select}: any) => select ? [{
+      ...proposal,
+      ...(observed.mock.calls.length && change === "modified review" ? {summary:"New wording"} : {}),
+      links:proposal.links.map(({id: _id, ...link}) => link)
+    }] : [proposal]);
+    let sessionRechecked = false, sessionLost = false;
+    prisma.refreshToken = { findFirst: vi.fn(async () => {
+      if (observed.mock.calls.length) sessionRechecked = true;
+      return sessionLost || (sessionRechecked && change === "logout") ? null : {id:"session"};
+    }) };
+    prisma.communicationMessage.findMany.mockImplementation(async ({select}: any) => {
+      // The initial grant sees the original record. Mutate either exactly
+      // when the excerpt is fetched, or afterward during final authorization.
+      const current = structuredClone(message);
+      if (select?.bodyText) {
+        observed();
+        if (change === "edit" || change === "wrong hash") current.bodyText = "Unreviewed replacement";
+        if (change === "edit") current.bodyHash = stableBodyHash(current.bodyText);
+        if (change === "channel") current.connector.configJson.channelIds = [];
+        if (change === "removed") return [];
+      } else if (observed.mock.calls.length && change === "late withdrawal") current.connector.configJson.channelIds = [];
+      else if (sessionRechecked && change === "late logout") sessionLost = true;
+      return [current];
+    });
+    return observed;
+  }
 
+  it("lists communication-derived change markers with Slack provenance", async () => {
+    slackEvidence();
     const markers = await service.listChangeMarkers("project-1", "manager-1");
 
     expect(projectService.ensureProjectAccess).toHaveBeenCalledWith("project-1", "manager-1");
@@ -145,7 +206,55 @@ describe("LiveDocService", () => {
     });
   });
 
-  it("materializes a live doc artifact from the accepted product brain", async () => {
+  for (const surface of ["markers", "provenance"]) {
+    const cases = ["edit", "wrong hash", "channel", "late withdrawal", "modified review", "removed", "logout", "late logout"];
+    if (surface === "provenance") cases.push("artifact");
+    it.each(cases)("rejects " + surface + " after %s between authorization and excerpt return", async change => {
+      const observed = slackEvidence(change);
+      const result = withAuthenticatedRequest({ userId: "manager-1", orgId: "org-1", sessionId: "session" }, () =>
+        surface === "markers" ? service.listChangeMarkers("project-1", "manager-1")
+          : service.getSectionProvenance("project-1", "overview", "manager-1"));
+      await expect(result).rejects.toMatchObject({ code: "source_access_changed" });
+      expect(observed).toHaveBeenCalledOnce();
+    });
+  }
+
+  it("retains valid Slack excerpts and open targets in section provenance", async () => {
+    const observed = slackEvidence();
+    const row = await service.getSectionProvenance("project-1", "overview", "manager-1");
+    expect(observed).toHaveBeenCalledOnce();
+    expect(row.linkedMessageRefs).toMatchObject([{messageId:"message-1", excerpt:"For onboarding, manager approval is required before activation."}]);
+    expect(row.openTargets.messages).toMatchObject([{targetRef:{messageId:"message-1",threadId:"thread-1"}}]);
+  });
+
+  it.each([
+    { eventType: "proposal_created", status: "accepted", approved: false, stamped: true },
+    { eventType: "proposal_rejected", status: "accepted", approved: false, stamped: true },
+    { eventType: "proposal_accepted", status: "accepted", approved: false, stamped: false },
+    { eventType: "proposal_accepted", status: "rejected", approved: false, stamped: true },
+    { eventType: "proposal_accepted", status: "accepted", approved: true, stamped: true }
+  ] as const)("attributes $eventType only to a complete recorded approval ($status, stamped=$stamped)", async test => {
+    const at = new Date("2026-05-31T10:00:00Z");
+    prisma.liveDocSectionRevision.findMany.mockResolvedValue([bindRevision({
+      id: "revision-1", artifactVersionId: "live-doc-1", sectionKey: "overview", proposalId: "proposal-1",
+      lineageJson: liveDocSource,
+      projectId: "project-1", documentSectionId: null, nextContent: "Reviewed text",
+      actorUserId: "approver", eventType: test.eventType, actor: { id: "approver", displayName: "Approver" }, createdAt: at,
+      proposal: { id: "proposal-1", projectId: "project-1", title: "Initial", status: test.status, links: [], acceptedBy: "approver",
+        impactSummaryJson: { changeSource: "live_doc_edit" }, newUnderstandingJson: { sectionKey: "overview", content: "Reviewed text" },
+        acceptedAt: test.stamped ? at : null, accepter: { id: "approver", displayName: "Approver" } }
+    })]);
+    const [marker] = await service.listChangeMarkers("project-1", "manager-1");
+    if (test.eventType === "proposal_accepted" && !test.approved) {
+      expect(marker).toBeUndefined();
+      return;
+    }
+    expect(marker.acceptedAt).toEqual(test.approved ? at : null);
+    expect(marker.acceptedBy).toEqual(test.approved ? { userId: "approver", displayName: "Approver" } : null);
+    expect(marker.status === "accepted").toBe(test.approved);
+  });
+
+  it.each(["user-1", null])("publishes artifact, full section history and audit on one client for %s", async actor => {
     prisma.artifactVersion.findFirst.mockImplementation(async ({ where }: { where: { artifactType: string } }) => {
       if (where.artifactType === "product_brain") {
         return {
@@ -163,17 +272,107 @@ describe("LiveDocService", () => {
 
       return null;
     });
-    prisma.artifactVersion.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({
-      id: "live-doc-1",
-      ...data
-    }));
-
-    const artifact = await service.refreshCurrentArtifact("project-1", "user-1", { reason: "test_refresh" });
+    const tx = {
+      ...prisma,
+      artifactVersion: { ...prisma.artifactVersion, updateMany: vi.fn(),
+        create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => ({ id: "live-doc-1", ...data })) },
+      liveDocSectionRevision: { ...prisma.liveDocSectionRevision, upsert: vi.fn() }
+    };
+    prisma.$transaction.mockImplementation(async (callback: (client: typeof tx) => Promise<unknown>) => callback(tx));
+    const artifact = await service.refreshCurrentArtifact("project-1", actor, { reason: "test_refresh" });
+    const payload = artifact.payloadJson as { sections: { sectionKey: string }[] };
 
     expect(artifact.id).toBe("live-doc-1");
-    expect(prisma.artifactVersion.create).toHaveBeenCalled();
-    expect(prisma.liveDocSectionRevision.upsert).toHaveBeenCalled();
-    expect(auditService.record).toHaveBeenCalled();
+    expect(tx.artifactVersion.create).toHaveBeenCalledOnce();
+    expect(tx.artifactVersion.updateMany).toHaveBeenCalledOnce();
+    expect(tx.liveDocSectionRevision.upsert).toHaveBeenCalledTimes(payload.sections.length);
+    for (const [args] of tx.liveDocSectionRevision.upsert.mock.calls) {
+      expect(args.create.lineageJson.__lineage.refs).toEqual([
+        { kind: "artifact", id: artifact.id, hash: lineageDigest(artifact.payloadJson) }
+      ]);
+      expect(args.create.artifactVersionId).toBe(artifact.id);
+    }
+    expect(auditService.recordWithClient).toHaveBeenCalledWith(tx, expect.objectContaining({
+      eventType: "live_doc_generated", entityId: artifact.id, actorUserId: actor
+    }));
+    expect(prisma.liveDocSectionRevision.upsert).not.toHaveBeenCalled();
+    expect(auditService.record).not.toHaveBeenCalled();
+    if (!actor) expect(projectService.ensureProjectAccess).not.toHaveBeenCalled();
+
+    // A waiting duplicate sees the winner, but must still revalidate its own
+    // access. Never materialize another version for the same signature.
+    if (actor) {
+      const find = prisma.artifactVersion.findFirst.getMockImplementation();
+      prisma.artifactVersion.findFirst.mockImplementation((args: any) =>
+        args.where.artifactType === "live_doc" ? artifact : find(args));
+      tx.$queryRaw.mockImplementation(async (query: TemplateStringsArray) =>
+        query.join("").includes("FROM project_members") ? [] : [{ projectRole: "manager" }]);
+      await expect(service.refreshCurrentArtifact("project-1", actor)).rejects.toMatchObject({code:"project_access_denied"});
+      expect(tx.artifactVersion.create).toHaveBeenCalledOnce();
+      expect(auditService.recordWithClient).toHaveBeenCalledOnce();
+    }
+  });
+
+  it.each(["archived", "superseded", "unbound", "foreign"])("withholds %s primary sources without falling back to cached content", async reason => {
+    prisma.projectLiveDocSource.findUnique.mockResolvedValue({
+      documentVersionId: "v1",
+      document: { projectId: "project-1", id: "doc", archivedAt: reason === "archived" ? new Date() : null,
+        currentVersionId: reason === "superseded" ? "v2" : "v1" },
+      documentVersion: { projectId: reason === "foreign" ? "project-2" : "project-1", documentId: "doc",
+        id: "v1", status: "ready", sourceLabel: reason === "unbound" ? "google_drive" : "upload" }
+    });
+    await expect(service.getCurrent("project-1", "user-1")).rejects.toMatchObject({ code: "live_doc_source_refresh_required" });
+    expect(prisma.documentSection.findMany).not.toHaveBeenCalled();
+    expect(prisma.artifactVersion.findFirst).not.toHaveBeenCalled();
+  });
+
+  it.each(["expired", "permission", "revision", "logout", "valid"])("rechecks %s authority after the primary source audit", async change => {
+    const userId = "user-1", orgId = "org-1", projectId = "project-1", documentId = "doc-1";
+    const document = { projectId, id: documentId, project: { orgId }, currentVersionId: "ver-1", kind: "prd" };
+    const version = { projectId, documentId, id: "ver-1", parseRevision: 2, sourceLabel: "upload", status: "ready" };
+    prisma.document = { findFirst: vi.fn(async () => document) };
+    prisma.documentVersion.findFirst.mockResolvedValue(version);
+    prisma.projectLiveDocSource.findUnique.mockResolvedValue({
+      projectId, orgId, documentId, documentVersionId: version.id, document, sourceKind: "uploaded_prd",
+      setByUserId: userId, documentVersion: { ...version, parseRevision: change === "revision" ? 3 : 2 }
+    });
+    prisma.$queryRaw.mockImplementation(async (strings: TemplateStringsArray) => {
+      expect(auditService.recordWithClient).toHaveBeenCalledOnce();
+      const sql = strings.join("?");
+      if (sql.includes("FROM project_members")) return change === "permission" ? [] : [{projectRole:"manager"}];
+      if (sql.includes("FROM refresh_tokens")) {
+        if (change === "logout") return [];
+        return [{ expiresAt: new Date(Date.now() + (change === "expired" ? -1 : 60_000)) }];
+      }
+      return [];
+    });
+    const result = withAuthenticatedRequest({ orgId, userId, sessionId: "session" }, () =>
+      service.setPrimarySource(projectId, userId, documentId));
+    if (change === "valid") await expect(result).resolves.toMatchObject({documentId, documentVersionId: version.id});
+    else await expect(result).rejects.toMatchObject({code: change === "permission" ? "project_access_denied"
+      : change === "revision" ? "live_doc_source_refresh_required" : "session_revoked"});
+    expect(prisma.$transaction).toHaveBeenCalledOnce();
+    expect(auditService.record).not.toHaveBeenCalled();
+  });
+
+  it("rechecks the generated document before provider dispatch after a limiter wait", async () => {
+    const id = "11111111-1111-1111-1111-111111111111";
+    const artifact = { id: "live-doc-1", status:"accepted", payloadJson: {
+      generatedFromProductBrainId: id, sourceRefs: [], sections: [],
+      __lineage: { v:1, refs:[{kind:"artifact", id, hash:lineageDigest(productBrainPayload)}] }
+    }};
+    prisma.artifactVersion.findMany.mockResolvedValue([artifact, {id,status:"accepted",payloadJson:productBrainPayload}]);
+    vi.spyOn(service as any, "ensureCurrentArtifact").mockResolvedValue(artifact);
+    const dispatch = vi.fn();
+    generationProvider.generateObject.mockImplementation(async () => {
+      prisma.artifactVersion.findMany.mockResolvedValue([]);
+      await verifyAiDispatch();
+      dispatch();
+    });
+    await expect(service.generateDiagram("project-1", "user-1", { kind: "system" }))
+      .rejects.toMatchObject({code:"source_access_changed"});
+    expect(generationProvider.generateObject).toHaveBeenCalledOnce();
+    expect(dispatch).not.toHaveBeenCalled();
   });
 
   it("returns PRD-backed sections when a primary Live Doc source exists", async () => {
@@ -188,12 +387,14 @@ describe("LiveDocService", () => {
       updatedAt: new Date("2026-01-01T00:00:00.000Z"),
       setByUserId: "user-1",
       document: {
+        projectId: "project-1",
         id: "doc-1",
         title: "Core PRD",
         kind: "prd",
         currentVersionId: "ver-1"
       },
       documentVersion: {
+        projectId: "project-1", documentId: "doc-1",
         id: "ver-1",
         status: "ready",
         parseRevision: 2,
@@ -245,8 +446,8 @@ describe("LiveDocService", () => {
       createdAt: new Date("2026-01-01T00:00:00.000Z"),
       updatedAt: new Date("2026-01-01T00:00:00.000Z"),
       setByUserId: "user-1",
-      document: { id: "doc-1", title: "Core PRD", kind: "prd", currentVersionId: "ver-1" },
-      documentVersion: { id: "ver-1", status: "ready", parseRevision: 2, processedAt: new Date("2026-01-02T00:00:00.000Z") },
+      document: { projectId: "project-1", id: "doc-1", title: "Core PRD", kind: "prd", currentVersionId: "ver-1" },
+      documentVersion: { projectId: "project-1", documentId: "doc-1", id: "ver-1", status: "ready", parseRevision: 2, processedAt: new Date("2026-01-02T00:00:00.000Z") },
       setter: { id: "user-1", displayName: "Dana Manager" }
     });
     prisma.documentSection.findMany.mockResolvedValue([
@@ -307,7 +508,7 @@ describe("LiveDocService", () => {
   });
 
   it("lists Live Doc review items for a mapped PRD section", async () => {
-    prisma.specChangeProposal.findMany.mockResolvedValue([
+    prisma.specChangeProposal.findMany.mockResolvedValueOnce([
       {
         id: "proposal-pending",
         title: "Client asked for ACH payments",
@@ -347,10 +548,11 @@ describe("LiveDocService", () => {
   });
 
   it("creates a draft revision and linked proposal when a section is edited", async () => {
-    vi.spyOn(service as any, "ensureCurrentArtifact").mockResolvedValue({
+    const artifact = {
       id: "live-doc-1",
       versionNumber: 1,
       payloadJson: {
+        __lineage: { v: 1, refs: [] },
         generatedFromProductBrainId: "11111111-1111-1111-1111-111111111111",
         sourceRefs: [],
         sections: [
@@ -365,7 +567,11 @@ describe("LiveDocService", () => {
           }
         ]
       }
-    });
+    };
+    vi.spyOn(service as any, "ensureCurrentArtifact").mockResolvedValue(artifact);
+    prisma.artifactVersion.findMany.mockResolvedValue([{ ...artifact, status: "accepted" },
+      { id: "brain-1", status: "accepted", payloadJson: productBrainPayload }]);
+    prisma.documentSection.findMany.mockResolvedValue([{ id: "section-1", documentVersionId: "ver-1", parseRevision: 2 }]);
     vi.spyOn(service as any, "resolveImpact").mockResolvedValue({
       affectedDocumentSectionIds: ["section-1"],
       affectedBrainNodeIds: ["node-1"],
@@ -380,7 +586,7 @@ describe("LiveDocService", () => {
     });
 
     prisma.liveDocSectionDraft.findUnique.mockResolvedValue(null);
-    prisma.liveDocSectionDraft.upsert.mockResolvedValue({
+    prisma.liveDocSectionDraft.create.mockResolvedValue({
       id: "draft-1",
       sectionKey: "overview",
       sectionLabel: "Product Overview",
@@ -394,8 +600,11 @@ describe("LiveDocService", () => {
       content: "Manager approval is required and logged."
     });
 
-    expect(changeProposalService.createOrUpdateSystemProposal).toHaveBeenCalled();
-    expect(prisma.liveDocSectionDraft.upsert).toHaveBeenCalled();
+    expect(changeProposalService.stageSystemProposal).toHaveBeenCalledWith(
+      prisma, "project-1", "org-1", "user-1", expect.objectContaining({ existingProposalId: null }), expect.any(Array), undefined);
+    expect(changeProposalService.finishSystemProposal).toHaveBeenCalledOnce();
+    expect(auditService.recordWithClient).toHaveBeenCalledWith(prisma, expect.objectContaining({ eventType: "live_doc_section_saved" }));
+    expect(prisma.liveDocSectionDraft.create).toHaveBeenCalled();
     expect(prisma.liveDocSectionRevision.create).toHaveBeenCalled();
     expect(result.draft.status).toBe("needs_review");
     expect(result.linkedProposal).toMatchObject({ id: "proposal-1" });
@@ -410,12 +619,14 @@ describe("LiveDocService", () => {
       documentVersionId: "ver-1",
       sourceKind: "uploaded_prd",
       document: {
+        projectId: "project-1",
         id: "doc-1",
         title: "Core PRD",
         kind: "prd",
         currentVersionId: "ver-1"
       },
       documentVersion: {
+        projectId: "project-1", documentId: "doc-1",
         id: "ver-1",
         status: "ready",
         parseRevision: 2
@@ -440,7 +651,7 @@ describe("LiveDocService", () => {
       communicationMessageIds: []
     });
     prisma.liveDocSectionDraft.findUnique.mockResolvedValue(null);
-    prisma.liveDocSectionDraft.upsert.mockResolvedValue({
+    prisma.liveDocSectionDraft.create.mockResolvedValue({
       id: "draft-1",
       sectionKey: "doc:section-1",
       sectionLabel: "Overview",
@@ -456,9 +667,9 @@ describe("LiveDocService", () => {
     });
 
     expect(prisma.documentSection.update).not.toHaveBeenCalled();
-    expect(prisma.liveDocSectionDraft.upsert).toHaveBeenCalledWith(
+    expect(prisma.liveDocSectionDraft.create).toHaveBeenCalledWith(
       expect.objectContaining({
-        create: expect.objectContaining({
+        data: expect.objectContaining({
           sectionKey: "doc:section-1",
           sourceDocumentId: "doc-1",
           sourceDocumentVersionId: "ver-1",
@@ -494,27 +705,62 @@ describe("LiveDocService", () => {
 
     prisma.liveDocSectionRevision.findMany.mockResolvedValue([
       {
-        id: "revision-1",
-        sectionKey: "overview",
-        eventType: "draft_updated",
-        createdAt: new Date("2026-01-03T00:00:00.000Z"),
-        previousContent: "Old truth.",
-        nextContent: "Current truth.",
-        changeSummary: "Updated wording",
-        actor: {
-          id: "user-1",
-          displayName: "Dana Manager"
-        },
+        ...bindRevision({
+          id: "revision-1", projectId: "project-1", artifactVersionId: "live-doc-1",
+          sectionKey: "overview", actorUserId: "user-1",
+          eventType: "draft_updated",
+          lineageJson: liveDocSource,
+          createdAt: new Date("2026-01-03T00:00:00.000Z"),
+          previousContent: "Old truth.",
+          nextContent: "Current truth.",
+          changeSummary: "Updated wording"
+        }),
+        actor: { id: "user-1", displayName: "Dana Manager" },
         proposal: null
-      }
+      },
+      { id: "legacy", sectionKey: "overview", artifactVersionId: "live-doc-1",
+        eventType: "draft_updated", previousContent: "Old text without an original source" },
+      bindRevision({ id: "wrong-source", projectId: "project-1", sectionKey: "overview", artifactVersionId: "live-doc-1",
+        eventType: "draft_updated", previousContent: "A replacement binding cannot provide access",
+        lineageJson: { __lineage: { v: 1, refs: [{ kind: "artifact", id: "brain-1", hash: lineageDigest(productBrainPayload) }] } } })
     ]);
 
     const history = await service.getSectionHistory("project-1", "overview", "user-1");
 
     expect(history.section.sectionKey).toBe("overview");
+    expect(history.revisions.map(row => row.revisionId)).toEqual(["revision-1"]);
     expect(history.revisions[0].actor?.displayName).toBe("Dana Manager");
     expect(history.revisions[0].previousContent).toBe("Old truth.");
   });
+
+  it.each(["match", "wrong-section", "wrong-content", "missing-grant"])(
+    "applies only verified accepted edits outside the recent history window (%s)", async mode => {
+      const sectionKey = "overview";
+      const original = "Original overview.";
+      const content = "Use a second reviewer.";
+      vi.spyOn(service as any, "ensureCurrentArtifact").mockResolvedValue({
+        id:"live-doc-1", versionNumber:2,
+        payloadJson: { generatedFromProductBrainId:"11111111-1111-1111-1111-111111111111", sourceRefs:[],
+          sections:[{ sectionKey, anchorId:sectionKey, sectionLabel:"Overview", type:"body", content:original, sourceRefs:[] }] }
+      });
+      const row = bindRevision({
+        id:"revision-1", projectId:"project-1", sectionKey, documentSectionId:null, artifactVersionId:"live-doc-1",
+        lineageJson: liveDocSource,
+        actorUserId:"approver", proposalId:"proposal-1", eventType:"proposal_accepted", nextContent:content,
+        proposal:{ id:"proposal-1", projectId:"project-1", title:"Approved text", status:"accepted", acceptedAt:new Date(),
+          acceptedBy:mode === "missing-grant" ? null : "approver", impactSummaryJson:{changeSource:"live_doc_edit"},
+          newUnderstandingJson:{sectionKey:mode === "wrong-section" ? "other" : sectionKey,
+            content:mode === "wrong-content" ? "Different content." : content} }
+      });
+      prisma.liveDocSectionRevision.findMany.mockImplementation(async ({where, take}:any) =>
+        take ? [] : (where.id || where.eventType === "proposal_accepted" ? [row] : []));
+      const current = await service.getCurrent("project-1", "user-1");
+      const history = await service.getSectionHistory("project-1", sectionKey, "user-1");
+      const expected = mode === "match" ? content : original;
+      expect(current.sections[0]?.content).toBe(expected);
+      expect(history.section.currentContent).toBe(expected);
+    }
+  );
 
   it("projects overlay marker taxonomy for accepted and internal-only section state", async () => {
     vi.spyOn(service as any, "ensureCurrentArtifact").mockResolvedValue({
@@ -552,7 +798,7 @@ describe("LiveDocService", () => {
 
     prisma.liveDocSectionDraft.findMany.mockResolvedValue([
       {
-        id: "draft-1",
+        id: "draft-1", artifactVersionId: "live-doc-1", linkedProposalId: "proposal-pending",
         sectionKey: "reporting",
         status: "needs_review",
         proposedContent: "Weekly reporting is current truth with exports.",
@@ -799,7 +1045,10 @@ describe("LiveDocService", () => {
           id: "msg-active",
           senderLabel: "Client",
           bodyText: "Please add weekly reporting.",
-          isDeletedByProvider: false
+          bodyHash: stableBodyHash("Please add weekly reporting."),
+          isDeletedByProvider: false, projectId: "project-1", connectorId: "fixture", provider: "manual_import",
+          connector: { projectId: "project-1", provider: "manual_import", status: "connected" },
+          thread: { projectId: "project-1", provider: "manual_import", connectorId: "fixture" }
         },
         {
           id: "msg-deleted",
@@ -814,7 +1063,7 @@ describe("LiveDocService", () => {
         : scoped;
     });
 
-    const sections = await (service as any).compileSections("project-1", {
+    const compile = (hash: string) => (service as any).compileSections("project-1", {
       ...productBrainPayload,
       recentAcceptedChanges: [
         {
@@ -823,7 +1072,9 @@ describe("LiveDocService", () => {
           summary: "Weekly reporting was accepted."
         }
       ]
-    });
+    }, { v: 1, refs: [{kind:"message", id:"msg-active", hash}] });
+    await expect(compile(stableBodyHash("Different reviewed text"))).rejects.toMatchObject({code:"source_access_changed"});
+    const sections = await compile(stableBodyHash("Please add weekly reporting."));
 
     const recentChanges = sections.find((section: any) => section.sectionKey === "recent-changes");
     expect(recentChanges?.sourceRefs.filter((ref: any) => ref.refType === "message").map((ref: any) => ref.refId))

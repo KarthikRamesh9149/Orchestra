@@ -1,3 +1,10 @@
+import { proposalEvidenceText } from "../../modules/changes/approval-wording.js";
+import { contextIndexInclude, currentContextChunk } from "./context-chunks.js";
+import { hasRecordedApproval, canReadCommunicationMessage, readableCommunicationSelect, readableCommunicationWhere, readableCommunicationSql } from "./source-access.js";
+import { candidateLineage } from "./candidate-lineage.js";
+import { authorizeLineage } from "./lineage.js";
+import { readDashboardEvidence } from "./dashboard-evidence.js";
+import { lineageDigest } from "./lineage-digest.js";
 /**
  * CHR-RAG Layers 2 & 3: Hybrid retrieval (vector + lexical) and hierarchical
  * evidence expansion.
@@ -15,8 +22,6 @@
 
 import type { PrismaClient } from "@prisma/client";
 import type { EmbeddingProvider } from "../ai/provider.js";
-import { stableBodyHash } from "../communications/idempotency.js";
-import { chunkText } from "./chunking.js";
 import { loadLinkedEvidenceForCandidates, loadProductBrainEvidence } from "./brain-evidence.js";
 import { expandBrainGraph } from "./graph-expansion.js";
 import type { RetrievalCandidate, RetrievalDomains, RetrievalPlan } from "./types.js";
@@ -26,13 +31,11 @@ import { liveDocArtifactSchema } from "../../modules/live-doc/schemas.js";
 import { codingRequirementsPayloadSchema } from "../../modules/coding-requirements/schemas.js";
 import { lexicalScore, tokenizeQuery } from "./lexical.js";
 import { vectorDistanceToSimilarity, weightedHybridScore } from "./vector.js";
-import {
-  buildDocumentContextualRetrievalText,
-  buildMessageContextualRetrievalText,
-  buildMessageLexicalRetrievalText
-} from "./contextualize.js";
+import { buildDocumentContextualRetrievalText } from "./contextualize.js";
 
 export interface HybridRetrievalInput {
+  /** All interactive reads set the principal. Background research also rechecks its cards inside its own snapshot. */
+  actorUserId?: string;
   projectId: string;
   pageContext?: string;
   query: string;
@@ -557,7 +560,7 @@ async function retrieveChanges(
   acceptedTruthBoost: number
 ): Promise<RetrievalCandidate[]> {
   const proposals = await prisma.specChangeProposal.findMany({
-    where: { projectId, status: "accepted" },
+    where: { projectId, status: "accepted", acceptedBy: { not: null }, acceptedAt: { not: null } },
     orderBy: { acceptedAt: "desc" },
     take: 8,
   });
@@ -574,14 +577,16 @@ async function retrieveChanges(
     linksByProposalId.set(link.specChangeProposalId, bucket);
   }
 
-  return proposals.map((proposal) => {
-    const lex = lexicalScore(query, proposal.title + " " + proposal.summary);
+  return proposals.filter(hasRecordedApproval).flatMap((proposal) => {
     const proposalLinks = linksByProposalId.get(proposal.id) ?? [];
+    const body = proposalEvidenceText({ ...proposal, links: proposalLinks });
+    if (body === null) return [];
+    const lex = lexicalScore(query, proposal.title + " " + body);
     return {
       id: proposal.id,
       sourceType: "change_proposal" as const,
       domain: "accepted_changes" as const,
-      content: `${proposal.title}: ${proposal.summary}`,
+      content: body,
       label: proposal.title,
       changeProposalId: proposal.id,
       linkedSectionIds: proposalLinks
@@ -619,12 +624,12 @@ async function retrieveDecisions(
   acceptedTruthBoost: number
 ): Promise<RetrievalCandidate[]> {
   const decisions = await prisma.decisionRecord.findMany({
-    where: { projectId, status: "accepted" },
+    where: { projectId, status: "accepted", acceptedBy: { not: null }, acceptedAt: { not: null } },
     orderBy: { acceptedAt: "desc" },
     take: 6,
   });
 
-  return decisions.map((decision) => {
+  return decisions.filter(hasRecordedApproval).map((decision) => {
     const lex = lexicalScore(query, decision.title + " " + decision.statement);
     return {
       id: decision.id,
@@ -658,23 +663,31 @@ async function retrieveDashboard(
   prisma: PrismaClient,
   projectId: string,
   orgId: string,
+  actorUserId: string,
   pageContext?: string
 ): Promise<RetrievalCandidate[]> {
-  const scope = pageContext === "dashboard_general" ? "general" : "project";
+  if (pageContext === "dashboard_general") return [];
   const snapshot = await prisma.dashboardSnapshot.findFirst({
-    where: scope === "general" ? { orgId, projectId: null, scope } : { orgId, projectId, scope },
+    where: { orgId, projectId, scope: "project" },
+    select: { id: true, computedAt: true, payloadJson: true },
     orderBy: { computedAt: "desc" },
   });
 
   if (!snapshot) return [];
+  const view = readDashboardEvidence(projectId, snapshot);
+  if (!view) return [];
+  const [permitted] = await authorizeLineage(prisma, projectId, actorUserId, [
+    [{ kind: "dashboard", id: snapshot.id, hash: lineageDigest(snapshot) }]
+  ]);
+  if (!permitted) return [];
 
   return [
     {
       id: snapshot.id,
       sourceType: "dashboard_snapshot" as const,
       domain: "dashboard_snapshots" as const,
-      content: JSON.stringify(snapshot.payloadJson),
-      label: scope === "general" ? "General Dashboard Snapshot" : "Project Dashboard Snapshot",
+      content: JSON.stringify(view),
+      label: "Project Dashboard Snapshot",
       sourcePrecedence: "dashboard_facts" as const,
       dashboardSnapshotId: snapshot.id,
       evidenceRole: "dashboard_fact" as const,
@@ -682,13 +695,13 @@ async function retrieveDashboard(
         targetType: "dashboard_filter",
         targetRef: { filter: "snapshot", value: snapshot.id },
       },
-      citationRef: { type: "dashboard_snapshot", id: snapshot.id, label: scope === "general" ? "General Dashboard Snapshot" : "Project Dashboard Snapshot" },
+      citationRef: { type: "dashboard_snapshot", id: snapshot.id, label: "Project Dashboard Snapshot" },
       citationAvailabilityScore: 1,
       retrievalStage: "structured" as const,
-      whySelected: "latest dashboard snapshot",
+      whySelected: "latest verified project dashboard sample",
       finalScore: 0.7,
-      isClientSafe: true,
-      isInternalOnly: false,
+      isClientSafe: false,
+      isInternalOnly: true,
     },
   ];
 }
@@ -781,130 +794,37 @@ async function retrieveProjectContext(
   query: string,
   topK: number
 ): Promise<RetrievalCandidate[]> {
+  // Read candidate IDs first. Dense and lexical paths use the same hydrated
+  // source checks. Joining the current entry by id alone could give an old
+  // chunk the authority of a newer edit.
   const dense = queryEmbedding.length
-    ? await prisma.$queryRawUnsafe<
-        Array<{
-          id: string;
-          context_entry_id: string;
-          raw_text: string;
-          contextual_text: string;
-          lexical_text: string | null;
-          type: string;
-          title: string;
-          participants_json: unknown;
-          tags_json: unknown;
-          source_date: Date | null;
-          linked_member_id: string | null;
-          importance: string;
-          attachment_id: string | null;
-          attachment_kind: string | null;
-          attachment_mime_type: string | null;
-          attachment_original_filename: string | null;
-          attachment_caption: string | null;
-          attachment_description: string | null;
-          vec_dist: number | null;
-        }>
-      >(
+    ? await prisma.$queryRawUnsafe<Array<{ id: string; vec_dist: number | null }>>(
         `
-        SELECT
-          pcc.id,
-          pcc.context_entry_id,
-          pcc.raw_text,
-          pcc.contextual_text,
-          pcc.lexical_text,
-          pce.type,
-          pce.title,
-          pce.participants_json,
-          pce.tags_json,
-          pce.source_date,
-          pce.linked_member_id,
-          pce.importance,
-          pca.id AS attachment_id,
-          pca.attachment_kind AS attachment_kind,
-          pca.mime_type AS attachment_mime_type,
-          pca.original_filename AS attachment_original_filename,
-          pca.caption AS attachment_caption,
-          pca.description AS attachment_description,
-          (pcc.embedding OPERATOR(extensions.<=>) $2::extensions.vector) AS vec_dist
+        SELECT pcc.id, (pcc.embedding OPERATOR(extensions.<=>) $2::extensions.vector) AS vec_dist
         FROM project_context_chunks pcc
         JOIN project_context_entries pce ON pce.id = pcc.context_entry_id
-        LEFT JOIN LATERAL (
-          SELECT id, attachment_kind, mime_type, original_filename, caption, description
-          FROM project_context_attachments
-          WHERE context_entry_id = pce.id
-          ORDER BY created_at ASC
-          LIMIT 1
-        ) pca ON TRUE
-        WHERE pcc.project_id = $1::uuid
-          AND pce.status = 'active'
-          AND pcc.embedding IS NOT NULL
+        WHERE pcc.project_id = $1::uuid AND pce.project_id = pcc.project_id AND pce.org_id = pcc.org_id
+          AND pce.status = 'active' AND pce.deleted_at IS NULL AND pcc.embedding IS NOT NULL
         ORDER BY pcc.embedding OPERATOR(extensions.<=>) $2::extensions.vector
         LIMIT $3
-      `,
-        projectId,
-        `[${queryEmbedding.join(",")}]`,
-        topK * 2
-      )
+      `, projectId, `[${queryEmbedding.join(",")}]`, topK * 2)
     : [];
-
-  const lexicalRows = await prisma.projectContextChunk.findMany({
-    where: {
-      projectId,
-      contextEntry: { status: "active" }
-    },
-    include: {
-      contextEntry: {
-        include: {
-          attachments: {
-            orderBy: { createdAt: "asc" },
-            take: 1
-          }
-        }
-      }
-    },
-    orderBy: { updatedAt: "desc" },
-    take: Math.max(topK * 4, 20)
-  });
-
-  const fromDense = dense.map((chunk) => {
-    const lex = lexicalScore(query, [chunk.lexical_text ?? "", chunk.contextual_text].join(" "));
-    const vecSim = vectorDistanceToSimilarity(chunk.vec_dist, 0.4);
-    return mapProjectContextCandidate({
-      id: chunk.id,
-      projectId,
-      contextEntryId: chunk.context_entry_id,
-      rawText: chunk.raw_text,
-      contextualText: chunk.contextual_text,
-      lexicalText: chunk.lexical_text,
-      type: chunk.type,
-      title: chunk.title,
-      participantsJson: chunk.participants_json,
-      tagsJson: chunk.tags_json,
-      sourceDate: chunk.source_date,
-      linkedMemberId: chunk.linked_member_id,
-      importance: chunk.importance,
-      attachment: chunk.attachment_id
-        ? {
-            attachmentId: chunk.attachment_id,
-            attachmentKind: chunk.attachment_kind,
-            mimeType: chunk.attachment_mime_type,
-            originalFilename: chunk.attachment_original_filename,
-            caption: chunk.attachment_caption,
-            description: chunk.attachment_description
-          }
-        : null,
-      lexicalScore: lex,
-      vectorScore: vecSim,
-      stage: "dense"
-    });
-  });
-
-  const fromLexical = lexicalRows.map((chunk) => {
+  const distances = new Map(dense.map(row => [row.id, row.vec_dist]));
+  const where = { projectId, contextEntry: { projectId, status: "active" as const, deletedAt: null } };
+  const include = { contextEntry: { include: contextIndexInclude } };
+  const [lexicalRows, denseRows] = await Promise.all([
+    prisma.projectContextChunk.findMany({ where, include, orderBy: { updatedAt: "desc" }, take: Math.max(topK * 4, 20) }),
+    dense.length ? prisma.projectContextChunk.findMany({
+      where: { ...where, id: { in: [...distances.keys()] } }, include
+    }) : []
+  ]);
+  const hydrate = (chunk: (typeof lexicalRows)[number], stage: "dense" | "lexical") => {
     const lex = lexicalScore(query, [chunk.lexicalText ?? "", chunk.contextualText].join(" "));
     return mapProjectContextCandidate({
       id: chunk.id,
       projectId,
       contextEntryId: chunk.contextEntryId,
+      sourceBodyHash: chunk.contextEntry.bodyHash,
       rawText: chunk.rawText,
       contextualText: chunk.contextualText,
       lexicalText: chunk.lexicalText,
@@ -926,10 +846,12 @@ async function retrieveProjectContext(
           }
         : null,
       lexicalScore: lex,
-      vectorScore: 0,
-      stage: "lexical"
+      vectorScore: stage === "dense" ? vectorDistanceToSimilarity(distances.get(chunk.id) ?? null, 0.4) : 0,
+      stage
     });
-  });
+  };
+  const fromLexical = lexicalRows.filter(currentContextChunk).map(chunk => hydrate(chunk, "lexical"));
+  const fromDense = denseRows.filter(currentContextChunk).map(chunk => hydrate(chunk, "dense"));
 
   return mergeCandidates([...fromDense, ...fromLexical])
     .filter((candidate) => candidate.finalScore > 0.2)
@@ -938,6 +860,7 @@ async function retrieveProjectContext(
 }
 
 function mapProjectContextCandidate(input: {
+  sourceBodyHash: string;
   id: string;
   projectId: string;
   contextEntryId: string;
@@ -975,6 +898,7 @@ function mapProjectContextCandidate(input: {
   return {
     id: input.id,
     sourceType: "project_context",
+    sourceBodyHash: input.sourceBodyHash,
     domain: "project_context",
     content: input.rawText,
     contextualContent: input.contextualText,
@@ -1165,32 +1089,26 @@ async function retrieveCodingRequirements(
 // ---------------------------------------------------------------------------
 // Communication message retrieval (embedding-based when chunks exist)
 // ---------------------------------------------------------------------------
+function currentMessageChunk(row: { body_hash: string; metadata_json: unknown }) {
+  return typeof row.body_hash === "string" && !!row.body_hash &&
+    (row.metadata_json as {sourceBodyHash?: unknown} | null)?.sourceBodyHash === row.body_hash;
+}
+
 async function retrieveMessages(
   prisma: PrismaClient,
-  embedProvider: EmbeddingProvider,
   projectId: string,
   queryEmbedding: number[],
   query: string,
   topK: number,
   commWeight: number
 ): Promise<RetrievalCandidate[]> {
-  const messages = await prisma.communicationMessage.findMany({
-    where: { projectId, bodyText: { not: "" }, isDeletedByProvider: false },
-    orderBy: { sentAt: "desc" },
-    take: Math.max(topK * 4, 20),
-    include: { thread: true, attachments: true },
-  });
-
-  if (messages.length === 0) {
-    return [];
-  }
-
-  await ensureCommunicationChunksIndexed(prisma, embedProvider, messages);
-
-  const chunks = await prisma.$queryRawUnsafe<
+  // The index worker is the sole writer. Read-only retrieval can run inside
+  // a repeatable-read research snapshot, which must never authorize indexing.
+  const chunks = !queryEmbedding.length ? [] : await prisma.$queryRawUnsafe<
     Array<{
       id: string;
       message_id: string;
+      body_hash: string;
       thread_id: string;
       content: string;
       contextual_content: string | null;
@@ -1206,6 +1124,7 @@ async function retrieveMessages(
     SELECT
       cmc.id,
       cmc.message_id,
+      cm.body_hash,
       cmc.thread_id,
       cmc.content,
       cmc.contextual_content,
@@ -1218,9 +1137,10 @@ async function retrieveMessages(
     FROM communication_message_chunks cmc
     JOIN communication_messages cm ON cm.id = cmc.message_id
     JOIN communication_threads ct ON ct.id = cmc.thread_id
+    JOIN communication_connectors cc ON cc.id = cmc.connector_id
     WHERE cmc.project_id = $1::uuid
       AND cmc.embedding IS NOT NULL
-      AND cm.is_deleted_by_provider = false
+      AND ${readableCommunicationSql}
     ORDER BY cmc.embedding OPERATOR(extensions.<=>) $2::extensions.vector
     LIMIT $3
   `,
@@ -1229,43 +1149,52 @@ async function retrieveMessages(
     topK * 3
   );
 
-  if (chunks.length > 0) {
-    return chunks.map((chunk) => {
-      const lexicalContent = [chunk.lexical_content, chunk.contextual_content ?? ""].join(" ");
-      const lex = lexicalScore(query, lexicalContent);
-      const vecSim = vectorDistanceToSimilarity(chunk.vec_dist, 0.4);
-      const label = communicationChunkLabel(chunk);
-      return {
-        id: chunk.message_id,
-        sourceType: "communication_message" as const,
-        domain: "communication_message_chunks" as const,
-        content: chunk.content,
-        contextualContent: chunk.contextual_content ?? undefined,
-        label,
-        containerId: chunk.thread_id,
-        messageId: chunk.message_id,
-        threadId: chunk.thread_id,
-        sourcePrecedence: "communication_evidence" as const,
-        evidenceRole: "communication_evidence" as const,
-        openTarget: {
-          targetType: "message",
-          targetRef: { messageId: chunk.message_id, threadId: chunk.thread_id, highlightChunkId: chunk.id },
-        },
-        citationRef: { type: "message", id: chunk.message_id, label },
-        vectorScore: vecSim,
-        lexicalScore: lex,
-        recencyScore: 0.5,
-        citationAvailabilityScore: 1,
-        retrievalStage: "dense" as const,
-        whySelected: `dense message retrieval; vector=${vecSim.toFixed(3)} lexical=${lex.toFixed(3)}`,
-        finalScore: weightedHybridScore({ vectorScore: vecSim, lexicalScore: lex }) * commWeight,
-        isClientSafe: false,
-        isInternalOnly: true,
-      };
-    });
-  }
+  const current = chunks.filter(currentMessageChunk);
+  const dense = current.map((chunk) => {
+    const lexicalContent = [chunk.lexical_content, chunk.contextual_content ?? ""].join(" ");
+    const lex = lexicalScore(query, lexicalContent);
+    const vecSim = vectorDistanceToSimilarity(chunk.vec_dist, 0.4);
+    const label = communicationChunkLabel(chunk);
+    return {
+      id: chunk.message_id,
+      sourceType: "communication_message" as const,
+      domain: "communication_message_chunks" as const,
+      content: chunk.content,
+      contextualContent: chunk.contextual_content ?? undefined,
+      label,
+      containerId: chunk.thread_id,
+      messageId: chunk.message_id,
+      sourceBodyHash: chunk.body_hash,
+      threadId: chunk.thread_id,
+      sourcePrecedence: "communication_evidence" as const,
+      evidenceRole: "communication_evidence" as const,
+      openTarget: {
+        targetType: "message",
+        targetRef: { messageId: chunk.message_id, threadId: chunk.thread_id, highlightChunkId: chunk.id },
+      },
+      citationRef: { type: "message", id: chunk.message_id, label },
+      vectorScore: vecSim,
+      lexicalScore: lex,
+      recencyScore: 0.5,
+      citationAvailabilityScore: 1,
+      retrievalStage: "dense" as const,
+      whySelected: `dense message retrieval; vector=${vecSim.toFixed(3)} lexical=${lex.toFixed(3)}`,
+      finalScore: weightedHybridScore({ vectorScore: vecSim, lexicalScore: lex }) * commWeight,
+      isClientSafe: false,
+      isInternalOnly: true,
+    };
+  });
 
-  return messages
+  // An unindexed, edited or pre-upgrade message remains searchable using
+  // only the current authorized source, without manufacturing an embedding.
+  const messages = (await prisma.communicationMessage.findMany({
+    where: { ...readableCommunicationWhere(projectId), bodyText: { not: "" } },
+    orderBy: [{sentAt: "desc"}, {id: "desc"}],
+    take: Math.max(topK * 4, 20),
+    include: { thread: true, connector: readableCommunicationSelect.connector }
+  })).filter(canReadCommunicationMessage);
+  const alreadyRanked = new Set(dense.map(row => row.id));
+  const fallback = messages.filter(msg => !alreadyRanked.has(msg.id))
     .map((msg) => {
       const lex = lexicalScore(query, msg.bodyText);
       return {
@@ -1276,6 +1205,7 @@ async function retrieveMessages(
         label: `${msg.senderLabel} (${msg.thread.subject ?? "thread"})`,
         containerId: msg.threadId,
         messageId: msg.id,
+        sourceBodyHash: msg.bodyHash,
         threadId: msg.threadId,
         sourcePrecedence: "communication_evidence" as const,
         evidenceRole: "communication_evidence" as const,
@@ -1295,6 +1225,7 @@ async function retrieveMessages(
       };
     })
     .filter((candidate) => candidate.finalScore > 0.05);
+  return [...dense, ...fallback];
 }
 
 function buildMessageLexicalWhere(patternCount: number): string {
@@ -1320,6 +1251,7 @@ async function retrieveMessageLexicalChunks(
     Array<{
       id: string;
       message_id: string;
+      body_hash: string;
       thread_id: string;
       content: string;
       contextual_content: string | null;
@@ -1334,6 +1266,7 @@ async function retrieveMessageLexicalChunks(
     SELECT
       cmc.id,
       cmc.message_id,
+      cm.body_hash,
       cmc.thread_id,
       cmc.content,
       cmc.contextual_content,
@@ -1345,8 +1278,9 @@ async function retrieveMessageLexicalChunks(
     FROM communication_message_chunks cmc
     JOIN communication_messages cm ON cm.id = cmc.message_id
     JOIN communication_threads ct ON ct.id = cmc.thread_id
+    JOIN communication_connectors cc ON cc.id = cmc.connector_id
     WHERE cmc.project_id = $1::uuid
-      AND cm.is_deleted_by_provider = false
+      AND ${readableCommunicationSql}
       AND (${lexicalWhere})
     ORDER BY cmc.created_at DESC
     LIMIT $${limitParam}
@@ -1356,7 +1290,7 @@ async function retrieveMessageLexicalChunks(
     topK * 3
   );
 
-  return chunks
+  return chunks.filter(currentMessageChunk)
     .map((chunk) => {
       const lexicalContent = [chunk.lexical_content, chunk.contextual_content ?? "", chunk.content, chunk.subject ?? ""].join(" ");
       const lex = lexicalScore(query, lexicalContent);
@@ -1370,6 +1304,7 @@ async function retrieveMessageLexicalChunks(
         label,
         containerId: chunk.thread_id,
         messageId: chunk.message_id,
+        sourceBodyHash: chunk.body_hash,
         threadId: chunk.thread_id,
         sourcePrecedence: "communication_evidence" as const,
         evidenceRole: "source_evidence" as const,
@@ -1409,202 +1344,6 @@ function communicationChunkLabel(chunk: {
   return timestampLabel
     ? `${meetingTitle} - ${speakerName} - ${timestampLabel}`
     : `${meetingTitle} - ${speakerName}`;
-}
-
-type FirefliesRetrievalSegment = {
-  text: string;
-  speakerName: string | null;
-  speakerEmail: string | null;
-  speakerId: string | null;
-  startMs: number;
-  endMs: number | null;
-  segmentIndex: number;
-  transcriptId: string;
-  meetingTitle: string;
-};
-
-function extractFirefliesRetrievalSegments(rawMetadata: unknown): FirefliesRetrievalSegment[] {
-  if (!rawMetadata || typeof rawMetadata !== "object") return [];
-  const fireflies = (rawMetadata as { fireflies?: unknown }).fireflies;
-  if (!fireflies || typeof fireflies !== "object") return [];
-  const segments = (fireflies as { segments?: unknown }).segments;
-  if (!Array.isArray(segments)) return [];
-  return segments
-    .map((segment): FirefliesRetrievalSegment | null => {
-      if (!segment || typeof segment !== "object") return null;
-      const item = segment as Record<string, unknown>;
-      if (typeof item.text !== "string" || item.text.trim().length === 0) return null;
-      return {
-        text: item.text,
-        speakerName: typeof item.speakerName === "string" ? item.speakerName : null,
-        speakerEmail: typeof item.speakerEmail === "string" ? item.speakerEmail : null,
-        speakerId: typeof item.speakerId === "string" ? item.speakerId : null,
-        startMs: typeof item.startMs === "number" ? item.startMs : 0,
-        endMs: typeof item.endMs === "number" ? item.endMs : null,
-        segmentIndex: typeof item.segmentIndex === "number" ? item.segmentIndex : 0,
-        transcriptId: typeof item.transcriptId === "string" ? item.transcriptId : "",
-        meetingTitle: typeof item.meetingTitle === "string" ? item.meetingTitle : "Fireflies meeting"
-      };
-    })
-    .filter((segment): segment is FirefliesRetrievalSegment => Boolean(segment));
-}
-
-function formatFirefliesRetrievalTimestampRange(startMs: number, endMs: number | null) {
-  return `${formatFirefliesRetrievalMs(startMs)}-${formatFirefliesRetrievalMs(endMs ?? startMs)}`;
-}
-
-function formatFirefliesRetrievalMs(ms: number) {
-  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  return [hours, minutes, seconds].map((part) => String(part).padStart(2, "0")).join(":");
-}
-
-async function ensureCommunicationChunksIndexed(
-  prisma: PrismaClient,
-  embedProvider: EmbeddingProvider,
-  messages: Array<{
-    id: string;
-    projectId: string;
-    connectorId: string;
-    provider: import("@prisma/client").CommunicationProvider;
-    threadId: string;
-    senderLabel: string;
-    senderEmail?: string | null;
-    sentAt: Date;
-    bodyText: string;
-    bodyHtml?: string | null;
-    rawMetadataJson?: unknown;
-    thread: { subject: string | null; participantsJson?: unknown };
-    attachments?: Array<{ filename: string | null }>;
-  }>
-) {
-  const existingChunks = await prisma.communicationMessageChunk.findMany({
-    where: {
-      messageId: {
-        in: messages.map((message) => message.id)
-      }
-    },
-    select: {
-      messageId: true
-    }
-  });
-
-  const indexedMessageIds = new Set(existingChunks.map((chunk: { messageId: string }) => chunk.messageId));
-
-  for (const message of messages) {
-    if (indexedMessageIds.has(message.id)) {
-      continue;
-    }
-
-    const normalizedBody = message.bodyText.trim();
-    if (!normalizedBody) {
-      continue;
-    }
-
-    const firefliesSegments = message.provider === "fireflies_ai" ? extractFirefliesRetrievalSegments(message.rawMetadataJson) : [];
-    const chunks =
-      firefliesSegments.length > 0
-        ? firefliesSegments.map((segment, index) => ({
-            chunkIndex: index,
-            content: segment.text,
-            tokenCount: Math.max(1, Math.ceil(segment.text.length / 4)),
-            metadata: {
-              ...segment,
-              timestampLabel: formatFirefliesRetrievalTimestampRange(segment.startMs, segment.endMs)
-            }
-          }))
-        : chunkText({
-            content: normalizedBody,
-            documentTitle: message.thread.subject ?? `Thread ${message.threadId}`,
-            kind: "communication_message",
-            headingPath: [message.senderLabel],
-            pageNumber: null,
-            chunkSize: 220,
-            overlapSize: 40
-          }).map((chunk) => ({ ...chunk, metadata: null }));
-
-    for (const chunk of chunks) {
-      try {
-        const attachmentNames = (message.attachments ?? [])
-          .map((attachment) => attachment.filename)
-          .filter((value): value is string => Boolean(value && value.trim().length > 0));
-        const contentSignature = stableBodyHash(
-          normalizedBody,
-          `${message.thread.subject ?? ""}|${attachmentNames.join(",")}`
-        );
-        const contextualContent =
-          message.provider === "fireflies_ai" && chunk.metadata
-            ? [
-                "Fireflies.ai meeting transcript segment",
-                `Meeting: ${chunk.metadata.meetingTitle}`,
-                `Speaker: ${chunk.metadata.speakerName ?? "Unknown speaker"}`,
-                `Timestamp: ${chunk.metadata.timestampLabel}`,
-                chunk.content
-              ].join("\n")
-            : buildMessageContextualRetrievalText({
-                bodyText: chunk.content,
-                provider: message.provider,
-                threadSubject: message.thread.subject,
-                senderLabel: message.senderLabel,
-                senderEmail: message.senderEmail,
-                sentAt: message.sentAt,
-                projectId: message.projectId,
-                messageId: message.id,
-                threadId: message.threadId,
-                attachmentNames
-              });
-        const created = await prisma.communicationMessageChunk.create({
-          data: {
-            messageId: message.id,
-            threadId: message.threadId,
-            projectId: message.projectId,
-            connectorId: message.connectorId,
-            provider: message.provider,
-            chunkIndex: chunk.chunkIndex,
-            content: chunk.content,
-            contextualContent,
-            lexicalContent: buildMessageLexicalRetrievalText({
-              subject: message.thread.subject,
-              senderLabel: message.senderLabel,
-              senderEmail: message.senderEmail,
-              bodyText: normalizedBody,
-              attachmentNames
-            }),
-            tokenCount: chunk.tokenCount,
-            metadataJson: chunk.metadata
-              ? { ...chunk.metadata, contentSignature }
-              : {
-                  senderLabel: message.senderLabel,
-                  subject: message.thread.subject,
-                  contentSignature
-                }
-          }
-        });
-
-        const embedding = await embedProvider.embedText(contextualContent);
-        const vectorLiteral = `[${embedding.join(",")}]`;
-        await prisma.$executeRawUnsafe(
-          "UPDATE communication_message_chunks SET embedding = CAST($1 AS extensions.vector) WHERE id = CAST($2 AS uuid)",
-          vectorLiteral,
-          created.id
-        );
-      } catch (error) {
-        if (
-          error instanceof AppError ||
-          !(
-            typeof error === "object" &&
-            error !== null &&
-            "code" in error &&
-            (error as { code?: string }).code === "P2002"
-          )
-        ) {
-          throw error;
-        }
-      }
-    }
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1719,16 +1458,16 @@ async function retrieveSectionLinkedAcceptedEvidence(
 ): Promise<RetrievalCandidate[]> {
   if (sectionIds.length === 0) return [];
 
-  const sectionLinks = await prisma.specChangeLink.findMany({
+  const sectionLinks = (await prisma.specChangeLink.findMany({
     where: {
       projectId,
       linkType: "document_section",
       linkRefId: { in: sectionIds },
-      proposal: { status: "accepted" },
+      proposal: { projectId, status: "accepted", acceptedBy: { not: null }, acceptedAt: { not: null } },
     },
     include: { proposal: true },
     take: 12,
-  });
+  })).filter(link => hasRecordedApproval(link.proposal) && proposalEvidenceText(link.proposal) !== null);
   if (sectionLinks.length === 0) return [];
 
   const proposalIds = Array.from(new Set(sectionLinks.map((link) => link.specChangeProposalId)));
@@ -1742,11 +1481,11 @@ async function retrieveSectionLinkedAcceptedEvidence(
   });
   const messageIds = Array.from(new Set(messageLinks.map((link) => link.linkRefId)));
   const messages = messageIds.length
-    ? await prisma.communicationMessage.findMany({
-        where: { projectId, id: { in: messageIds }, isDeletedByProvider: false },
-        include: { thread: true },
+    ? (await prisma.communicationMessage.findMany({
+        where: { ...readableCommunicationWhere(projectId), id: { in: messageIds } },
+        include: { thread: true, connector: readableCommunicationSelect.connector },
         take: 12,
-      })
+      })).filter(canReadCommunicationMessage)
     : [];
 
   const candidates: RetrievalCandidate[] = [];
@@ -1754,7 +1493,8 @@ async function retrieveSectionLinkedAcceptedEvidence(
   for (const link of sectionLinks) {
     if (seenProposalIds.has(link.proposal.id)) continue;
     seenProposalIds.add(link.proposal.id);
-    const content = `${link.proposal.title}: ${link.proposal.summary}`;
+    const content = proposalEvidenceText(link.proposal);
+    if (content === null) continue;
     const lex = lexicalScore(query, content);
     candidates.push({
       id: link.proposal.id,
@@ -1798,6 +1538,7 @@ async function retrieveSectionLinkedAcceptedEvidence(
       label: `${message.senderLabel} (${message.thread.subject ?? "thread"})`,
       containerId: message.threadId,
       messageId: message.id,
+      sourceBodyHash: message.bodyHash,
       threadId: message.threadId,
       sourcePrecedence: "communication_evidence",
       evidenceRole: "linked_evidence",
@@ -2086,8 +1827,8 @@ export async function hybridRetrieveDetailed(
     addTask(["decisions"], retrieveDecisions(prisma, input.projectId, input.query, input.acceptedTruthBoost));
   }
 
-  if (input.domains.includeDashboard && planAllows(input.plan, ["dashboard_snapshots"])) {
-    addTask(["dashboard_snapshots"], retrieveDashboard(prisma, input.projectId, orgId, input.pageContext));
+  if (input.actorUserId && !input.isClientContext && input.domains.includeDashboard && planAllows(input.plan, ["dashboard_snapshots"])) {
+    addTask(["dashboard_snapshots"], retrieveDashboard(prisma, input.projectId, orgId, input.actorUserId, input.pageContext));
   }
 
   if (
@@ -2134,7 +1875,6 @@ export async function hybridRetrieveDetailed(
       ["communication_messages", "communication_message_chunks", "communication_threads"],
       retrieveMessages(
         prisma,
-        _embedProvider,
         input.projectId,
         input.queryEmbedding,
         input.query,
@@ -2180,6 +1920,14 @@ export async function hybridRetrieveDetailed(
     }
   }
 
+  if (input.actorUserId) {
+    const visible = await authorizeLineage(prisma, input.projectId, input.actorUserId, candidates.map(candidateLineage));
+    const permitted = candidates.filter((_, i) => visible[i]);
+    candidates.splice(0, candidates.length, ...permitted);
+    brainCandidateCount = permitted.filter(c => c.sourceType === "product_brain").length;
+    graphCandidateCount = permitted.filter(c => c.sourceType === "brain_node").length;
+    linkedEvidenceCandidateCount = permitted.filter(c => c.evidenceRole === "linked_evidence").length;
+  }
   const mergedCandidates = mergeCandidates(candidates);
   const passingScore = mergedCandidates.filter((candidate) => candidate.finalScore >= input.minScore);
   const filtered = filterByPlanAndRole(passingScore, input.plan, input.isClientContext);

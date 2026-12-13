@@ -90,7 +90,7 @@ async function loadActiveProjectAuthorization(
       projectId: input.projectId,
       userId: input.userId,
       isActive: true,
-      project: { orgId: input.orgId },
+      project: { orgId: input.orgId, status: { not: "archived" } },
       user: { isActive: true }
     },
     select: {

@@ -10,8 +10,8 @@ import sensible from "@fastify/sensible";
 import { timingSafeEqual } from "node:crypto";
 import type { AppContext } from "../types/index.js";
 import { AppError } from "./errors.js";
-import { redactSensitiveUrlForLogging, registerStructuredErrorHandler } from "./error-handler.js";
-import { requestContextPlugin } from "./context.js";
+import { registerStructuredErrorHandler } from "./error-handler.js";
+import { requestContextPlugin, requestRouteLabel } from "./context.js";
 import { rateLimitErrorResponse, rateLimitKeyGenerator } from "./security.js";
 import { registerAuthRoutes } from "../modules/auth/routes.js";
 import {
@@ -130,7 +130,7 @@ export async function buildApp(context: AppContext) {
     context.logger.info(
       {
         method: request.method,
-        url: redactSensitiveUrlForLogging(request.url),
+        route: requestRouteLabel(request),
         statusCode: reply.statusCode,
         requestId: request.requestId,
         responseTimeMs: Math.round(reply.elapsedTime * 100) / 100
@@ -216,8 +216,6 @@ export async function buildApp(context: AppContext) {
 
   return app;
 }
-
-export { redactSensitiveUrlForLogging } from "./error-handler.js";
 
 function constantTimeStringEqual(actual: string, expected: string) {
   const actualBuffer = Buffer.from(actual);

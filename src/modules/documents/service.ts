@@ -1,25 +1,69 @@
+import { sourceRefreshSignature } from "./source-refresh-signature.js";
+import { withAiDispatch } from "../../lib/ai/dispatch.js";
 import { createHash, randomUUID } from "node:crypto";
+import { originalSource, readVerifiedOriginal, verifiedDelivery } from "../../lib/storage/verified-original.js";
 import { Prisma } from "@prisma/client";
-import type { DocumentVisibility, PrismaClient } from "@prisma/client";
+import { isDeepStrictEqual } from "node:util";
+import type { Document, DocumentVersion, DocumentVisibility, JobRun, PrismaClient, ProjectRole } from "@prisma/client";
+import { currentAuthenticatedRequest } from "../../lib/auth/request-context.js";
+import { lockUploadAuthority } from "./upload-authority.js";
+import { assertReadableVersion, filterLinked, readableVersions } from "./access.js";
+import { authorizeLineage, sealLineage, sealProjectLineage, unavailableEvidence, type Lineage, type LineageRef } from "../../lib/retrieval/lineage.js";
+import { lineageDigest } from "../../lib/retrieval/lineage-digest.js";
 import { AppError } from "../../app/errors.js";
 import type { AppEnv } from "../../config/env.js";
 import type { EmbeddingProvider } from "../../lib/ai/provider.js";
 import type { TranscriptionProvider } from "../../lib/ai/provider.js";
 import { isMvpBetaMode } from "../../lib/beta/policy.js";
-import { getAggregateCache, invalidateProjectAggregateCaches, setAggregateCache } from "../../lib/dashboard/aggregate-cache.js";
+import { invalidateProjectAggregateCaches } from "../../lib/dashboard/aggregate-cache.js";
 import { enqueueProjectDashboardRefreshByProjectId } from "../../lib/dashboard/refresh.js";
+import { isWorkerFacade, withCommittedWorkerRead } from "../../lib/jobs/committed-read.js";
+import { PostgresJobDispatcher } from "../../lib/jobs/postgres.js";
+import { transactionClient } from "../../lib/jobs/postgres-worker.js";
+import { checkBrainReceipt, issueBrainRefresh, issueSourceRefresh, refreshUnavailable, sourceRefreshRequest, stageBrainRefresh } from "../../lib/jobs/source-refresh.js";
+import { workerErrorCode } from "../../lib/jobs/worker-errors.js";
 import { jobKeys } from "../../lib/jobs/keys.js";
-import type { JobDispatcher } from "../../lib/jobs/types.js";
+import type { DocumentDelivery, JobDispatcher } from "../../lib/jobs/types.js";
 import { JobNames } from "../../lib/jobs/types.js";
 import { parseDocumentBuffer } from "../../lib/parsers/index.js";
-import { assertDocumentBufferSafe } from "../../lib/parsers/file-safety.js";
+import { assertDocumentBufferSafe, MAX_PDF_PAGES } from "../../lib/parsers/file-safety.js";
 import { parseTextDocument } from "../../lib/parsers/text.js";
 import type { TelemetryService } from "../../lib/observability/telemetry.js";
 import { chunkText } from "../../lib/retrieval/chunking.js";
+import { drainSparseChunkIndex } from "../../lib/retrieval/sparse/ingestion.js";
 import type { StorageDriver } from "../../lib/storage/types.js";
 import { toAnchorId } from "../../lib/utils/anchors.js";
 import { AuditService } from "../audit/service.js";
 import { ProjectService } from "../projects/service.js";
+
+type UploadRevision = { documentId: string; documentVersionId: string; status: string; parseRevision: number };
+const dispatchFailure = "Document processing could not be queued";
+
+// Drive identities are project-scoped. Notion resources also belong to their
+// connector. Two resources may have the same title and identical bytes.
+export async function connectorDocumentId(db: Prisma.TransactionClient,
+  binding: { id: string; documentId: string | null; documentVersionId: string | null } | null,
+  projectId: string, provider: "google_drive" | "notion", resourceId: string, connectorId?: string) {
+  // Preserve existing links only when the original document belongs to this
+  // source alone. Older title-based imports could share a version or history.
+  if (binding?.documentId && binding.documentVersionId) {
+    const onlyBinding = { some: { id: binding.id }, none: { id: { not: binding.id } } };
+    const prior = await db.document.findFirst({
+      where: {
+        id: binding.documentId, projectId, currentVersionId: binding.documentVersionId, archivedAt: null,
+        kind: "reference", visibility: "internal",
+        versions: { some: { id: binding.documentVersionId, sourceLabel: provider },
+          none: { OR: [{ sourceLabel: null }, { sourceLabel: { not: provider } }] } },
+        driveFiles: provider === "google_drive" ? onlyBinding : { none: {} },
+        notionResources: provider === "notion" ? onlyBinding : { none: {} }
+      },
+      select: { id: true }
+    });
+    if (prior) return prior.id;
+  }
+  const hex = createHash("sha256").update(JSON.stringify(["connector-document-v1", projectId, provider, connectorId, resourceId])).digest("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
 
 type UploadInput = {
   projectId: string;
@@ -28,6 +72,8 @@ type UploadInput = {
   title: string;
   visibility: "internal" | "shared_with_client";
   sourceLabel?: string;
+  /** Internal only. Never deserialize a client-supplied manifest. */
+  lineage?: Lineage;
   makePrimaryLiveDoc?: boolean;
   fileName: string;
   contentType: string;
@@ -35,6 +81,8 @@ type UploadInput = {
   operationId?: string;
   /** Internal connector identity only; never accepted by public upload routes. */
   sourceDocumentId?: string;
+  /** Trusted connector code. Bind the exact version before its parse job is visible. */
+  bindSource?: (tx: Prisma.TransactionClient, version: UploadRevision) => Promise<void>;
 };
 
 const documentUploadAllowedExtensions = new Set([".pdf", ".docx", ".txt", ".md", ".markdown", ".csv", ".xlsx"]);
@@ -51,12 +99,20 @@ const documentUploadAllowedMimes = new Set([...documentUploadMimeByExtension.val
 const audioUploadMimePattern = /^audio\//i;
 const audioUploadExtensionPattern = /\.(mp3|wav|m4a|aac|flac|ogg|webm)$/i;
 const binarySniffBytes = 4096;
-const DOCUMENT_LIST_CACHE_TTL_MS = 60_000;
 
 type JobPayload = {
   documentVersionId: string;
   parseRevision: number;
 };
+
+const documentStages = [
+  [JobNames.parseDocument, jobKeys.parseDocument],
+  [JobNames.chunkDocument, jobKeys.chunkDocument],
+  [JobNames.embedDocumentChunks, jobKeys.embedDocumentChunks]
+] as const;
+type DocumentStage = typeof documentStages[number];
+type ProcessingVersion = DocumentVersion & { document: Document };
+type EmbeddingInput = { id: string; chunkIndex: number; content: string; contextualContent: string | null };
 
 type PaginationInput = {
   page?: number;
@@ -283,6 +339,17 @@ type SectionOverlayBundle = {
   truthSummariesBySection: Record<string, string[]>;
 };
 
+// Do not forward raw parser failure messages, paths or imported JSON.
+function publicParseWarning(value: Prisma.JsonValue | undefined) {
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      value.code !== "document_pdf_pages_without_text" || !Array.isArray(value.pagesWithoutText) ||
+      !value.pagesWithoutText.length || value.pagesWithoutText.length > MAX_PDF_PAGES) return {};
+  const pages = value.pagesWithoutText.filter((page): page is number =>
+    typeof page === "number" && Number.isInteger(page) && page >= 1 && page <= MAX_PDF_PAGES);
+  if (pages.length !== value.pagesWithoutText.length) return {};
+  return { parseWarning: { code: value.code, pagesWithoutText: pages } };
+}
+
 function ensureNonEmptySections(
   sections: Array<{ title: string; headingPath: string[]; pageNumber: number | null; text: string; metadataJson?: Record<string, unknown> }>
 ) {
@@ -340,10 +407,10 @@ export class DocumentService {
   async getUploadOperation(projectId: string, actorUserId: string, operationId: string) {
     await this.projectService.ensureProjectMemberCanUploadContext(projectId, actorUserId);
     let version = await this.prisma.documentVersion.findFirst({
-      where: { id: operationId, projectId },
+      where: { id: operationId, projectId, uploadedBy: actorUserId, document: { projectId, archivedAt: null } },
       select: {
         id: true,
-        documentId: true,
+        documentId: true, sourceLabel: true, lineageJson: true,
         status: true,
         parseRevision: true
       }
@@ -367,12 +434,16 @@ export class DocumentService {
         : typeof payload?.versionId === "string" ? payload.versionId : null;
       if (versionId) {
         version = await this.prisma.documentVersion.findFirst({
-          where: { id: versionId, projectId },
-          select: { id: true, documentId: true, status: true, parseRevision: true }
+          where: { id: versionId, projectId, document: { projectId, archivedAt: null } },
+          select: { id: true, documentId: true, sourceLabel: true, lineageJson: true, status: true, parseRevision: true }
         });
       }
     }
     if (!version) return null;
+    await assertReadableVersion(this.prisma, projectId, actorUserId, version);
+    const identity = currentAuthenticatedRequest();
+    if (identity) await this.prisma.$transaction(tx =>
+      lockUploadAuthority(tx, this.env, projectId, identity.orgId, actorUserId));
     return {
       documentId: version.documentId,
       documentVersionId: version.id,
@@ -386,6 +457,12 @@ export class DocumentService {
     const validatedFile = validateDocumentUploadFile(input);
     await this.projectService.ensureProjectMemberCanUploadContext(input.projectId, input.actorUserId);
 
+    const managed = input.sourceLabel === "google_drive" || input.sourceLabel === "notion";
+    if (managed !== Boolean(input.bindSource) || (managed && !input.sourceDocumentId)) throw unavailableEvidence();
+    if ((input.sourceLabel === "generated_by_socrates") !== Boolean(input.lineage)) throw unavailableEvidence();
+    if (input.lineage && !input.lineage.refs.some(ref => ref.kind === "project" && ref.id === input.projectId && ref.hash)) {
+      throw unavailableEvidence();
+    }
     const checksumSha256 = createHash("sha256").update(input.buffer).digest("hex");
     const project = await this.prisma.project.findUniqueOrThrow({
       where: { id: input.projectId }
@@ -394,7 +471,7 @@ export class DocumentService {
     const existingOperation = input.operationId
       ? await this.prisma.documentVersion.findUnique({
           where: { id: input.operationId },
-          include: { document: { select: { id: true, projectId: true, kind: true, title: true, visibility: true } } }
+          include: { document: { select: { id: true, projectId: true, kind: true, title: true, visibility: true, currentVersionId: true, archivedAt: true } } }
         })
       : null;
     if (existingOperation) {
@@ -405,7 +482,11 @@ export class DocumentService {
       where: {
         projectId: input.projectId,
         kind: input.kind,
-        ...(input.sourceDocumentId ? { id: input.sourceDocumentId } : { title: input.title }),
+        ...(input.sourceDocumentId ? { id: input.sourceDocumentId } : {
+          title: input.title,
+          versions: { none: { sourceLabel: { in: ["google_drive", "notion"] } } },
+          driveFiles: { none: {} }, notionResources: { none: {} }
+        }),
         visibility: input.visibility,
         archivedAt: null
       },
@@ -423,32 +504,20 @@ export class DocumentService {
     });
 
     const duplicateVersion = existingDocument?.versions[0];
+    if (duplicateVersion && input.bindSource) {
+      return this.reconcileUploadOperation({ ...duplicateVersion, document: existingDocument }, input, project, checksumSha256, validatedFile.contentType);
+    }
     if (duplicateVersion && (!input.sourceDocumentId || duplicateVersion.id === existingDocument?.currentVersionId)) {
-      await this.auditService.record({
-        orgId: project.orgId,
-        projectId: input.projectId,
-        actorUserId: input.actorUserId,
-        eventType: "document_upload_deduplicated",
-        entityType: "document_version",
-        entityId: duplicateVersion.id,
-        payload: { documentId: existingDocument.id, checksumSha256, title: input.title, operationId: input.operationId }
-      });
-
-      await this.maybeSetPrimaryLiveDocSource({
-        project,
-        actorUserId: input.actorUserId,
-        documentId: existingDocument.id,
-        documentVersionId: duplicateVersion.id,
-        kind: input.kind,
-        sourceLabel: input.sourceLabel,
-        force: input.makePrimaryLiveDoc ?? false
-      });
-
+      await assertReadableVersion(this.prisma, input.projectId, input.actorUserId, duplicateVersion);
+      if (input.lineage && (duplicateVersion.lineageJson == null || lineageDigest(duplicateVersion.lineageJson) !== lineageDigest({ __lineage: input.lineage }))) {
+        throw unavailableEvidence();
+      }
+      const recovered = await this.recoverUpload(input, project, checksumSha256, { ...duplicateVersion, document: existingDocument });
       return {
         documentId: existingDocument.id,
         documentVersionId: duplicateVersion.id,
-        status: duplicateVersion.status,
-        parseRevision: duplicateVersion.parseRevision,
+        status: recovered.status,
+        parseRevision: recovered.parseRevision,
         deduplicated: true,
         operationId: input.operationId
       };
@@ -462,20 +531,38 @@ export class DocumentService {
     // separate object key, so a losing request can only clean up its own bytes.
     const storageAttemptId = randomUUID();
     const fileKey = buildDocumentStorageKey(input.projectId, storageAttemptId, checksumSha256, input.fileName);
-    await this.storage.putObject({
-      key: fileKey,
-      body: input.buffer,
-      contentType: validatedFile.contentType
-    });
+    try {
+      await this.storage.putObject({
+        key: fileKey,
+        body: input.buffer,
+        contentType: validatedFile.contentType
+      });
+    } catch (error) {
+      // A failed acknowledgement can follow a successful private write.
+      await this.discardStagedUpload(fileKey);
+      throw error;
+    }
 
-    let created: { documentId: string; documentVersionId: string; status: string; parseRevision: number };
+    let created: UploadRevision;
+    let commitPossible = false;
     try {
       created = await this.prisma.$transaction(async (tx) => {
-      if (existingDocument) {
+        const lineageJson = input.lineage ? { __lineage: await sealLineage(tx, input.projectId, input.actorUserId, input.lineage.refs) } : undefined;
+        if (lineageJson) await sealProjectLineage(tx, input.projectId, lineageJson.__lineage.refs);
+        const document = existingDocument ?? await tx.document.create({
+          data: {
+            ...(input.sourceDocumentId ? { id: input.sourceDocumentId } : {}),
+            projectId: input.projectId,
+            kind: input.kind,
+            title: input.title,
+            uploadedBy: input.actorUserId,
+            visibility: input.visibility
+          }
+        });
         const version = await tx.documentVersion.create({
           data: {
             id: documentVersionId,
-            documentId: existingDocument.id,
+            documentId: document.id,
             projectId: input.projectId,
             fileKey,
             checksumSha256,
@@ -483,66 +570,25 @@ export class DocumentService {
             fileSize: BigInt(input.buffer.length),
             status: "pending",
             sourceLabel: input.sourceLabel,
+            lineageJson,
             uploadedBy: input.actorUserId,
             parseRevision: 1
           }
         });
-
         await tx.document.update({
-          where: { id: existingDocument.id },
-          data: {
-            currentVersionId: version.id
-          }
+          where: { id: document.id, projectId: input.projectId, archivedAt: null,
+            ...(input.bindSource ? { currentVersionId: document.currentVersionId } : {}) },
+          data: { currentVersionId: version.id, ...(input.bindSource ? { title: input.title } : {}) }
         });
-
-        return {
-          documentId: existingDocument.id,
-          documentVersionId: version.id,
-          status: version.status,
-          parseRevision: version.parseRevision
-        };
-      }
-
-      const document = await tx.document.create({
-        data: {
-          ...(input.sourceDocumentId ? { id: input.sourceDocumentId } : {}),
-          projectId: input.projectId,
-          kind: input.kind,
-          title: input.title,
-          uploadedBy: input.actorUserId,
-          visibility: input.visibility
+        const revision = { documentId: document.id, documentVersionId: version.id, status: version.status, parseRevision: version.parseRevision };
+        if (input.bindSource) {
+          await input.bindSource(tx, revision);
+          await assertReadableVersion(tx, input.projectId, input.actorUserId, version);
         }
-      });
-
-      const version = await tx.documentVersion.create({
-        data: {
-          id: documentVersionId,
-          documentId: document.id,
-          projectId: input.projectId,
-          fileKey,
-          checksumSha256,
-          mimeType: validatedFile.contentType,
-          fileSize: BigInt(input.buffer.length),
-          status: "pending",
-          sourceLabel: input.sourceLabel,
-          uploadedBy: input.actorUserId,
-          parseRevision: 1
-        }
-      });
-
-      await tx.document.update({
-        where: { id: document.id },
-        data: {
-          currentVersionId: version.id
-        }
-      });
-
-      return {
-        documentId: document.id,
-        documentVersionId: version.id,
-        status: version.status,
-        parseRevision: version.parseRevision
-      };
+        await this.stageDocumentJob(tx, revision);
+        await this.publishUpload(tx, input, project, revision);
+        commitPossible = true;
+        return revision;
       });
     } catch (error) {
       if (input.operationId && isUniqueConstraintError(error)) {
@@ -550,60 +596,50 @@ export class DocumentService {
         try {
           claimed = await this.prisma.documentVersion.findUnique({
             where: { id: input.operationId },
-            include: { document: { select: { id: true, projectId: true, kind: true, title: true, visibility: true } } }
+            include: { document: { select: { id: true, projectId: true, kind: true, title: true, visibility: true, currentVersionId: true, archivedAt: true } } }
           });
         } finally {
-          await this.storage.deleteObject(fileKey).catch(() => undefined);
+          await this.discardStagedUpload(fileKey);
         }
         if (claimed) return this.reconcileUploadOperation(claimed, input, project, checksumSha256, validatedFile.contentType);
         throw new AppError(409, "Upload operation conflicts with a different or incomplete upload", "document_upload_operation_conflict");
       }
-      await this.storage.deleteObject(fileKey).catch(() => undefined);
+      // A failed callback cannot have committed this attempt. In particular,
+      // a revoked request need not be able to query the document again.
+      if (!commitPossible) {
+        await this.discardStagedUpload(fileKey);
+        throw error;
+      }
+      // A separate read can see no row while COMMIT is still in flight.
+      // Only a committed winner with a different key rules this attempt out.
+      // Retain unresolved attempts for reconciliation after writes have stopped.
+      const claimed = await this.prisma.documentVersion.findUnique({
+        where: { id: documentVersionId }, select: { fileKey: true }
+      }).catch(() => undefined);
+      if (claimed?.fileKey && claimed.fileKey !== fileKey) {
+        await this.discardStagedUpload(fileKey);
+      }
       throw error;
     }
 
-    const parseKey = jobKeys.parseDocument(created.documentVersionId, created.parseRevision);
-    const payload = {
-      documentVersionId: created.documentVersionId,
-      parseRevision: created.parseRevision
-    };
-
-    await this.recordQueuedJob(JobNames.parseDocument, parseKey, payload);
-    try {
-      await this.jobs.enqueue(JobNames.parseDocument, payload, parseKey);
-    } catch (error) {
-      await this.prisma.documentVersion.updateMany({ where: { id: created.documentVersionId, status: "pending" }, data: { status: "failed" } });
-      await this.failJob(JobNames.parseDocument, parseKey, new Error("Document processing could not be queued"));
-      throw new AppError(503, "Your file was stored, but processing could not start. Reload Memory, remove the failed file, then upload it again.", "document_dispatch_failed");
-    }
-
-    await this.auditService.record({
-      orgId: project.orgId,
-      projectId: input.projectId,
-      actorUserId: input.actorUserId,
-      eventType: "document_uploaded",
-      entityType: "document",
-      entityId: created.documentId,
-      payload: {
-        versionId: created.documentVersionId,
-        title: input.title,
-        parseRevision: created.parseRevision,
-        operationId: input.operationId
-      }
-    });
+    await this.dispatchDocumentJob(created);
 
     await this.enqueueDashboardRefresh(input.projectId, "document_uploaded");
-    await this.maybeSetPrimaryLiveDocSource({
-      project,
-      actorUserId: input.actorUserId,
-      documentId: created.documentId,
-      documentVersionId: created.documentVersionId,
-      kind: input.kind,
-      sourceLabel: input.sourceLabel,
-      force: input.makePrimaryLiveDoc ?? false
-    });
-
     return { ...created, operationId: input.operationId };
+  }
+
+  private async discardStagedUpload(key: string) {
+    // The random attempt key is private to this request. Deleting it is
+    // idempotent even if the first acknowledgement was lost.
+    try {
+      await this.storage.deleteObject(key);
+    } catch {
+      try {
+        await this.storage.deleteObject(key);
+      } catch {
+        throw new AppError(503, "Could not confirm staged file cleanup", "document_upload_cleanup_failed");
+      }
+    }
   }
 
   private async reconcileUploadOperation(
@@ -628,35 +664,272 @@ export class DocumentService {
       throw new AppError(409, "Upload operation conflicts with a different upload", "document_upload_operation_conflict");
     }
 
-    await this.auditService.record({
-      orgId: project.orgId,
-      projectId: input.projectId,
-      actorUserId: input.actorUserId,
-      eventType: "document_upload_deduplicated",
-      entityType: "document_version",
-      entityId: version.id,
-      payload: { documentId: version.documentId, checksumSha256, title: input.title, operationId: input.operationId }
-    });
-    await this.maybeSetPrimaryLiveDocSource({
-      project,
-      actorUserId: input.actorUserId,
-      documentId: version.documentId,
-      documentVersionId: version.id,
-      kind: input.kind,
-      sourceLabel: input.sourceLabel,
-      force: input.makePrimaryLiveDoc ?? false
-    });
+    if (version.document.archivedAt || (input.lineage && (version.lineageJson == null ||
+        lineageDigest(version.lineageJson) !== lineageDigest({ __lineage: input.lineage })))) throw unavailableEvidence();
+    if (!input.bindSource) await assertReadableVersion(this.prisma, input.projectId, input.actorUserId, version);
+    const recovered = await this.recoverUpload(input, project, checksumSha256, version);
     return {
       documentId: version.documentId,
       documentVersionId: version.id,
-      status: version.status,
-      parseRevision: version.parseRevision,
+      status: recovered.status,
+      parseRevision: recovered.parseRevision,
       deduplicated: true,
       operationId: input.operationId
     };
   }
 
-  private async maybeSetPrimaryLiveDocSource(input: {
+  // The durable job and its ledger share the version and source transaction.
+  // Hosted dispatch is keyed and happens only after this transaction commits.
+  private async stageDocumentJob(tx: Prisma.TransactionClient, { documentVersionId, parseRevision }: JobPayload,
+    [name, makeKey]: DocumentStage = documentStages[0]) {
+    const payload = { documentVersionId, parseRevision };
+    const idempotencyKey = makeKey(documentVersionId, parseRevision);
+    const receipt = await tx.jobRun.upsert({
+      where: { idempotencyKey }, update: this.jobs.enqueueSourceRefresh ? { idempotencyKey } : {},
+      create: { idempotencyKey, jobType: name, status: "pending", payloadJson: payload }
+    });
+    if (this.jobs instanceof PostgresJobDispatcher) {
+      await new PostgresJobDispatcher(transactionClient(tx)).enqueue(name, payload, idempotencyKey);
+    }
+    return receipt;
+  }
+
+  private async sendDocumentJob(name: DocumentStage[0], payload: JobPayload, idempotencyKey: string, receiptId?: string) {
+    const enqueue = this.jobs.enqueueDocumentStage?.bind(this.jobs);
+    if (!enqueue) return this.jobs.enqueue(name, payload, idempotencyKey);
+    // Re-adding a retained failed BullMQ ID is a successful no-op. Only a
+    // fresh, authorised upload or a durable parent handoff may revive it,
+    // and only when no SQL handler has claimed this exact delivery.
+    await this.checkJobRevision(payload.documentVersionId, payload.parseRevision);
+    const row = await this.prisma.jobRun.findUnique({ where: { idempotencyKey } });
+    if (!row || row.jobType !== name || row.idempotencyKey !== idempotencyKey ||
+        (receiptId !== undefined && row.id !== receiptId)) throw unavailableEvidence();
+    if (row.status === "completed") {
+      if (name === JobNames.embedDocumentChunks) this.embeddingHandoff(row, payload);
+      else this.childReceiptId(row, payload);
+      return;
+    }
+    if (!isDeepStrictEqual(row.payloadJson, payload)) throw unavailableEvidence();
+    if (row.status === "running" && row.attemptCount > 0) return;
+    if (row.status !== "pending" || row.attemptCount !== 0) throw unavailableEvidence();
+    // Do not let an earlier pending read rearm a handler failure after a
+    // concurrent sender's worker has spent its attempts. PostgreSQL checks
+    // the predicate again after any row lock wait. Hold the reservation
+    // through the bounded broker operation. A claimant waits on the same row.
+    await this.prisma.$transaction(async tx => {
+      const reserve = async () => {
+        const [locked] = await tx.$queryRaw<Array<{ id: string }>>`
+          SELECT id FROM job_runs WHERE id = ${row.id}::uuid AND idempotency_key = ${idempotencyKey}
+            AND job_type = ${name} AND payload_json = ${JSON.stringify(payload)}::jsonb
+            AND status = 'pending' AND attempt_count = 0 AND started_at IS NULL
+            AND finished_at IS NULL AND last_error IS NULL FOR NO KEY UPDATE`;
+        if (!locked) throw unavailableEvidence();
+        const version = await tx.documentVersion.findUnique({
+          where: { id: payload.documentVersionId, parseRevision: payload.parseRevision,
+            document: { currentVersionId: payload.documentVersionId, archivedAt: null, project: { status: "active" } } },
+          include: { document: true }
+        });
+        if (!version || version.document.projectId !== version.projectId) throw unavailableEvidence();
+        await assertReadableVersion(tx, version.projectId, null, version);
+      };
+      await reserve();
+      // Reconfirm the transaction and current source after any Redis wait,
+      // immediately before adding a missing job or retrying a retained one.
+      await enqueue({ name, payload, idempotencyKey }, reserve);
+    }, { isolationLevel: "ReadCommitted", timeout: 60_000 });
+  }
+
+  private async dispatchDocumentJob({ documentVersionId, parseRevision }: JobPayload,
+    [name, makeKey]: DocumentStage = documentStages[0]) {
+    if (this.jobs instanceof PostgresJobDispatcher) return;
+    const idempotencyKey = makeKey(documentVersionId, parseRevision);
+    try {
+      await this.sendDocumentJob(name, { documentVersionId, parseRevision }, idempotencyKey);
+    } catch (error) {
+      if (error instanceof AppError &&
+          (error.code === "document_dispatch_failed" || error.code === "source_access_changed")) throw error;
+      // Do not overwrite a worker that already started after an ambiguous acknowledgement.
+      await this.prisma.$transaction(async tx => {
+        const failed = await tx.jobRun.updateMany({
+          where: { idempotencyKey, jobType: name, status: "pending", attemptCount: 0,
+            payloadJson: { equals: { documentVersionId, parseRevision } } },
+          data: { status: "failed", lastError: dispatchFailure, finishedAt: new Date() }
+        });
+        if (failed.count) await tx.documentVersion.updateMany({
+          where: { id: documentVersionId, parseRevision, status: { in: ["pending", "processing"] } }, data: { status: "failed" }
+        });
+      });
+      throw new AppError(503, "Your file was stored. Retry this upload to start processing.", "document_dispatch_failed");
+    }
+  }
+
+  // An upload replay may repair a dropped dispatch at any stage. Never
+  // restart running or completed work, or retry a handler failure as delivery.
+  private async pendingHostedStage(tx: Prisma.TransactionClient, revision: UploadRevision) {
+    const { documentVersionId, parseRevision } = revision;
+    const payload = { documentVersionId, parseRevision };
+    let nextReceipt: string | undefined;
+    for (const stage of documentStages) {
+      const [name, makeKey] = stage;
+      const idempotencyKey = makeKey(documentVersionId, parseRevision);
+      const ledger = await tx.jobRun.findUnique({ where: { idempotencyKey } });
+      if ((nextReceipt && nextReceipt !== ledger?.id) || (ledger && ledger.jobType !== name)) throw unavailableEvidence();
+      if (ledger?.status === "completed") {
+        nextReceipt = this.childReceiptId(ledger, payload);
+        continue;
+      }
+      if (ledger && !isDeepStrictEqual(ledger.payloadJson, payload)) throw unavailableEvidence();
+      const status = name === JobNames.parseDocument ? "pending" : "processing";
+      if (revision.status === status && (!ledger || (ledger.status === "pending" && ledger.attemptCount === 0))) return stage;
+      if (revision.status === status && ledger?.status === "failed" && ledger.attemptCount > 0 && ledger.finishedAt) {
+        // A withdrawn source cannot be rewritten during the final failed
+        // delivery. An authorized upload can reconcile its visible state
+        // once the source returns, without retrying or resetting the worker.
+        // Lock the version before its receipt, as publication does. A new
+        // owner or revision makes the entire upload transaction roll back.
+        const changed = await tx.documentVersion.updateMany({
+          where: { id: documentVersionId, documentId: revision.documentId, parseRevision, status,
+            document: { archivedAt: null, currentVersionId: documentVersionId } },
+          data: { status: "failed" }
+        });
+        if (changed.count !== 1) throw unavailableEvidence();
+        const [failed] = await tx.$queryRaw<Array<{ id: string }>>`
+          SELECT id FROM job_runs WHERE id = ${ledger.id}::uuid AND idempotency_key = ${idempotencyKey}
+            AND job_type = ${name} AND payload_json = ${JSON.stringify(payload)}::jsonb
+            AND status = 'failed' AND attempt_count = ${ledger.attemptCount} AND finished_at IS NOT NULL
+          FOR NO KEY UPDATE`;
+        if (!failed) throw unavailableEvidence();
+        revision.status = "failed";
+        return null;
+      }
+      if (revision.status !== "failed" || ledger?.status !== "failed" || ledger.attemptCount !== 0 ||
+          ledger.lastError !== dispatchFailure) return null;
+      await tx.jobRun.update({ where: { idempotencyKey, status: "failed", attemptCount: 0 },
+        data: { status: "pending", lastError: null, startedAt: null, finishedAt: null } });
+      await tx.documentVersion.update({ where: { id: documentVersionId, parseRevision, status: "failed" }, data: { status } });
+      revision.status = status;
+      return stage;
+    }
+    return null;
+  }
+
+  // Only a newly authorized connector import may resume an interrupted
+  // desktop stage. Never reset a deliberate cancellation or a finished stage.
+  private async retryDesktopStage(tx: Prisma.TransactionClient, documentVersionId: string, parseRevision: number) {
+    const payload = { documentVersionId, parseRevision };
+    for (const [name, key] of documentStages) {
+      const idempotencyKey = key(documentVersionId, parseRevision);
+      const job = await tx.desktopJob.findUnique({
+        where: { name_idempotencyKey: { name, idempotencyKey } }, include: { cancellation: true }
+      });
+      if (!job || job.cancellation || !isDeepStrictEqual(job.payload, payload)) return false;
+      if (job.status === "completed") continue;
+      if (job.status !== "failed") return false;
+      const ledger = await tx.jobRun.findUnique({ where: { idempotencyKey } });
+      if (!ledger || ledger.status !== "failed" || ledger.jobType !== name || !isDeepStrictEqual(ledger.payloadJson, payload)) return false;
+      if (!await new PostgresJobDispatcher(transactionClient(tx)).retryFailed(job.id)) return false;
+      await tx.jobRun.update({ where: { idempotencyKey, status: "failed" },
+        data: { status: "pending", lastError: null, startedAt: null, finishedAt: null } });
+      return true;
+    }
+    return false;
+  }
+
+  // An earlier process may have died between committing a hosted upload and
+  // publishing to the queue. Recover only the current, authorized revision.
+  private async recoverUpload(input: UploadInput, project: { id: string; orgId: string }, checksum: string, version: {
+    id: string; status: string; parseRevision: number; document: { id: string; currentVersionId: string | null }
+  }) {
+    const current = version.document.currentVersionId === version.id;
+    const result = await this.prisma.$transaction(async tx => {
+      if (input.bindSource) {
+        // A freshly downloaded file may revert to earlier bytes. The checksum
+        // constraint requires reusing that version, with a new parse revision.
+        if (!current && input.operationId === version.id) throw unavailableEvidence();
+        await tx.document.update({
+          where: { id: version.document.id, projectId: input.projectId, archivedAt: null,
+            currentVersionId: version.document.currentVersionId },
+          data: { title: input.title, currentVersionId: version.id }
+        });
+      }
+      const where = { id: version.id, projectId: input.projectId, documentId: version.document.id,
+        parseRevision: version.parseRevision, document: { archivedAt: null,
+          currentVersionId: input.bindSource ? version.id : version.document.currentVersionId } };
+      const saved = await tx.documentVersion.findUniqueOrThrow({ where });
+      const revision = { documentId: saved.documentId, documentVersionId: saved.id, status: saved.status, parseRevision: saved.parseRevision };
+      let dispatch: DocumentStage | null = null;
+      if (!current && !input.bindSource) {
+        // An ordinary duplicate of a historical version must never restart its jobs.
+        await assertReadableVersion(tx, input.projectId, input.actorUserId, saved);
+        await this.publishUpload(tx, input, project, revision, checksum);
+        return { revision, dispatch: null };
+      }
+      if (!current) {
+        await tx.documentVersion.update({ where, data: {
+          status: "pending", parseRevision: { increment: 1 }, parseConfidence: null, parseWarningJson: Prisma.DbNull, processedAt: null
+        } });
+        revision.status = "pending";
+        revision.parseRevision++;
+        dispatch = documentStages[0];
+      } else if (!(this.jobs instanceof PostgresJobDispatcher)) {
+        if (["pending", "processing", "failed"].includes(saved.status)) dispatch = await this.pendingHostedStage(tx, revision);
+      } else if (saved.status === "failed") {
+        if (input.bindSource && await this.retryDesktopStage(tx, saved.id, saved.parseRevision)) revision.status = "pending";
+      } else if (saved.status === "pending") {
+        const name = JobNames.parseDocument;
+        const idempotencyKey = jobKeys.parseDocument(saved.id, saved.parseRevision);
+        const payload = { documentVersionId: saved.id, parseRevision: saved.parseRevision };
+        const job = await tx.desktopJob.findUnique({ where: { name_idempotencyKey: { name, idempotencyKey } } });
+        if (job && !isDeepStrictEqual(job.payload, payload)) throw unavailableEvidence();
+        if (!job) {
+          const ledger = await tx.jobRun.findUnique({ where: { idempotencyKey } });
+          if (ledger && (ledger.jobType !== name || !isDeepStrictEqual(ledger.payloadJson, payload))) throw unavailableEvidence();
+          if (!ledger || (ledger.status === "pending" && ledger.attemptCount === 0)) dispatch = documentStages[0];
+        }
+      }
+      if (input.bindSource) await input.bindSource(tx, revision);
+      await assertReadableVersion(tx, input.projectId, input.actorUserId, saved);
+      if (dispatch) await this.stageDocumentJob(tx, revision, dispatch);
+      await this.publishUpload(tx, input, project, revision, checksum);
+      return { revision, dispatch };
+    });
+    if (result.dispatch) await this.dispatchDocumentJob(result.revision, result.dispatch);
+    return result.revision;
+  }
+
+  // Commit the version, retry state, audit and primary-source selection as
+  // one change. Only the hosted queue dispatch must run after commit.
+  private async publishUpload(tx: Prisma.TransactionClient, input: UploadInput,
+    project: { id: string; orgId: string }, revision: UploadRevision, duplicateChecksum?: string) {
+    const { documentId, documentVersionId, parseRevision } = revision;
+    await this.auditService.recordWithClient(tx, {
+      orgId: project.orgId,
+      projectId: input.projectId,
+      actorUserId: input.actorUserId,
+      eventType: duplicateChecksum ? "document_upload_deduplicated" : "document_uploaded",
+      entityType: duplicateChecksum ? "document_version" : "document",
+      entityId: duplicateChecksum ? documentVersionId : documentId,
+      payload: {
+        ...(duplicateChecksum ? { documentId, checksumSha256: duplicateChecksum } : { versionId: documentVersionId, parseRevision }),
+        title: input.title,
+        operationId: input.operationId
+      }
+    });
+    await this.maybeSetPrimaryLiveDocSource(tx, {
+      project,
+      actorUserId: input.actorUserId,
+      documentId,
+      documentVersionId,
+      kind: input.kind,
+      sourceLabel: input.sourceLabel,
+      force: input.makePrimaryLiveDoc ?? false
+    });
+    // Last awaited operation. Any authority lost during storage, a competing
+    // operation or source binding rolls back every staged effect.
+    await lockUploadAuthority(tx, this.env, input.projectId, project.orgId, input.actorUserId);
+  }
+
+  private async maybeSetPrimaryLiveDocSource(tx: Prisma.TransactionClient, input: {
     project: { id: string; orgId: string };
     actorUserId: string;
     documentId: string;
@@ -672,7 +945,7 @@ export class DocumentService {
       return null;
     }
 
-    const existing = await this.prisma.projectLiveDocSource.findUnique({
+    const existing = await tx.projectLiveDocSource.findUnique({
       where: { projectId: input.project.id }
     });
     if (existing && !input.force) {
@@ -680,7 +953,7 @@ export class DocumentService {
     }
 
     const sourceKind = `${input.sourceLabel === "generated_by_socrates" ? "generated" : "uploaded"}_${input.kind}` as const;
-    const source = await this.prisma.projectLiveDocSource.upsert({
+    const source = await tx.projectLiveDocSource.upsert({
       where: { projectId: input.project.id },
       create: {
         orgId: input.project.orgId,
@@ -698,7 +971,7 @@ export class DocumentService {
       }
     });
 
-    await this.auditService.record({
+    await this.auditService.recordWithClient(tx, {
       orgId: input.project.orgId,
       projectId: input.project.id,
       actorUserId: input.actorUserId,
@@ -717,47 +990,57 @@ export class DocumentService {
   }
 
   async listDocuments(projectId: string, actorUserId: string, opts: PaginationInput = {}) {
-    const member = await this.projectService.ensureProjectAccess(projectId, actorUserId);
+    return this.deliverMetadata(projectId, actorUserId, (db, role) =>
+      this.documentPage(db, projectId, actorUserId, role, opts));
+  }
+
+  // A late page can invalidate a previously counted document. Recompute the
+  // entire projection from one fresh snapshot after the first page scan and
+  // connector reads, then check the live session outside that snapshot.
+  private async deliverMetadata<T>(projectId: string, actorUserId: string,
+    project: (db: Prisma.TransactionClient, role: ProjectRole) => Promise<T>) {
+    const { projectRole } = await this.projectService.ensureProjectAccess(projectId, actorUserId);
+    const initial = await project(this.prisma, projectRole);
+    const fresh = await this.prisma.$transaction(tx => project(tx, projectRole), {
+      isolationLevel: "RepeatableRead", maxWait: 5000, timeout: 30_000
+    });
+    if (!isDeepStrictEqual(initial, fresh)) throw unavailableEvidence();
+    await this.recheckViewerActor(projectId, actorUserId, projectRole);
+    return fresh;
+  }
+
+  private async documentPage(db: Prisma.TransactionClient, projectId: string, actorUserId: string,
+    role: ProjectRole, opts: PaginationInput) {
     const pageSize = Math.min(opts.pageSize ?? 25, 200);
     const page = Math.max(opts.page ?? 1, 1);
-    const cacheKey = `${projectId}:${member.projectRole}:page=${page}:pageSize=${pageSize}`;
-    const cached = getAggregateCache<any>("documents-list", cacheKey, DOCUMENT_LIST_CACHE_TTL_MS);
-    if (cached) {
-      return cached;
-    }
-
+    // A role cache cannot establish that a provider, root, revision or
+    // generated source is still authorised. Page only after filtering, so
+    // counts and titles cannot disclose withheld documents.
     const skip = (page - 1) * pageSize;
-    const where = {
-      projectId,
-      archivedAt: null,
-      ...(this.clientDocumentFilter(member.projectRole) ?? {})
-    };
-
-    const [totalCount, documents] = await Promise.all([
-      this.prisma.document.count({ where }),
-      this.prisma.document.findMany({
-        where,
-        select: {
-          id: true,
-          projectId: true,
-          title: true,
-          kind: true,
-          visibility: true,
-          currentVersionId: true,
-          createdAt: true,
-          updatedAt: true
-        },
-        orderBy: {
-          createdAt: "desc"
-        },
-        skip,
-        take: pageSize
-      })
-    ]);
-
-    const currentVersions = await this.loadCurrentVersions(documents);
-    const driveSources = await this.loadDriveSourcesForDocuments(projectId, documents, currentVersions);
-    const notionSources = await this.loadNotionSourcesForDocuments(projectId, documents, currentVersions);
+    const where = { projectId, archivedAt: null, ...(this.clientDocumentFilter(role) ?? {}) };
+    const batch = (offset: number) => db.document.findMany({
+      where, select: { id: true, projectId: true, title: true, kind: true, visibility: true,
+        currentVersionId: true, createdAt: true, updatedAt: true },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }], skip: offset, take: 256
+    });
+    const documents: Awaited<ReturnType<typeof batch>> = [];
+    let totalCount = 0;
+    const currentVersions: Awaited<ReturnType<DocumentService["loadCurrentVersions"]>> = new Map();
+    for (let offset = 0; ; offset += 256) {
+      const rows = await batch(offset);
+      const versions = await this.loadCurrentVersions(db, rows, projectId, actorUserId);
+      for (const document of rows) {
+        const version = versions.get(document.currentVersionId ?? "");
+        if (!version || version.documentId !== document.id) continue;
+        totalCount++;
+        if (totalCount <= skip || documents.length === pageSize) continue;
+        documents.push(document);
+        currentVersions.set(version.id, version);
+      }
+      if (rows.length < 256) break;
+    }
+    const driveSources = await this.loadDriveSourcesForDocuments(db, projectId, documents, currentVersions);
+    const notionSources = await this.loadNotionSourcesForDocuments(db, projectId, documents, currentVersions);
 
     const payload = {
       items: documents.map((document) =>
@@ -776,34 +1059,37 @@ export class DocumentService {
         hasMore: skip + documents.length < totalCount
       }
     };
-    setAggregateCache("documents-list", cacheKey, payload);
     return payload;
   }
 
   async getDocument(projectId: string, documentId: string, actorUserId: string) {
-    const member = await this.projectService.ensureProjectAccess(projectId, actorUserId);
-    const document = await this.prisma.document.findFirstOrThrow({
+    return this.deliverMetadata(projectId, actorUserId, (db, role) =>
+      this.documentDetail(db, projectId, documentId, actorUserId, role));
+  }
+
+  private async documentDetail(db: Prisma.TransactionClient, projectId: string, documentId: string,
+    actorUserId: string, role: ProjectRole) {
+    const document = await db.document.findFirstOrThrow({
       where: {
         id: documentId,
         projectId,
         archivedAt: null,
-        ...(this.clientDocumentFilter(member.projectRole) ?? {})
+        ...(this.clientDocumentFilter(role) ?? {})
       }
     });
 
-    const versions = await this.prisma.documentVersion.findMany({
+    const versions = await readableVersions(db, projectId, actorUserId, await db.documentVersion.findMany({
       where: {
         documentId: document.id,
         projectId
       },
-      orderBy: {
-        createdAt: "desc"
-      }
-    });
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }]
+    }));
 
     const currentVersion = versions.find((version) => version.id === document.currentVersionId) ?? null;
-    const driveSource = await this.loadDriveSourceForDocument(projectId, document.id, currentVersion?.id ?? null);
-    const notionSource = await this.loadNotionSourceForDocument(projectId, document.id, currentVersion?.id ?? null);
+    if (!currentVersion) throw unavailableEvidence();
+    const driveSource = await this.loadDriveSourceForDocument(projectId, document.id, currentVersion.id, db);
+    const notionSource = await this.loadNotionSourceForDocument(projectId, document.id, currentVersion.id, db);
 
     return {
       id: document.id,
@@ -850,6 +1136,9 @@ export class DocumentService {
         entityId: document.id,
         payload: { title: document.title, archivedAt: archivedAt.toISOString(), projectRole: member.projectRole }
       });
+      // Lock the grant last, as for upload. Never hold it while waiting for
+      // the document row, and roll the audit back with the archive on loss.
+      await lockUploadAuthority(tx, this.env, projectId, document.project.orgId, actorUserId);
     });
     invalidateProjectAggregateCaches(projectId);
 
@@ -868,12 +1157,13 @@ export class DocumentService {
 
     const resolvedVersion = await this.resolveDocumentVersion(
       projectId,
+      actorUserId,
       document,
       opts.versionId,
       true
     );
     const preResolvedHighlight = opts.highlightCitationId
-      ? await this.resolveHighlightCandidate(projectId, document.id, opts.highlightCitationId, member.projectRole)
+      ? await this.resolveHighlightCandidate(projectId, document.id, opts.highlightCitationId, member.projectRole, actorUserId)
       : null;
 
     const explicitTarget = await this.resolveExplicitTarget(projectId, document.id, resolvedVersion.id, opts);
@@ -883,6 +1173,7 @@ export class DocumentService {
       resolvedVersion.id,
       opts.highlightCitationId,
       member.projectRole,
+      actorUserId,
       preResolvedHighlight
     );
     const effectiveTarget = explicitTarget ?? highlight;
@@ -890,6 +1181,7 @@ export class DocumentService {
     const pageSize = Math.min(opts.pageSize ?? 200, 200);
     const totalCount = await this.prisma.documentSection.count({
       where: {
+        projectId,
         documentVersionId: resolvedVersion.id,
         parseRevision: resolvedVersion.parseRevision
       }
@@ -902,6 +1194,7 @@ export class DocumentService {
 
     const sections = await this.prisma.documentSection.findMany({
       where: {
+        projectId,
         documentVersionId: resolvedVersion.id,
         parseRevision: resolvedVersion.parseRevision
       },
@@ -912,12 +1205,15 @@ export class DocumentService {
       take: pageSize
     });
 
+    const dependencies: LineageRef[] = [];
     const sectionPayloads = await this.buildSectionPayloads(
       projectId,
       document,
       resolvedVersion,
       sections,
-      member.projectRole
+      member.projectRole,
+      actorUserId,
+      dependencies
     );
 
     const driveSource = await this.loadDriveSourceForDocument(projectId, document.id, resolvedVersion.id);
@@ -976,22 +1272,32 @@ export class DocumentService {
       targetSource: effectiveTarget?.source ?? null,
       selectedAnchorId: payload.selected?.anchorId ?? null,
       highlightedCitationId: payload.highlight?.citationId ?? null
-    });
+    }, dependencies);
+    // A still-authorized binding may have replaced private owner or link metadata.
+    if (driveSource && !isDeepStrictEqual(driveSource,
+      await this.loadDriveSourceForDocument(projectId, document.id, resolvedVersion.id))) throw unavailableEvidence();
+    await this.recheckViewerDocument(projectId, actorUserId, member.projectRole, document, resolvedVersion, opts.versionId, highlight);
     this.observeViewerActionDuration(startedAt, "open_document", member.projectRole);
 
     return payload;
   }
 
-  async getOriginalFile(projectId: string, documentId: string, actorUserId: string) {
+  async getOriginalFile(projectId: string, documentId: string, actorUserId: string, signal?: AbortSignal) {
     const member = await this.projectService.ensureProjectAccess(projectId, actorUserId);
     const document = await this.ensureAccessibleDocument(projectId, documentId, member.projectRole);
     // Native originals were validated and stored before parsing. A failed
     // optional model call must not make the user's source bytes inaccessible.
-    const version = await this.resolveDocumentVersion(projectId, document, undefined, this.env?.RUNTIME_PROFILE !== 'desktop-local');
-    const stored = await this.storage.getObjectStream(version.fileKey);
+    const requireParsed = this.env?.RUNTIME_PROFILE !== "desktop-local";
+    const version = await this.resolveDocumentVersion(projectId, actorUserId, document, undefined, requireParsed);
+    const source = originalSource(version);
+    const verified = await verifiedDelivery(this.storage, source, () =>
+      this.recheckViewerDocument(projectId, actorUserId, member.projectRole, document, version,
+        undefined, null, requireParsed), signal);
     return {
-      stream: stored.stream,
-      size: stored.size ?? Number(version.fileSize),
+      ...verified,
+      versionId: version.id,
+      checksumSha256: source.checksumSha256,
+      grantBinding: createHash("sha256").update(JSON.stringify([projectId, actorUserId, member.id, member.projectRole, member.updatedAt])).digest("hex"),
       contentType: version.mimeType,
       fileName: `${document.title}${extensionForMimeType(version.mimeType)}`
     };
@@ -1007,15 +1313,17 @@ export class DocumentService {
     const startedAt = process.hrtime.bigint();
     const member = await this.projectService.ensureProjectAccess(projectId, actorUserId);
     const document = await this.ensureAccessibleDocument(projectId, documentId, member.projectRole);
-    const version = await this.resolveDocumentVersion(projectId, document, opts.versionId, true);
+    const version = await this.resolveDocumentVersion(projectId, actorUserId, document, opts.versionId, true);
     const section = await this.loadSectionByAnchor(projectId, version.id, version.parseRevision, anchorId);
-    const [sectionPayload] = await this.buildSectionPayloads(projectId, document, version, [section], member.projectRole);
+    const dependencies: LineageRef[] = [];
+    const [sectionPayload] = await this.buildSectionPayloads(projectId, document, version, [section], member.projectRole, actorUserId, dependencies);
     const highlight = await this.resolveHighlightForVersion(
       projectId,
       document.id,
       version.id,
       opts.highlightCitationId,
-      member.projectRole
+      member.projectRole,
+      actorUserId
     );
 
     const payload = {
@@ -1057,7 +1365,8 @@ export class DocumentService {
       projectRole: member.projectRole,
       anchorId: section.anchorId,
       highlightedCitationId: payload.highlight?.citationId ?? null
-    });
+    }, dependencies);
+    await this.recheckViewerDocument(projectId, actorUserId, member.projectRole, document, version, opts.versionId, highlight);
     this.observeViewerActionDuration(startedAt, "open_anchor", member.projectRole);
 
     return payload;
@@ -1072,11 +1381,12 @@ export class DocumentService {
     const startedAt = process.hrtime.bigint();
     const member = await this.projectService.ensureProjectAccess(projectId, actorUserId);
     const document = await this.ensureAccessibleDocument(projectId, documentId, member.projectRole);
-    const version = await this.resolveDocumentVersion(projectId, document, opts.versionId, true);
+    const version = await this.resolveDocumentVersion(projectId, actorUserId, document, opts.versionId, true);
     const limit = Math.min(opts.limit ?? 20, 50);
 
     const sections = await this.prisma.documentSection.findMany({
       where: {
+        projectId,
         documentVersionId: version.id,
         parseRevision: version.parseRevision,
         normalizedText: {
@@ -1119,10 +1429,10 @@ export class DocumentService {
       documentId: document.id,
       versionId: version.id,
       projectRole: member.projectRole,
-      query: opts.q,
       limit,
       resultCount: items.length
     });
+    await this.recheckViewerDocument(projectId, actorUserId, member.projectRole, document, version, opts.versionId, null);
     this.observeViewerActionDuration(startedAt, "search_document", member.projectRole);
 
     return payload;
@@ -1138,11 +1448,13 @@ export class DocumentService {
     const startedAt = process.hrtime.bigint();
     const member = await this.projectService.ensureProjectAccess(projectId, actorUserId);
     const document = await this.ensureAccessibleDocument(projectId, documentId, member.projectRole);
-    const version = await this.resolveDocumentVersion(projectId, document, opts.versionId, true);
+    const version = await this.resolveDocumentVersion(projectId, actorUserId, document, opts.versionId, true);
     const section = await this.loadSectionByAnchor(projectId, version.id, version.parseRevision, anchorId);
-    const [selectedSection] = await this.buildSectionPayloads(projectId, document, version, [section], member.projectRole);
+    const dependencies: LineageRef[] = [];
+    const [selectedSection] = await this.buildSectionPayloads(projectId, document, version, [section], member.projectRole, actorUserId, dependencies);
     const supportingSectionsRaw = await this.prisma.documentSection.findMany({
       where: {
+        projectId,
         documentVersionId: version.id,
         parseRevision: version.parseRevision,
         orderIndex: {
@@ -1162,10 +1474,13 @@ export class DocumentService {
       document,
       version,
       supportingSectionsRaw,
-      member.projectRole
+      member.projectRole,
+      actorUserId,
+      dependencies
     );
     const chunks = await this.prisma.documentChunk.findMany({
       where: {
+        projectId,
         documentVersionId: version.id,
         parseRevision: version.parseRevision,
         sectionId: section.id
@@ -1197,10 +1512,11 @@ export class DocumentService {
         })
       : [];
 
-    const visibleBrainLinks =
-      member.projectRole === "client" ? await this.filterClientSafeBrainLinks(projectId, brainLinks) : brainLinks;
+    const visibleBrainLinks = await filterLinked(this.prisma, projectId, actorUserId,
+      member.projectRole === "client" ? await this.filterClientSafeBrainLinks(projectId, brainLinks) : brainLinks,
+      link => [{ kind: "brain_node", id: link.brainNodeId }]);
     const nodeIds = visibleBrainLinks.map((link) => link.brainNodeId);
-    const edges =
+    const rawEdges =
       nodeIds.length > 0 && currentGraph
         ? await this.prisma.brainEdge.findMany({
             where: {
@@ -1211,7 +1527,12 @@ export class DocumentService {
           })
         : [];
 
-    const acceptedLinks = await this.prisma.specChangeLink.findMany({
+    const edges = await filterLinked(this.prisma, projectId, actorUserId, rawEdges,
+      edge => [edge.fromNodeId, edge.toNodeId].map(id => ({ kind: "brain_node", id })));
+    for (const id of [...nodeIds, ...edges.flatMap(edge => [edge.fromNodeId, edge.toNodeId])]) {
+      dependencies.push({ kind: "brain_node", id });
+    }
+    const rawLinks = await this.prisma.specChangeLink.findMany({
       where: {
         projectId,
         linkType: "document_section",
@@ -1229,6 +1550,7 @@ export class DocumentService {
       }
     });
 
+    const acceptedLinks = await this.visibleChanges(projectId, actorUserId, rawLinks, dependencies);
     const proposalIds = acceptedLinks.map((link) => link.specChangeProposalId);
     const relatedLinks = proposalIds.length
       ? await this.prisma.specChangeLink.findMany({
@@ -1344,7 +1666,8 @@ export class DocumentService {
       supportingSectionCount: supportingSections.length,
       linkedChangeCount: linkedChanges.length,
       linkedMessageCount: payload.linkedMessageRefs.length
-    });
+    }, dependencies);
+    await this.recheckViewerDocument(projectId, actorUserId, member.projectRole, document, version, opts.versionId, null);
     this.observeViewerActionDuration(startedAt, "open_provenance", member.projectRole);
 
     return payload;
@@ -1367,7 +1690,10 @@ export class DocumentService {
       }
     });
 
-    const proposalLinks = await this.prisma.specChangeLink.findMany({
+    const messagePins = await sealLineage(this.prisma, projectId, actorUserId, [
+      { kind: "message", id: message.id, hash: message.bodyHash }, { kind: "thread", id: message.threadId }
+    ]);
+    const rawProposals = await this.prisma.specChangeLink.findMany({
       where: {
         projectId,
         OR: [
@@ -1384,6 +1710,8 @@ export class DocumentService {
       }
     });
 
+    const dependencies: LineageRef[] = [];
+    const proposalLinks = await this.visibleChanges(projectId, actorUserId, rawProposals, dependencies);
     const proposalIds = uniqueStrings(proposalLinks.map((link) => link.specChangeProposalId));
     const sectionLinks = proposalIds.length
       ? await this.prisma.specChangeLink.findMany({
@@ -1416,7 +1744,11 @@ export class DocumentService {
           }
         })
       : [];
-    const sectionsById = new Map(sections.map((section) => [section.id, section]));
+    const linkedSections = await filterLinked(this.prisma, projectId, actorUserId, sections,
+      row => [{ kind: "document_section", id: row.id }]);
+    for (const row of linkedSections) dependencies.push({ kind: "document_section", id: row.id,
+      hash: row.documentVersionId, revision: row.parseRevision });
+    const sectionsById = new Map(linkedSections.map((section) => [section.id, section]));
 
     const linkedDocuments = sectionLinks
       .map((link) => {
@@ -1505,7 +1837,9 @@ export class DocumentService {
       projectRole: member.projectRole,
       linkedDocumentCount: linkedDocuments.length,
       linkedChangeCount: uniqueProposalLinks.length
-    });
+    }, dependencies);
+    if (!(await authorizeLineage(this.prisma, projectId, actorUserId, [messagePins.refs]))[0]) throw unavailableEvidence();
+    await this.recheckViewerActor(projectId, actorUserId, member.projectRole);
     this.observeViewerActionDuration(startedAt, "open_message_evidence", member.projectRole);
 
     return payload;
@@ -1516,7 +1850,7 @@ export class DocumentService {
     const document = await this.prisma.document.findFirstOrThrow({
       where: {
         id: documentId,
-        projectId
+        projectId, archivedAt: null
       },
       include: {
         project: true
@@ -1529,42 +1863,36 @@ export class DocumentService {
 
     const version = await this.prisma.documentVersion.findUniqueOrThrow({
       where: {
-        id: document.currentVersionId
+        id: document.currentVersionId, documentId, projectId
       }
     });
 
+    await assertReadableVersion(this.prisma, projectId, actorUserId, version);
     const nextParseRevision = version.parseRevision + 1;
-    await this.prisma.documentVersion.update({
-      where: { id: version.id },
-      data: {
-        status: "pending",
-        parseRevision: nextParseRevision,
-        parseConfidence: null,
-        parseWarningJson: Prisma.DbNull,
-        processedAt: null
-      }
+    const revision = { documentId, documentVersionId: version.id, parseRevision: nextParseRevision, status: "pending" };
+    await this.prisma.$transaction(async tx => {
+      await tx.documentVersion.update({
+        where: { id: version.id, projectId, documentId, parseRevision: version.parseRevision,
+          document: { archivedAt: null, currentVersionId: version.id } },
+        data: {
+          status: "pending", parseRevision: nextParseRevision, parseConfidence: null,
+          parseWarningJson: Prisma.DbNull, processedAt: null
+        }
+      });
+      await assertReadableVersion(tx, projectId, actorUserId, version);
+      await this.stageDocumentJob(tx, revision);
+      await this.auditService.recordWithClient(tx, {
+        orgId: document.project.orgId,
+        projectId,
+        actorUserId,
+        eventType: "document_reprocessed",
+        entityType: "document_version",
+        entityId: version.id,
+        payload: { parseRevision: nextParseRevision }
+      });
+      await lockUploadAuthority(tx, this.env, projectId, document.project.orgId, actorUserId);
     });
-
-    const payload = {
-      documentVersionId: version.id,
-      parseRevision: nextParseRevision
-    };
-    const parseKey = jobKeys.parseDocument(version.id, nextParseRevision);
-
-    await this.recordQueuedJob(JobNames.parseDocument, parseKey, payload);
-    await this.jobs.enqueue(JobNames.parseDocument, payload, parseKey);
-
-    await this.auditService.record({
-      orgId: document.project.orgId,
-      projectId,
-      actorUserId,
-      eventType: "document_reprocessed",
-      entityType: "document_version",
-      entityId: version.id,
-      payload: {
-        parseRevision: nextParseRevision
-      }
-    });
+    await this.dispatchDocumentJob(revision);
 
     await this.enqueueDashboardRefresh(projectId, "document_reprocessed");
 
@@ -1575,7 +1903,7 @@ export class DocumentService {
     };
   }
 
-  async processDocumentVersion(documentVersionId: string, parseRevision?: number) {
+  async processDocumentVersion(documentVersionId: string, parseRevision?: number, delivery?: DocumentDelivery) {
     const version = await this.prisma.documentVersion.findUniqueOrThrow({
       where: { id: documentVersionId },
       include: {
@@ -1587,85 +1915,102 @@ export class DocumentService {
     const parseKey = jobKeys.parseDocument(documentVersionId, targetParseRevision);
 
     if (version.parseRevision !== targetParseRevision) {
+      if (this.jobs.enqueueSourceRefresh) throw unavailableEvidence();
       await this.finishJob(JobNames.parseDocument, parseKey);
       return { skipped: true, reason: "stale_parse_revision" as const };
     }
 
-    await this.startJob(JobNames.parseDocument, parseKey, {
-      documentVersionId,
-      parseRevision: targetParseRevision
-    });
-    await this.prisma.documentVersion.update({
-      where: { id: documentVersionId },
-      data: { status: "processing" }
-    });
+    if (version.document.archivedAt || version.document.projectId !== version.projectId ||
+        version.document.currentVersionId !== documentVersionId) throw unavailableEvidence();
+    await assertReadableVersion(this.prisma, version.projectId, null, version);
+    const payload = { documentVersionId, parseRevision: targetParseRevision };
+    const claim = this.jobs.enqueueSourceRefresh ? await this.claimDocumentJob(JobNames.parseDocument, parseKey, payload, delivery) : null;
+    if (claim?.status === "completed") {
+      await this.deliverDocumentChild(payload, claim, documentStages[1]);
+      return { skipped: false };
+    }
+    if (!claim) {
+      await this.startJob(JobNames.parseDocument, parseKey, payload);
+      await this.prisma.documentVersion.update({
+        where: { id: documentVersionId, parseRevision: targetParseRevision,
+          document: { currentVersionId: documentVersionId, archivedAt: null } },
+        data: { status: "processing" }
+      });
+    }
 
+    const checkDispatch = () => this.checkJobRevision(documentVersionId, targetParseRevision, claim, version);
     try {
-      const buffer = await this.storage.getObject(version.fileKey);
-      const parsed = await this.parseVersionContent(version.mimeType, buffer, version.document.title);
+      await checkDispatch();
+      // A valid storage key and current metadata do not authenticate the
+      // bytes returned by storage. Check the entire file before a parser
+      // (including audio transcription) can consume or disclose any of it.
+      const buffer = await readVerifiedOriginal(this.storage, originalSource(version), checkDispatch);
+      const parsed = await withAiDispatch(checkDispatch, () =>
+        this.parseVersionContent(version.mimeType, buffer, version.document.title));
+      await checkDispatch();
       const sections = ensureNonEmptySections(parsed.sections);
 
       if (sections.length === 0) {
         throw new AppError(422, "Parser returned no usable sections", "empty_parse_result");
       }
 
-      await this.prisma.documentChunk.deleteMany({
-        where: {
-          documentVersionId,
-          parseRevision: targetParseRevision
-        }
-      });
-      await this.prisma.documentSection.deleteMany({
-        where: {
-          documentVersionId,
-          parseRevision: targetParseRevision
-        }
-      });
-
-      for (const [index, section] of sections.entries()) {
-        await this.prisma.documentSection.create({
-          data: {
+      await this.publishDocumentStage(version, payload, claim, documentStages[0], documentStages[1], async db => {
+        await db.documentChunk.deleteMany({
+          where: {
             documentVersionId,
-            projectId: version.projectId,
-            parseRevision: targetParseRevision,
-            sectionKey: `${targetParseRevision}-${index + 1}`,
-            headingPath: section.headingPath,
-            pageNumber: section.pageNumber,
-            pageStart: section.pageNumber,
-            pageEnd: section.pageNumber,
-            anchorId: toAnchorId(section.title, index),
-            anchorText: section.title,
-            normalizedText: section.text,
-            orderIndex: index,
-            metadataJson: { title: section.title, ...(section.metadataJson ?? {}) }
+            parseRevision: targetParseRevision
           }
         });
-      }
+        await db.documentSection.deleteMany({
+          where: {
+            documentVersionId,
+            parseRevision: targetParseRevision
+          }
+        });
 
-      await this.prisma.documentVersion.updateMany({
-        where: {
-          id: documentVersionId,
-          parseRevision: targetParseRevision
-        },
-        data: {
-          status: "processing",
-          parseConfidence: "0.900",
-          parseWarningJson: Prisma.DbNull,
-          processedAt: new Date()
+        for (const [index, section] of sections.entries()) {
+          await db.documentSection.create({
+            data: {
+              documentVersionId,
+              projectId: version.projectId,
+              parseRevision: targetParseRevision,
+              sectionKey: `${targetParseRevision}-${index + 1}`,
+              headingPath: section.headingPath,
+              pageNumber: section.pageNumber,
+              pageStart: section.pageNumber,
+              pageEnd: section.pageNumber,
+              anchorId: toAnchorId(section.title, index),
+              anchorText: section.title,
+              normalizedText: section.text,
+              orderIndex: index,
+              metadataJson: { title: section.title, ...(section.metadataJson ?? {}) }
+            }
+          });
         }
-      });
 
-      await this.finishJob(JobNames.parseDocument, parseKey);
-      const payload = {
-        documentVersionId,
-        parseRevision: targetParseRevision
-      };
-      const chunkKey = jobKeys.chunkDocument(documentVersionId, targetParseRevision);
-      await this.recordQueuedJob(JobNames.chunkDocument, chunkKey, payload);
-      await this.jobs.enqueue(JobNames.chunkDocument, payload, chunkKey);
+        await db.documentVersion.updateMany({
+          where: {
+            id: documentVersionId,
+            parseRevision: targetParseRevision
+          },
+          data: {
+            status: "processing",
+            parseConfidence: parsed.warning ? null : "0.900",
+            parseWarningJson: parsed.warning ?? Prisma.DbNull,
+            processedAt: new Date()
+          }
+        });
+      });
       await this.enqueueDashboardRefresh(version.projectId, "document_parsed");
       return { skipped: false };
     } catch (error) {
+      // The local worker rolls back its transaction and reconciles the exact
+      // failed job separately. A stale snapshot must not rewrite the revision.
+      if (isWorkerFacade(this.prisma) || (error instanceof AppError && error.code === "document_dispatch_failed")) throw error;
+      if (claim) {
+        await this.failDocumentAttempt(version, claim, payload, error, delivery);
+        throw error;
+      }
       await this.prisma.documentVersion.updateMany({
         where: {
           id: documentVersionId,
@@ -1673,9 +2018,7 @@ export class DocumentService {
         },
         data: {
           status: "failed",
-          parseWarningJson: {
-            error: error instanceof Error ? error.message : "Unknown parse error"
-          }
+          parseWarningJson: { code: workerErrorCode(error) }
         }
       });
       await this.failJob(JobNames.parseDocument, parseKey, error);
@@ -1684,7 +2027,7 @@ export class DocumentService {
     }
   }
 
-  async chunkDocumentVersion(documentVersionId: string, parseRevision?: number) {
+  async chunkDocumentVersion(documentVersionId: string, parseRevision?: number, delivery?: DocumentDelivery) {
     const version = await this.prisma.documentVersion.findUniqueOrThrow({
       where: { id: documentVersionId },
       include: {
@@ -1696,50 +2039,70 @@ export class DocumentService {
     const chunkKey = jobKeys.chunkDocument(documentVersionId, targetParseRevision);
 
     if (version.parseRevision !== targetParseRevision) {
+      if (this.jobs.enqueueSourceRefresh) throw unavailableEvidence();
       await this.finishJob(JobNames.chunkDocument, chunkKey);
       return { skipped: true, reason: "stale_parse_revision" as const };
     }
 
-    await this.startJob(JobNames.chunkDocument, chunkKey, {
-      documentVersionId,
-      parseRevision: targetParseRevision
-    });
+    if (version.document.archivedAt || version.document.projectId !== version.projectId ||
+        version.document.currentVersionId !== documentVersionId) throw unavailableEvidence();
+    await assertReadableVersion(this.prisma, version.projectId, null, version);
+    const payload = { documentVersionId, parseRevision: targetParseRevision };
+    const claim = this.jobs.enqueueSourceRefresh ? await this.claimDocumentJob(JobNames.chunkDocument, chunkKey, payload, delivery) : null;
+    if (claim?.status === "completed") {
+      await this.deliverDocumentChild(payload, claim, documentStages[2]);
+      return { skipped: false };
+    }
+    if (!claim) {
+      await this.startJob(JobNames.chunkDocument, chunkKey, payload);
+    }
 
     try {
-      const sections = await this.prisma.documentSection.findMany({
-        where: {
-          documentVersionId,
-          parseRevision: targetParseRevision
-        },
-        orderBy: {
-          orderIndex: "asc"
-        }
-      });
-
-      if (sections.length === 0) {
-        throw new AppError(422, "No parsed sections available to chunk", "missing_sections_for_chunking");
-      }
-
-      await this.prisma.documentChunk.deleteMany({
-        where: {
-          documentVersionId,
-          parseRevision: targetParseRevision
-        }
-      });
-
-      let globalChunkIndex = 0;
-      for (const section of sections) {
-        const chunks = chunkText({
-          content: section.normalizedText,
-          documentTitle: version.document.title,
-          kind: version.document.kind,
-          headingPath: section.headingPath,
-          pageNumber: section.pageNumber
+      await this.publishDocumentStage(version, payload, claim, documentStages[1], documentStages[2], async db => {
+        const sections = await db.documentSection.findMany({
+          where: {
+            documentVersionId,
+            parseRevision: targetParseRevision
+          },
+          orderBy: {
+            orderIndex: "asc"
+          }
         });
 
-        for (const chunk of chunks) {
-          await this.prisma.documentChunk.create({
-            data: {
+        if (sections.length === 0) {
+          throw new AppError(422, "No parsed sections available to chunk", "missing_sections_for_chunking");
+        }
+
+        await db.documentChunk.deleteMany({
+          where: {
+            documentVersionId,
+            parseRevision: targetParseRevision
+          }
+        });
+
+        let globalChunkIndex = 0;
+        // Keep the section coordinates and monotonically increasing document
+        // index, but submit bounded sets of chunks to PostgreSQL. Row triggers
+        // still maintain the search vector and queue the sparse index.
+        let pending: Prisma.DocumentChunkCreateManyInput[] = [];
+        const flushChunks = async () => {
+          if (!pending.length) return;
+          if (!claim) await this.checkJobRevision(documentVersionId, targetParseRevision);
+          const inserted = await db.documentChunk.createMany({ data: pending });
+          if (inserted.count !== pending.length) throw new Error("Incomplete document chunk batch");
+          pending = [];
+        };
+        for (const section of sections) {
+          const chunks = chunkText({
+            content: section.normalizedText,
+            documentTitle: version.document.title,
+            kind: version.document.kind,
+            headingPath: section.headingPath,
+            pageNumber: section.pageNumber
+          });
+
+          for (const chunk of chunks) {
+            pending.push({
               documentVersionId,
               sectionId: section.id,
               projectId: version.projectId,
@@ -1753,46 +2116,74 @@ export class DocumentService {
               metadataJson: {
                 headingPath: section.headingPath,
                 anchorId: section.anchorId,
-                sectionChunkIndex: chunk.chunkIndex
+                sectionChunkIndex: chunk.chunkIndex,
+                charStart: chunk.charStart,
+                charEnd: chunk.charEnd
               }
-            }
-          });
-          globalChunkIndex += 1;
+            });
+            globalChunkIndex += 1;
+            if (pending.length === 32) await flushChunks();
+          }
         }
-      }
+        await flushChunks();
 
-      await this.finishJob(JobNames.chunkDocument, chunkKey);
-      const payload = {
-        documentVersionId,
-        parseRevision: targetParseRevision
-      };
-      const embedKey = jobKeys.embedDocumentChunks(documentVersionId, targetParseRevision);
-      await this.recordQueuedJob(JobNames.embedDocumentChunks, embedKey, payload);
-      await this.jobs.enqueue(JobNames.embedDocumentChunks, payload, embedKey);
+        if (!claim) await this.checkJobRevision(documentVersionId, targetParseRevision);
+        await drainSparseChunkIndex(db, {
+          projectId: version.projectId, documentVersionId, parseRevision: targetParseRevision
+        });
+        // A retained chunk job may have been explicitly retried after its
+        // final failed attempt. Restore processing in this same publication
+        // transaction. Preserve the parser's own confidence and warnings.
+        if (claim && version.status === "failed") {
+          const resumed = await db.documentVersion.updateMany({
+            where: { id: documentVersionId, projectId: version.projectId,
+              parseRevision: targetParseRevision, status: "failed" },
+            data: { status: "processing" }
+          });
+          if (resumed.count !== 1) throw unavailableEvidence();
+        }
+      });
       return { skipped: false };
     } catch (error) {
+      if (isWorkerFacade(this.prisma) || (error instanceof AppError && error.code === "document_dispatch_failed")) throw error;
+      if (claim) {
+        await this.failDocumentAttempt(version, claim, payload, error, delivery);
+        throw error;
+      }
       await this.failJob(JobNames.chunkDocument, chunkKey, error);
       throw error;
     }
   }
 
-  async embedDocumentChunks(documentVersionId: string, parseRevision?: number) {
+  async embedDocumentChunks(documentVersionId: string, parseRevision?: number, delivery?: DocumentDelivery) {
     const version = await this.prisma.documentVersion.findUniqueOrThrow({
-      where: { id: documentVersionId }
+      where: { id: documentVersionId }, include: { document: true }
     });
 
     const targetParseRevision = parseRevision ?? version.parseRevision;
     const embedKey = jobKeys.embedDocumentChunks(documentVersionId, targetParseRevision);
 
+    // Shared queues dispatch outside PostgreSQL. Desktop effects and its
+    // durable queue already commit in the same worker transaction.
+    const shared = Boolean(this.jobs.enqueueSourceRefresh);
     if (version.parseRevision !== targetParseRevision) {
+      if (shared) throw unavailableEvidence();
       await this.finishJob(JobNames.embedDocumentChunks, embedKey);
       return { skipped: true, reason: "stale_parse_revision" as const };
     }
 
-    await this.startJob(JobNames.embedDocumentChunks, embedKey, {
-      documentVersionId,
-      parseRevision: targetParseRevision
-    });
+    if (version.document.archivedAt || version.document.projectId !== version.projectId ||
+        version.document.currentVersionId !== documentVersionId) throw unavailableEvidence();
+    await assertReadableVersion(this.prisma, version.projectId, null, version);
+    const payload = { documentVersionId, parseRevision: targetParseRevision };
+    const claim = shared ? await this.claimDocumentJob(JobNames.embedDocumentChunks, embedKey, payload, delivery) : null;
+    if (claim?.status === "completed") {
+      if (!["ready", "partial"].includes(version.status)) throw unavailableEvidence();
+      await this.deliverEmbeddingRefresh(version.projectId, payload, claim);
+      return { skipped: false };
+    }
+    if (!claim) await this.startJob(JobNames.embedDocumentChunks, embedKey, payload);
+    let committed = false;
     try {
       const chunks = await this.prisma.documentChunk.findMany({
         where: {
@@ -1811,9 +2202,12 @@ export class DocumentService {
       let lexicalOnly = Boolean(this.embeddings.unavailable);
       for (const chunk of chunks) {
         if (lexicalOnly) break;
+        const checkDispatch = () => this.checkJobRevision(documentVersionId, targetParseRevision, claim, version, chunk);
+        await checkDispatch();
         let embedding: number[];
         try {
-          embedding = await this.embeddings.embedText(chunk.contextualContent ?? chunk.content);
+          embedding = await withAiDispatch(checkDispatch, () =>
+            this.embeddings.embedText(chunk.contextualContent ?? chunk.content));
         } catch (error) {
           // Commit already parsed lexical evidence rather than rolling it back
           // with the desktop worker's effect transaction. Never invent vectors.
@@ -1823,6 +2217,20 @@ export class DocumentService {
           break;
         }
         const vectorLiteral = `[${embedding.join(",")}]`;
+        if (claim) {
+          await this.prisma.$transaction(async tx => {
+            await this.lockDocumentAttempt(tx, claim, payload, version);
+            const written = await tx.$executeRaw`
+              UPDATE document_chunks SET embedding = CAST(${vectorLiteral} AS extensions.vector)
+              WHERE id = ${chunk.id}::uuid AND document_version_id = ${documentVersionId}::uuid
+                AND project_id = ${version.projectId}::uuid AND parse_revision = ${targetParseRevision}
+                AND chunk_index = ${chunk.chunkIndex} AND content = ${chunk.content}
+                AND contextual_content IS NOT DISTINCT FROM ${chunk.contextualContent}`;
+            if (written !== 1) throw unavailableEvidence();
+          });
+          continue;
+        }
+        await checkDispatch();
         await this.prisma.$executeRawUnsafe(
           "UPDATE document_chunks SET embedding = CAST($1 AS extensions.vector) WHERE id = CAST($2 AS uuid)",
           vectorLiteral,
@@ -1830,29 +2238,43 @@ export class DocumentService {
         );
       }
 
-      await this.prisma.documentVersion.updateMany({
-        where: {
-          id: documentVersionId,
-          parseRevision: targetParseRevision
-        },
-        data: { status: lexicalOnly ? "partial" : "ready" }
-      });
-
-      // Invalidate stale Socrates suggestions immediately. The brain pipeline
-      // that follows may fail partway through; waiting until it completes
-      // (createAcceptedArtifact) would leave clients on stale answers.
-      await this.prisma.socratesSuggestion.deleteMany({
-        where: { session: { projectId: version.projectId } }
-      });
-      if (this.env?.RUNTIME_PROFILE === 'desktop-local' && this.prisma.projectDriveFile) {
-        await this.prisma.projectDriveFile.updateMany({
-          where: { documentVersionId, metadataJson: { path: ['desktop'], equals: true }, documentVersion: { parseRevision: targetParseRevision } },
-          data: lexicalOnly
-            ? { indexStatus: 'failed', lastIndexedAt: null, lastError: 'Semantic indexing is unavailable; parsed text remains readable.' }
-            : { indexStatus: 'indexed', lastIndexedAt: new Date(), lastError: null }
+      await this.checkJobRevision(documentVersionId, targetParseRevision);
+      if (claim) {
+        const receipt = await this.prisma.$transaction(async tx => {
+          // Serialize the short publication with other source changes, without
+          // keeping any lock open across embedding or Redis calls.
+          const [active] = await tx.$queryRaw<Array<{ id: string }>>`
+            SELECT id FROM projects WHERE id = ${version.projectId}::uuid AND status = 'active' FOR NO KEY UPDATE`;
+          if (!active) throw unavailableEvidence();
+          await this.lockDocumentAttempt(tx, claim, payload, version);
+          const currentChunks = await tx.$queryRaw<EmbeddingInput[]>`
+            SELECT id, chunk_index AS "chunkIndex", content, contextual_content AS "contextualContent"
+            FROM document_chunks WHERE project_id = ${version.projectId}::uuid
+              AND document_version_id = ${documentVersionId}::uuid AND parse_revision = ${targetParseRevision}
+            ORDER BY chunk_index FOR SHARE`;
+          if (!isDeepStrictEqual(currentChunks, chunks.map(({ id, chunkIndex, content, contextualContent }) =>
+            ({ id, chunkIndex, content, contextualContent })))) throw unavailableEvidence();
+          await this.markEmbedded(tx, version, lexicalOnly, true);
+          const current = await tx.documentVersion.findUniqueOrThrow({ where: { id: documentVersionId } });
+          await assertReadableVersion(tx, version.projectId, null, current);
+          const hostedBeta = this.isMvpBetaMode() && this.env?.RUNTIME_PROFILE !== "desktop-local";
+          const signature = hostedBeta ? null : await sourceRefreshSignature(tx, version.projectId);
+          const source = signature && await stageBrainRefresh(tx, sourceRefreshRequest(version.projectId, signature));
+          // This temporary pointer distinguishes an interrupted handoff from
+          // a duplicate delivery of work which has already been acknowledged.
+          const payloadJson = source ? { ...payload, handoff: { signature, receiptId: source.id } } : payload;
+          const completed = await tx.jobRun.updateMany({
+            where: this.documentClaimWhere(claim, payload),
+            data: { status: "completed", payloadJson, finishedAt: new Date(), lastError: null }
+          });
+          if (completed.count !== 1) throw unavailableEvidence();
+          return { ...claim, status: "completed" as const, payloadJson };
         });
+        committed = true;
+        await this.deliverEmbeddingRefresh(version.projectId, payload, receipt);
+        return { skipped: false };
       }
-
+      await this.markEmbedded(this.prisma, version, lexicalOnly, false);
       await this.finishJob(JobNames.embedDocumentChunks, embedKey);
       // Desktop owns a durable offline projection worker. The hosted beta
       // shortcut must not leave newly uploaded local sources out of its Brain.
@@ -1861,26 +2283,331 @@ export class DocumentService {
         return { skipped: false };
       }
 
-      const sourceKey = jobKeys.generateSourcePackage(
-        version.projectId,
-        await this.buildSourcePackageSignature(version.projectId)
-      );
-      await this.recordQueuedJob(JobNames.generateSourcePackage, sourceKey, { projectId: version.projectId });
-      await this.jobs.enqueue(JobNames.generateSourcePackage, { projectId: version.projectId }, sourceKey);
+      const sourceSignature = await sourceRefreshSignature(this.prisma, version.projectId);
+      await this.checkJobRevision(documentVersionId, targetParseRevision);
+      await issueSourceRefresh(this.prisma, this.jobs, version.projectId, sourceSignature);
       await this.enqueueDashboardRefresh(version.projectId, "document_ready");
       return { skipped: false };
     } catch (error) {
+      // The local worker rolls back its transaction and reconciles the exact
+      // failed job separately. A stale snapshot must not rewrite the revision.
+      if (committed || isWorkerFacade(this.prisma)) throw error;
+      if (claim) {
+        await this.failDocumentAttempt(version, claim, payload, error, delivery);
+        throw error;
+      }
       await this.prisma.documentVersion.updateMany({
         where: {
           id: documentVersionId,
           parseRevision: targetParseRevision
         },
-        data: { status: "partial" }
+        data: { status: error instanceof AppError && error.code === "source_access_changed" ? "failed" : "partial" }
       });
       await this.failJob(JobNames.embedDocumentChunks, embedKey, error);
       await this.enqueueDashboardRefresh(version.projectId, "document_partial");
       throw error;
     }
+  }
+
+  private async markEmbedded(db: Prisma.TransactionClient, version: DocumentVersion, lexicalOnly: boolean, shared: boolean) {
+    const { id: documentVersionId, parseRevision: targetParseRevision } = version;
+    const published = await db.documentVersion.updateMany({
+      where: {
+        id: documentVersionId,
+        parseRevision: targetParseRevision,
+        ...(shared ? { document: { projectId: version.projectId, currentVersionId: documentVersionId, archivedAt: null } } : {})
+      },
+      data: { status: lexicalOnly ? "partial" : "ready" }
+    });
+
+    if (shared && published.count !== 1) throw unavailableEvidence();
+
+    // Invalidate stale Socrates suggestions immediately. The brain pipeline
+    // that follows may fail partway through; waiting until it completes
+    // (createAcceptedArtifact) would leave clients on stale answers.
+    await db.socratesSuggestion.deleteMany({
+      where: { session: { projectId: version.projectId } }
+    });
+    if ((version.sourceLabel === "google_drive" || this.env?.RUNTIME_PROFILE === 'desktop-local') && db.projectDriveFile) {
+      await db.projectDriveFile.updateMany({
+        where: { documentVersionId, projectId: version.projectId,
+          ...(this.env?.RUNTIME_PROFILE === 'desktop-local' ? { metadataJson: { path: ['desktop'], equals: true } } : {}),
+          documentVersion: { parseRevision: targetParseRevision } },
+        data: lexicalOnly
+          ? { indexStatus: 'failed', lastIndexedAt: null, lastError: 'Semantic indexing is unavailable; parsed text remains readable.' }
+          : { indexStatus: 'indexed', lastIndexedAt: new Date(), lastError: null }
+      });
+    }
+
+    if (version.sourceLabel === "notion") {
+      await db.projectNotionResource.updateMany({
+        where: { documentVersionId, projectId: version.projectId, documentVersion: { parseRevision: targetParseRevision },
+          indexStatus: { in: ["pending", "parsing", "partial", "ready", "indexed"] } },
+        data: { indexStatus: lexicalOnly ? "partial" : "ready", lastIndexedAt: new Date(), lastError: null }
+      });
+    }
+  }
+
+  private async publishDocumentStage(version: ProcessingVersion, payload: JobPayload, claim: JobRun | null,
+    [name, makeKey]: DocumentStage, child: DocumentStage, write: (db: PrismaClient) => Promise<void>) {
+    const { documentVersionId, parseRevision } = payload;
+    if (!claim) {
+      // The desktop worker owns the surrounding effect transaction.
+      await write(this.prisma);
+      await this.checkJobRevision(documentVersionId, parseRevision);
+      await this.finishJob(name, makeKey(documentVersionId, parseRevision));
+      await this.stageDocumentJob(this.prisma, payload, child);
+      await this.dispatchDocumentJob(payload, child);
+      return;
+    }
+
+    const receipt = await this.prisma.$transaction(async tx => {
+      await this.lockDocumentAttempt(tx, claim, payload, version);
+      const next = await this.stageDocumentJob(tx, payload, child);
+      if (next.jobType !== child[0] || next.status !== "pending" || next.attemptCount !== 0 ||
+          !isDeepStrictEqual(next.payloadJson, payload)) throw unavailableEvidence();
+      await write(transactionClient(tx));
+      await assertReadableVersion(tx, version.projectId, null, version);
+      // Publish IDs, the first delivery of the child and the completed
+      // attempt together. Keep the pointer until the transport acknowledges.
+      const payloadJson = { ...payload, handoff: { receiptId: next.id } };
+      const completed = await tx.jobRun.updateMany({
+        where: this.documentClaimWhere(claim, payload),
+        data: { status: "completed", payloadJson, finishedAt: new Date(), lastError: null }
+      });
+      if (completed.count !== 1) throw unavailableEvidence();
+      return { ...claim, status: "completed" as const, payloadJson };
+    }, { maxWait: 10_000, timeout: 120_000 });
+    await this.deliverDocumentChild(payload, receipt, child);
+  }
+
+  private childReceiptId(receipt: JobRun, payload: JobPayload) {
+    if (isDeepStrictEqual(receipt.payloadJson, payload)) return;
+    const id = (receipt.payloadJson as { handoff?: { receiptId?: unknown } } | null)?.handoff?.receiptId;
+    if (typeof id !== "string" || !id ||
+        !isDeepStrictEqual(receipt.payloadJson, { ...payload, handoff: { receiptId: id } })) throw unavailableEvidence();
+    return id;
+  }
+
+  private async deliverDocumentChild(payload: JobPayload, receipt: JobRun, [name, makeKey]: DocumentStage) {
+    const id = this.childReceiptId(receipt, payload);
+    if (!id) return;
+    const key = makeKey(payload.documentVersionId, payload.parseRevision);
+    const next = await this.prisma.jobRun.findUnique({ where: { idempotencyKey: key } });
+    if (!next || next.id !== id || next.idempotencyKey !== key || next.jobType !== name ||
+        next.status === "dead" || next.status === "failed") {
+      throw unavailableEvidence();
+    }
+    if (next.status === "completed") {
+      if (name === JobNames.embedDocumentChunks) this.embeddingHandoff(next, payload);
+      else this.childReceiptId(next, payload);
+    } else if (!isDeepStrictEqual(next.payloadJson, payload)) throw unavailableEvidence();
+    if (next.status === "pending") {
+      if (next.attemptCount !== 0) throw unavailableEvidence();
+      await this.checkJobRevision(payload.documentVersionId, payload.parseRevision);
+      try {
+        await this.sendDocumentJob(name, payload, key, id);
+      } catch {
+        // The published parent and pending child are still recoverable,
+        // including an ambiguous acknowledgement followed by redelivery.
+        throw new AppError(503, "Could not dispatch document processing.", "document_dispatch_failed");
+      }
+    }
+    await this.prisma.jobRun.updateMany({
+      where: { id: receipt.id, jobType: receipt.jobType, idempotencyKey: receipt.idempotencyKey, status: "completed",
+        attemptCount: receipt.attemptCount, payloadJson: { equals: receipt.payloadJson as Prisma.InputJsonValue } },
+      data: { payloadJson: payload }
+    });
+  }
+
+  private async failDocumentAttempt(version: ProcessingVersion, claim: JobRun, payload: JobPayload,
+    error: unknown, delivery?: DocumentDelivery) {
+    const retry = delivery?.anotherAttempt;
+    const code = workerErrorCode(error);
+    const failed = await this.prisma.$transaction(async tx => {
+      // Keep the same lock order and identity checks as the success path.
+      // A changed or withdrawn input can retire this attempt in the ledger,
+      // but it cannot rewrite the document now occupying the same revision.
+      let current = true;
+      try {
+        await this.lockDocumentAttempt(tx, claim, payload, version);
+      } catch (cause) {
+        if (!(cause instanceof AppError) || cause.code !== "source_access_changed") throw cause;
+        current = false;
+      }
+      const owned = await tx.jobRun.updateMany({
+        where: this.documentClaimWhere(claim, payload),
+        data: { status: retry ? "pending" : "failed", finishedAt: retry ? null : new Date(), lastError: code }
+      });
+      if (!current || owned.count !== 1 || retry) return false;
+      const embedding = claim.jobType === JobNames.embedDocumentChunks;
+      const changed = await tx.documentVersion.updateMany({
+        where: { id: version.id, projectId: version.projectId, parseRevision: payload.parseRevision,
+          status: { in: ["pending", "processing", "failed"] },
+          document: { currentVersionId: version.id, archivedAt: null } },
+        data: {
+          status: embedding && code !== "source_access_changed" ? "partial" : "failed",
+          ...(claim.jobType === JobNames.parseDocument ? { parseWarningJson: { code } } : {})
+        }
+      });
+      return changed.count === 1;
+    });
+    if (failed) await this.enqueueDashboardRefresh(version.projectId,
+      claim.jobType === JobNames.parseDocument ? "document_parse_failed" :
+        claim.jobType === JobNames.chunkDocument ? "document_chunk_failed" : "document_partial");
+  }
+
+  private checkDocumentInput(expected: ProcessingVersion, current: ProcessingVersion) {
+    if (current.projectId !== expected.projectId || current.documentId !== expected.documentId ||
+        current.fileKey !== expected.fileKey || current.checksumSha256 !== expected.checksumSha256 ||
+        current.fileSize !== expected.fileSize || current.mimeType !== expected.mimeType ||
+        current.document.title !== expected.document.title ||
+        current.document.kind !== expected.document.kind || current.sourceLabel !== expected.sourceLabel ||
+        !isDeepStrictEqual(current.lineageJson, expected.lineageJson)) throw unavailableEvidence();
+  }
+
+  private async lockDocumentAttempt(tx: Prisma.TransactionClient, claim: JobRun, payload: JobPayload, version: ProcessingVersion) {
+    // Acquire both locks again after external work. A replacement may have
+    // claimed this attempt or changed the file while the provider was busy.
+    const [input] = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT v.id FROM document_versions v JOIN documents d ON d.id = v.document_id AND d.project_id = v.project_id
+        JOIN projects p ON p.id = v.project_id
+      WHERE v.id = ${payload.documentVersionId}::uuid AND v.parse_revision = ${payload.parseRevision}
+        AND d.current_version_id = v.id AND d.archived_at IS NULL AND p.status = 'active'
+      FOR SHARE OF p, d FOR NO KEY UPDATE OF v`;
+    if (!input) throw unavailableEvidence();
+    const [owner] = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM job_runs WHERE id = ${claim.id}::uuid AND idempotency_key = ${claim.idempotencyKey}
+        AND job_type = ${claim.jobType} AND payload_json = ${JSON.stringify(payload)}::jsonb
+        AND status = 'running' AND attempt_count = ${claim.attemptCount} FOR NO KEY UPDATE`;
+    if (!owner) throw unavailableEvidence();
+    const current = await tx.documentVersion.findUniqueOrThrow({ where: { id: version.id }, include: { document: true } });
+    this.checkDocumentInput(version, current);
+    await assertReadableVersion(tx, current.projectId, null, current);
+  }
+
+  private documentClaimWhere(claim: JobRun, payload: JobPayload) {
+    return { id: claim.id, idempotencyKey: claim.idempotencyKey, jobType: claim.jobType,
+      status: "running" as const, attemptCount: claim.attemptCount, payloadJson: { equals: payload } };
+  }
+
+  private async claimDocumentJob(jobType: DocumentStage[0], idempotencyKey: string, payload: JobPayload,
+    delivery?: DocumentDelivery) {
+    // A shared broker delivery cannot mint a replacement for a missing
+    // receipt. Direct in-process producers still stage their own initial row.
+    const row = delivery || this.jobs.enqueueDocumentStage
+      ? await this.prisma.jobRun.findUnique({ where: { idempotencyKey } })
+      : await this.prisma.jobRun.upsert({
+        where: { idempotencyKey }, update: { idempotencyKey },
+        create: { jobType, idempotencyKey, status: "pending", payloadJson: payload }
+      });
+    if (!row || row.jobType !== jobType || row.idempotencyKey !== idempotencyKey || row.status === "dead" ||
+        (row.status === "failed" && !delivery) || (delivery && (row.id !== delivery.id ||
+          row.status !== delivery.status || row.attemptCount !== delivery.attemptCount))) throw unavailableEvidence();
+    if (row.status === "completed") return row;
+    if (!isDeepStrictEqual(row.payloadJson, payload)) throw unavailableEvidence();
+    const claimed = await this.prisma.jobRun.updateMany({
+      where: { id: row.id, idempotencyKey, jobType, status: row.status, attemptCount: row.attemptCount, payloadJson: { equals: payload } },
+      data: { status: "running", startedAt: new Date(), attemptCount: { increment: 1 }, finishedAt: null, lastError: null }
+    });
+    if (claimed.count !== 1) throw unavailableEvidence();
+    return { ...row, status: "running" as const, attemptCount: row.attemptCount + 1 };
+  }
+
+  private async checkEmbeddingSource(projectId: string, payload: JobPayload, signature: string) {
+    if (await sourceRefreshSignature(this.prisma, projectId) !== signature) throw unavailableEvidence();
+    const current = await this.prisma.documentVersion.findFirst({
+      where: {
+        projectId, id: payload.documentVersionId, parseRevision: payload.parseRevision,
+        status: { in: ["ready", "partial"] },
+        document: { projectId, currentVersionId: payload.documentVersionId, archivedAt: null, project: { status: "active" } }
+      }
+    });
+    if (!current) throw unavailableEvidence();
+    await assertReadableVersion(this.prisma, projectId, null, current);
+  }
+
+  private embeddingHandoff(receipt: JobRun, payload: JobPayload) {
+    if (isDeepStrictEqual(receipt.payloadJson, payload)) return;
+    const handoff = (receipt.payloadJson as { handoff?: { signature?: unknown; receiptId?: unknown } } | null)?.handoff;
+    if (typeof handoff?.signature !== "string" || typeof handoff.receiptId !== "string" ||
+        !isDeepStrictEqual(receipt.payloadJson, { ...payload, handoff: { signature: handoff.signature, receiptId: handoff.receiptId } })) {
+      throw unavailableEvidence();
+    }
+    return { signature: handoff.signature, receiptId: handoff.receiptId };
+  }
+
+  private async deliverEmbeddingRefresh(projectId: string, payload: JobPayload, receipt: JobRun) {
+    const handoff = this.embeddingHandoff(receipt, payload);
+    if (!handoff) return;
+    const { signature } = handoff;
+    const request = sourceRefreshRequest(projectId, signature);
+    const source = await this.prisma.jobRun.findUnique({ where: { idempotencyKey: request.idempotencyKey } });
+    if (!source || source.id !== handoff.receiptId) throw refreshUnavailable();
+    checkBrainReceipt(source, request);
+    // Only recover a transport failure which has never been claimed. A
+    // failed handler needs its own authorized retry, never a producer reset.
+    if (source.status === "failed") {
+      await this.checkEmbeddingSource(projectId, payload, signature);
+      const reset = await this.prisma.jobRun.updateMany({
+        where: { id: source.id, jobType: request.name, idempotencyKey: request.idempotencyKey,
+          payloadJson: { equals: request.payload }, status: "failed", lastError: "dispatch_failed", attemptCount: 0 },
+        data: { status: "pending", finishedAt: null, startedAt: null, lastError: null }
+      });
+      if (reset.count !== 1) throw refreshUnavailable();
+    }
+    if (source.status === "pending" || source.status === "failed") {
+      // Issuance can wait on the SQL ledger. Recheck the staged identity and
+      // current authority inside the send boundary, after that wait.
+      await issueBrainRefresh(this.prisma, {
+        enqueue: (name, data, key) => this.jobs.enqueue(name, data, key),
+        enqueueSourceRefresh: async next => {
+          const live = await this.prisma.jobRun.findUnique({ where: { idempotencyKey: request.idempotencyKey } });
+          if (live?.id !== source.id) throw refreshUnavailable();
+          checkBrainReceipt(live, next);
+          if (live.status === "running" || live.status === "completed") return "scheduled";
+          if (live.status !== "pending") throw refreshUnavailable();
+          await this.checkEmbeddingSource(projectId, payload, signature);
+          return this.jobs.enqueueSourceRefresh!(next, false);
+        }
+      }, request);
+    }
+    await this.enqueueDashboardRefresh(projectId, "document_ready");
+    await this.prisma.jobRun.updateMany({
+      where: { id: receipt.id, idempotencyKey: receipt.idempotencyKey, jobType: JobNames.embedDocumentChunks,
+        status: "completed", attemptCount: receipt.attemptCount, payloadJson: { equals: receipt.payloadJson as Prisma.InputJsonValue } },
+      data: { payloadJson: payload }
+    });
+  }
+
+  // An embedding or transcription may finish after a removal, reparse or
+  // scope change. Re-read the committed pointer before publishing its output.
+  private async checkJobRevision(id: string, revision: number, claim?: JobRun | null, expected?: ProcessingVersion,
+    chunk?: EmbeddingInput) {
+    await withCommittedWorkerRead(this.prisma, async fresh => {
+      const version = await fresh.documentVersion.findUniqueOrThrow({
+        where: { id }, include: { document: true }
+      });
+      if (version.parseRevision !== revision || version.document.archivedAt ||
+          version.document.projectId !== version.projectId || version.document.currentVersionId !== id) throw unavailableEvidence();
+      await assertReadableVersion(fresh, version.projectId, null, version);
+      // Ordinary uploaded files have no derived inputs. Always test the
+      // owning project on the fresh worker connection before dispatch.
+      if (!await fresh.project.findUnique({
+        where: { id: version.projectId, status: "active" }, select: { id: true }
+      })) throw unavailableEvidence();
+      if (!expected) return;
+      this.checkDocumentInput(expected, version);
+      if (!claim) return;
+      if (chunk && !await fresh.documentChunk.findFirst({
+        where: { id: chunk.id, projectId: version.projectId, documentVersionId: id, parseRevision: revision,
+          chunkIndex: chunk.chunkIndex, content: chunk.content, contextualContent: chunk.contextualContent },
+        select: { id: true }
+      })) throw unavailableEvidence();
+      if (!await fresh.jobRun.findFirst({
+        where: this.documentClaimWhere(claim, { documentVersionId: id, parseRevision: revision }), select: { id: true }
+      })) throw unavailableEvidence();
+    });
   }
 
   private async enqueueDashboardRefresh(projectId: string, reason: string) {
@@ -1891,79 +2618,6 @@ export class DocumentService {
 
   private isMvpBetaMode() {
     return this.env ? isMvpBetaMode(this.env) : false;
-  }
-
-  private async buildSourcePackageSignature(projectId: string) {
-    const documents = await this.prisma.document.findMany({
-      where: {
-        projectId,
-        currentVersionId: { not: null }
-      },
-      select: {
-        id: true,
-        currentVersionId: true
-      },
-      orderBy: {
-        createdAt: "asc"
-      }
-    });
-    const currentVersionIds = uniqueStrings(documents.map((document) => document.currentVersionId));
-    if (currentVersionIds.length === 0) {
-      return createHash("sha256").update(JSON.stringify([])).digest("hex").slice(0, 16);
-    }
-
-    const currentVersions = await this.prisma.documentVersion.findMany({
-      where: {
-        projectId,
-        id: { in: currentVersionIds },
-        status: { in: ["ready", "partial"] }
-      },
-      select: {
-        id: true,
-        checksumSha256: true,
-        parseRevision: true,
-        processedAt: true
-      },
-      orderBy: {
-        createdAt: "asc"
-      }
-    });
-    const versionById = new Map(currentVersions.map((version) => [version.id, version]));
-    const signatureInput = documents.flatMap((document) => {
-      const version = document.currentVersionId ? versionById.get(document.currentVersionId) : null;
-      if (!version) {
-        return [];
-      }
-
-      return [
-        {
-          id: version.id,
-          checksumSha256: version.checksumSha256,
-          parseRevision: version.parseRevision,
-          processedAt: version.processedAt?.toISOString() ?? null
-        }
-      ];
-    });
-
-    return createHash("sha256").update(JSON.stringify(signatureInput)).digest("hex").slice(0, 16);
-  }
-
-  private async recordQueuedJob(jobType: string, idempotencyKey: string, payload: unknown) {
-    await this.prisma.jobRun.upsert({
-      where: { idempotencyKey },
-      update: {
-        status: "pending",
-        payloadJson: payload as object,
-        lastError: null,
-        finishedAt: null
-      },
-      create: {
-        jobType,
-        status: "pending",
-        idempotencyKey,
-        payloadJson: payload as object
-      }
-    });
   }
 
   private async startJob(jobType: string, idempotencyKey: string, payload?: unknown) {
@@ -2016,14 +2670,14 @@ export class DocumentService {
         jobType,
         status: "failed",
         finishedAt: new Date(),
-        lastError: error instanceof Error ? error.message : "Unknown error"
+        lastError: workerErrorCode(error)
       },
       create: {
         jobType,
         status: "failed",
         idempotencyKey,
         finishedAt: new Date(),
-        lastError: error instanceof Error ? error.message : "Unknown error"
+        lastError: workerErrorCode(error)
       }
     });
   }
@@ -2039,35 +2693,38 @@ export class DocumentService {
     });
   }
 
-  private async loadCurrentVersions(documents: Array<{ currentVersionId: string | null }>) {
+  private async loadCurrentVersions(db: Prisma.TransactionClient, documents: Array<{ currentVersionId: string | null }>, projectId: string, actorUserId: string) {
     const versionIds = uniqueStrings(documents.map((document) => document.currentVersionId));
     if (versionIds.length === 0) {
-      return new Map<string, Awaited<ReturnType<typeof this.prisma.documentVersion.findMany>>[number]>();
+      return new Map<string, Awaited<ReturnType<typeof db.documentVersion.findMany>>[number]>();
     }
 
-    const versions = await this.prisma.documentVersion.findMany({
+    const versions = await db.documentVersion.findMany({
       where: {
+        projectId,
         id: {
           in: versionIds
         }
       },
       select: {
-        id: true,
+        id: true, documentId: true, lineageJson: true,
         status: true,
         mimeType: true,
         parseRevision: true,
         parseConfidence: true,
+        parseWarningJson: true,
         sourceLabel: true,
         createdAt: true,
         processedAt: true
       }
     });
 
-    return new Map(versions.map((version) => [version.id, version]));
+    const visible = await readableVersions(db, projectId, actorUserId, versions);
+    return new Map(visible.map((version) => [version.id, version]));
   }
 
   private async loadDriveSourcesForDocuments(
-    projectId: string,
+    db: Prisma.TransactionClient, projectId: string,
     documents: Array<{ id: string; currentVersionId: string | null }>,
     currentVersions: Map<string, { id: string }>
   ) {
@@ -2075,17 +2732,15 @@ export class DocumentService {
     const versionIds = uniqueStrings(
       documents.map((document) => currentVersions.get(document.currentVersionId ?? "")?.id ?? document.currentVersionId)
     );
-    if ((documentIds.length === 0 && versionIds.length === 0) || !this.prisma.projectDriveFile) {
+    if ((documentIds.length === 0 && versionIds.length === 0) || !db.projectDriveFile) {
       return new Map<string, DriveSourceReadModel>();
     }
 
-    const files = await this.prisma.projectDriveFile.findMany({
+    const files = await db.projectDriveFile.findMany({
       where: {
         projectId,
-        OR: [
-          ...(documentIds.length > 0 ? [{ documentId: { in: documentIds } }] : []),
-          ...(versionIds.length > 0 ? [{ documentVersionId: { in: versionIds } }] : [])
-        ]
+        documentId: { in: documentIds },
+        documentVersionId: { in: versionIds }
       },
       select: {
         id: true,
@@ -2109,23 +2764,22 @@ export class DocumentService {
     const byDocumentId = new Map<string, DriveSourceReadModel>();
     for (const file of files) {
       const documentId = file.documentId;
-      if (!documentId || byDocumentId.has(documentId)) continue;
+      if (!documentId || byDocumentId.has(documentId) || !documents.some(row => row.id === documentId && row.currentVersionId === file.documentVersionId)) continue;
       byDocumentId.set(documentId, this.toDriveSourceReadModel(file));
     }
     return byDocumentId;
   }
 
-  private async loadDriveSourceForDocument(projectId: string, documentId: string, documentVersionId: string | null) {
-    if (!this.prisma.projectDriveFile) {
+  private async loadDriveSourceForDocument(projectId: string, documentId: string, documentVersionId: string | null,
+    db: Prisma.TransactionClient = this.prisma) {
+    if (!db.projectDriveFile) {
       return null;
     }
-    const file = await this.prisma.projectDriveFile.findFirst({
+    const file = await db.projectDriveFile.findFirst({
       where: {
         projectId,
-        OR: [
-          { documentId },
-          ...(documentVersionId ? [{ documentVersionId }] : [])
-        ]
+        documentId,
+        documentVersionId
       },
       orderBy: [{ lastIndexedAt: "desc" }, { modifiedTime: "desc" }, { updatedAt: "desc" }]
     });
@@ -2133,7 +2787,7 @@ export class DocumentService {
   }
 
   private async loadNotionSourcesForDocuments(
-    projectId: string,
+    db: Prisma.TransactionClient, projectId: string,
     documents: Array<{ id: string; currentVersionId: string | null }>,
     currentVersions: Map<string, { id: string }>
   ) {
@@ -2145,13 +2799,11 @@ export class DocumentService {
       return new Map<string, NotionSourceReadModel>();
     }
 
-    const resources = await this.prisma.projectNotionResource.findMany({
+    const resources = await db.projectNotionResource.findMany({
       where: {
         projectId,
-        OR: [
-          ...(documentIds.length > 0 ? [{ documentId: { in: documentIds } }] : []),
-          ...(versionIds.length > 0 ? [{ documentVersionId: { in: versionIds } }] : [])
-        ]
+        documentId: { in: documentIds },
+        documentVersionId: { in: versionIds }
       },
       select: {
         id: true,
@@ -2172,20 +2824,19 @@ export class DocumentService {
     const byDocumentId = new Map<string, NotionSourceReadModel>();
     for (const resource of resources) {
       const documentId = resource.documentId;
-      if (!documentId || byDocumentId.has(documentId)) continue;
+      if (!documentId || byDocumentId.has(documentId) || !documents.some(row => row.id === documentId && row.currentVersionId === resource.documentVersionId)) continue;
       byDocumentId.set(documentId, this.toNotionSourceReadModel(resource));
     }
     return byDocumentId;
   }
 
-  private async loadNotionSourceForDocument(projectId: string, documentId: string, documentVersionId: string | null) {
-    const resource = await this.prisma.projectNotionResource.findFirst({
+  private async loadNotionSourceForDocument(projectId: string, documentId: string, documentVersionId: string | null,
+    db: Prisma.TransactionClient = this.prisma) {
+    const resource = await db.projectNotionResource.findFirst({
       where: {
         projectId,
-        OR: [
-          { documentId },
-          ...(documentVersionId ? [{ documentVersionId }] : [])
-        ]
+        documentId,
+        documentVersionId
       },
       orderBy: [{ lastIndexedAt: "desc" }, { lastEditedAt: "desc" }, { updatedAt: "desc" }]
     });
@@ -2292,6 +2943,7 @@ export class DocumentService {
 
   private async resolveDocumentVersion(
     projectId: string,
+    actorUserId: string,
     document: { id: string; currentVersionId: string | null },
     versionId?: string,
     requireParsed = false
@@ -2309,6 +2961,7 @@ export class DocumentService {
       }
     });
 
+    await assertReadableVersion(this.prisma, projectId, actorUserId, version);
     if (!requireParsed) {
       return version;
     }
@@ -2326,6 +2979,56 @@ export class DocumentService {
     );
   }
 
+  // A projection can contain role-specific fields. Read the grant directly so
+  // the final check cannot reuse a concurrent request's earlier access lookup.
+  private async recheckViewerActor(projectId: string, actorUserId: string, projectRole: ProjectRole) {
+    const auth = currentAuthenticatedRequest();
+    if (auth && auth.userId !== actorUserId) throw unavailableEvidence();
+    const grant = await this.prisma.projectMember.findFirst({
+      where: {
+        projectId, userId: actorUserId, projectRole, isActive: true,
+        project: { status: { not: "archived" }, orgId: auth?.orgId, organization: { memberships: { some: {
+          id: auth?.organizationMembershipId, userId: actorUserId, isActive: true,
+          workspaceRoleDefault: { not: "client" }
+        } } } },
+        user: {
+          isActive: true,
+          ...(auth?.sessionId ? { refreshTokens: { some: {
+            sessionId: auth.sessionId, orgId: auth.orgId, userId: actorUserId, revokedAt: null,
+            replacedAt: null, reuseDetectedAt: null, expiresAt: { gt: new Date() }
+          } } } : {})
+        }
+      },
+      select: { projectRole: true }
+    });
+    if (grant?.projectRole !== projectRole ||
+        (auth?.accessExpiresAt !== undefined && !(auth.accessExpiresAt * 1000 > Date.now()))) throw unavailableEvidence();
+  }
+
+  private async recheckViewerDocument(
+    projectId: string, actorUserId: string, role: ProjectRole, document: Document, version: DocumentVersion,
+    requestedVersion: string | undefined, highlight: TargetSection | null, requireParsed = true
+  ) {
+    if (highlight) {
+      const current = await this.resolveHighlightForVersion(projectId, document.id, version.id,
+        highlight.citationId, role, actorUserId);
+      if (!isDeepStrictEqual(current, highlight)) throw unavailableEvidence();
+    }
+    const fresh = await this.ensureAccessibleDocument(projectId, document.id, role);
+    if (fresh.archivedAt || fresh.visibility !== document.visibility || fresh.title !== document.title ||
+        (!requestedVersion && fresh.currentVersionId !== version.id)) throw unavailableEvidence();
+    // Preserve explicit historical reads and the desktop original-file exception.
+    // Always re-run source binding and derived lineage checks on the fresh row.
+    const current = await this.resolveDocumentVersion(projectId, actorUserId, fresh, requestedVersion, requireParsed);
+    if (current.id !== version.id || current.parseRevision !== version.parseRevision ||
+        current.fileKey !== version.fileKey || current.checksumSha256 !== version.checksumSha256 ||
+        current.sourceLabel !== version.sourceLabel || current.mimeType !== version.mimeType ||
+        current.fileSize !== version.fileSize || !isDeepStrictEqual(current.lineageJson, version.lineageJson)) {
+      throw unavailableEvidence();
+    }
+    await this.recheckViewerActor(projectId, actorUserId, role);
+  }
+
   private async lookupProjectOrgId(projectId: string) {
     const project = await this.prisma.project.findUniqueOrThrow({
       where: { id: projectId },
@@ -2339,8 +3042,12 @@ export class DocumentService {
     projectId: string,
     actorUserId: string,
     action: ViewerAction,
-    payload: Record<string, unknown>
+    payload: Record<string, unknown>,
+    dependencies: LineageRef[] = []
   ) {
+    // Pin accepted changes and linked evidence before the potentially slow
+    // audit. Re-reading an ID alone could authorize a different dependency set.
+    const pins = dependencies.length ? await sealProjectLineage(this.prisma, projectId, dependencies) : null;
     try {
       const orgId = await this.lookupProjectOrgId(projectId);
       await this.auditService.record({
@@ -2356,6 +3063,9 @@ export class DocumentService {
       this.telemetry.increment("orchestra_viewer_audit_failures_total", {
         action
       });
+    }
+    if (pins && !(await filterLinked(this.prisma, projectId, actorUserId, [pins.refs], refs => refs)).length) {
+      throw unavailableEvidence();
     }
   }
 
@@ -2439,7 +3149,8 @@ export class DocumentService {
     projectId: string,
     documentId: string,
     citationId: string,
-    projectRole: string
+    projectRole: string,
+    actorUserId: string
   ) {
     const ensureCurrentViewableCitationVersion = (input: {
       version: { id: string; status: string; parseRevision: number; document: { currentVersionId: string | null } };
@@ -2460,7 +3171,8 @@ export class DocumentService {
     const citation = await this.prisma.socratesCitation.findFirstOrThrow({
       where: {
         id: citationId,
-        projectId
+        projectId,
+        assistantMessage: { session: { projectId, userId: actorUserId } }
       }
     });
 
@@ -2497,6 +3209,7 @@ export class DocumentService {
       });
 
       return {
+        messageId: citation.assistantMessageId,
         citationId: citation.id,
         citationType: citation.citationType,
         versionId: section.documentVersionId,
@@ -2546,6 +3259,7 @@ export class DocumentService {
     });
 
     return {
+      messageId: citation.assistantMessageId,
       citationId: citation.id,
       citationType: citation.citationType,
       versionId: chunk.documentVersionId,
@@ -2560,6 +3274,7 @@ export class DocumentService {
     versionId: string,
     highlightCitationId: string | undefined,
     projectRole: string,
+    actorUserId: string,
     preResolved?: Awaited<ReturnType<DocumentService["resolveHighlightCandidate"]>> | null
   ): Promise<TargetSection | null> {
     if (!highlightCitationId) {
@@ -2567,8 +3282,10 @@ export class DocumentService {
     }
 
     const candidate =
-      preResolved ?? (await this.resolveHighlightCandidate(projectId, documentId, highlightCitationId, projectRole));
+      preResolved ?? (await this.resolveHighlightCandidate(projectId, documentId, highlightCitationId, projectRole, actorUserId));
 
+    if (!(await authorizeLineage(this.prisma, projectId, actorUserId,
+      [[{ kind: "socrates_message", id: candidate.messageId }]]))[0]) throw unavailableEvidence();
     if (candidate.versionId !== versionId) {
       throw new AppError(
         409,
@@ -2598,13 +3315,15 @@ export class DocumentService {
       normalizedText: string;
       orderIndex: number;
     }>,
-    projectRole: string
+    projectRole: string,
+    actorUserId: string,
+    dependencies: LineageRef[]
   ) {
     if (sections.length === 0) {
       return [] satisfies SectionReadModel[];
     }
 
-    const overlays = await this.loadSectionOverlays(projectId, sections.map((section) => section.id), projectRole);
+    const overlays = await this.loadSectionOverlays(projectId, sections.map((section) => section.id), projectRole, actorUserId, dependencies);
 
     return sections.map((section) => ({
       sectionId: section.id,
@@ -2624,7 +3343,19 @@ export class DocumentService {
     }));
   }
 
-  private async loadSectionOverlays(projectId: string, sectionIds: string[], projectRole: string): Promise<SectionOverlayBundle> {
+  private async visibleChanges<T extends { specChangeProposalId: string; proposal: { decisionRecordId: string | null } }>(
+    projectId: string, actorUserId: string, links: T[], dependencies: LineageRef[]
+  ) {
+    const refs = (link: T) => [
+      { kind: "change_proposal", id: link.specChangeProposalId },
+      ...(link.proposal.decisionRecordId ? [{ kind: "decision_record", id: link.proposal.decisionRecordId }] : [])
+    ];
+    const visible = await filterLinked(this.prisma, projectId, actorUserId, links, refs);
+    for (const link of visible) dependencies.push(...refs(link));
+    return visible;
+  }
+
+  private async loadSectionOverlays(projectId: string, sectionIds: string[], projectRole: string, actorUserId: string, dependencies: LineageRef[]): Promise<SectionOverlayBundle> {
     if (sectionIds.length === 0) {
       return {
         markersBySection: {},
@@ -2634,7 +3365,7 @@ export class DocumentService {
       };
     }
 
-    const acceptedLinks = await this.prisma.specChangeLink.findMany({
+    const rawLinks = await this.prisma.specChangeLink.findMany({
       where: {
         projectId,
         linkType: "document_section",
@@ -2654,6 +3385,7 @@ export class DocumentService {
       }
     });
 
+    const acceptedLinks = await this.visibleChanges(projectId, actorUserId, rawLinks, dependencies);
     const proposalIds = uniqueStrings(acceptedLinks.map((link) => link.specChangeProposalId));
     const relatedLinks = proposalIds.length
       ? await this.prisma.specChangeLink.findMany({
@@ -2909,6 +3641,7 @@ export class DocumentService {
           status: string;
           parseRevision: number;
           parseConfidence: Prisma.Decimal | null;
+          parseWarningJson?: Prisma.JsonValue;
           sourceLabel: string | null;
           createdAt: Date;
           processedAt: Date | null;
@@ -2963,6 +3696,7 @@ export class DocumentService {
       mimeType?: string;
       parseRevision: number;
       parseConfidence: Prisma.Decimal | string | null;
+      parseWarningJson?: Prisma.JsonValue;
       sourceLabel: string | null;
       createdAt: Date;
       processedAt: Date | null;
@@ -2975,6 +3709,7 @@ export class DocumentService {
       mimeType: "mimeType" in version ? version.mimeType : null,
       parseRevision: version.parseRevision,
       parseConfidence: version.parseConfidence ? Number(version.parseConfidence) : null,
+      ...publicParseWarning(version.parseWarningJson),
       sourceLabel: version.sourceLabel,
       createdAt: version.createdAt.toISOString(),
       processedAt: version.processedAt?.toISOString() ?? null,

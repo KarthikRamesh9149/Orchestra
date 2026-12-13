@@ -1,8 +1,6 @@
 export {
-  acceptTimelineProposal,
   createProjectTimelineEvent,
-  getProjectTimeline,
-  rejectTimelineProposal
+  getProjectTimeline
 } from "../api";
 export { loadOperationalState } from "./operationalState";
 export type { OperationalState } from "./operationalState";

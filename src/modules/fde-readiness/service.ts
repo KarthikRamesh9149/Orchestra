@@ -5,11 +5,18 @@ import type { AppEnv } from "../../config/env.js";
 import type { AuditService } from "../audit/service.js";
 import type { ProjectService } from "../projects/service.js";
 import type { DecisionEngineeringLinkInput, FdeFindingQuery, RationaleTraceInput } from "./schemas.js";
+import { isDeepStrictEqual } from "node:util";
+import type { ActiveProjectAuthorization } from "../../lib/auth/authorization.js";
+import { implementationLink, linkProof, linkProviders, verifyDeliveryWrite } from "./link-proof.js";
+import { registryRef, visibleEngineering } from "../engineering-evidence/access.js";
+import { decisionLinkRef, sealLineage, sealProjectLineage, unavailableEvidence, type LineageRef } from "../../lib/retrieval/lineage.js";
+import { hasRecordedApproval } from "../../lib/retrieval/source-access.js";
 
 type Actor = { userId: string; orgId: string };
 type FindingType = "conflict" | "safe_to_touch" | "duplicate_work" | "live_working_signal";
 type EvidenceRow = {
   id: string;
+  updatedAt: Date;
   projectId: string;
   provider: string;
   sourceType: string;
@@ -152,20 +159,28 @@ export class FdeReadinessIntelligenceService {
   async createRationaleTrace(projectId: string, actor: Actor, input: RationaleTraceInput) {
     this.assertEnabled();
     const project = await this.loadProject(projectId, actor);
-    await this.audit("rationale_trace.requested", projectId, actor, { anchorType: input.anchorType, anchorRef: input.anchorRef });
+    await this.audit("rationale_trace.requested", projectId, actor, { anchorType: input.anchorType });
     const [evidence, decisions] = await Promise.all([this.loadEvidence(projectId, actor), this.loadAcceptedDecisions(projectId)]);
     const matching = evidence
       .filter((item) => evidenceMatchesAnchor(item, input.anchorType, input.anchorRef))
       .sort((a, b) => timestamp(a.occurredAt) - timestamp(b.occurredAt))
       .slice(0, 8);
-    const decision = decisions.find((row: any) => textIncludes(row.title, input.anchorRef) || textIncludes(row.statement, input.anchorRef));
+    const explicitDecision = input.anchorType === "decision" ? decisions.find(row=>row.id===input.anchorRef) : undefined;
+    const decision = explicitDecision ?? (input.includeWeakSemantic
+      ? decisions.find(row=>textIncludes(row.title,input.anchorRef) || textIncludes(row.statement,input.anchorRef)) : undefined);
     const hops = [
       ...matching.map((item, index) => this.evidenceHop(item, index + 1)),
-      ...(decision ? [this.decisionHop(decision, matching.length + 1)] : [])
+      ...(decision ? [this.decisionHop(decision, matching.length + 1, Boolean(explicitDecision))] : [])
     ].slice(0, 12);
     const status = hops.length > 1 ? "complete" : hops.length === 1 ? "partial" : "low_confidence";
-    const overallConfidence = decision ? "exact_link" : hops.length > 0 ? "unverified" : "weak_semantic";
-    const trace = await this.prisma.fdeRationaleTrace.create({
+    const overallConfidence = explicitDecision ? "exact_link" : decision ? "weak_semantic" : hops.length > 0 ? "unverified" : "weak_semantic";
+    const trace = await this.prisma.$transaction(async tx => {
+      const __lineage = await sealLineage(tx,projectId,actor.userId,[
+        {kind:"project",id:projectId}, ...matching.map(registryRef),
+        ...(decision ? [{kind:"decision_record",id:decision.id}] : [])
+      ]);
+      await sealProjectLineage(tx,projectId,__lineage.refs);
+      const saved = await tx.fdeRationaleTrace.create({
       data: {
         orgId: project.orgId,
         projectId,
@@ -178,13 +193,15 @@ export class FdeReadinessIntelligenceService {
         openTargetsJson: redactJson(hops.map((hop) => hop.openTargetJson)),
         limitationsJson: traceLimitations(status, overallConfidence),
         warningsJson: [NOTICE, "Weak semantic links are possible related rationale, not confirmed cause."],
-        metadataJson: { readOnly: true, truthMutationAllowed: false },
+        metadataJson: { readOnly: true, truthMutationAllowed: false, hopCount:hops.length, __lineage },
         createdByUserId: actor.userId
       }
     });
-    for (const hop of hops) {
-      await this.prisma.fdeRationaleTraceHop.create({ data: { ...hop, traceId: trace.id, projectId } });
-    }
+      for (const hop of hops) {
+        await tx.fdeRationaleTraceHop.create({ data: { ...hop, traceId: saved.id, projectId } });
+      }
+      return saved;
+    }, {isolationLevel:"RepeatableRead"});
     await this.audit(status === "low_confidence" ? "rationale_trace.low_confidence" : status === "partial" ? "rationale_trace.partial" : "rationale_trace.created", projectId, actor, { traceId: trace.id, status });
     return this.getRationaleTrace(projectId, trace.id, actor);
   }
@@ -193,7 +210,8 @@ export class FdeReadinessIntelligenceService {
     this.assertEnabled();
     await this.loadProject(projectId, actor);
     const traces = await this.prisma.fdeRationaleTrace.findMany({ where: { projectId, orgId: actor.orgId, archivedAt: null }, orderBy: { generatedAt: "desc" }, take: 100 });
-    return this.baseCollection(projectId, traces.map((trace: any) => this.traceDto(trace, [])));
+    const visible = await visibleEngineering(this.prisma,projectId,actor.userId,traces,row=>[{kind:"fde_trace",id:row.id}]);
+    return this.baseCollection(projectId, visible.map(trace => this.traceDto(trace, [])));
   }
 
   async getRationaleTrace(projectId: string, traceId: string, actor: Actor) {
@@ -203,76 +221,133 @@ export class FdeReadinessIntelligenceService {
       where: { id: traceId, projectId, orgId: actor.orgId, archivedAt: null },
       include: { hops: { orderBy: { hopOrder: "asc" } } }
     });
-    if (!trace) throw new AppError(404, "Rationale trace not found", "rationale_trace_not_found");
+    if (!trace || !(await visibleEngineering(this.prisma,projectId,actor.userId,[trace],row=>[{kind:"fde_trace",id:row.id}])).length)
+      throw new AppError(404, "Rationale trace not found", "rationale_trace_not_found");
     return { ...this.traceDto(trace, trace.hops), readOnly: true, truthMutationAllowed: false };
   }
 
-  async createDecisionEngineeringLink(projectId: string, actor: Actor, input: DecisionEngineeringLinkInput) {
+  async createDecisionEngineeringLink(projectId: string, actor: Actor, input: DecisionEngineeringLinkInput,
+    initialGrant?: ActiveProjectAuthorization) {
     this.assertEnabled();
-    const project = await this.loadProject(projectId, actor);
-    const decision = await this.prisma.decisionRecord.findFirst({ where: { id: input.decisionId, projectId, status: "accepted" } });
-    if (!decision) throw new AppError(404, "Accepted decision not found", "accepted_decision_not_found");
+    const member = await this.projectService.ensureProjectAccess(projectId, actor.userId);
+    const base = initialGrant ?? member;
+    if (!base.isActive || base.projectId !== projectId || base.userId !== actor.userId ||
+        base.projectRole === "client" || base.id !== member.id || base.projectRole !== member.projectRole ||
+        base.canApproveTruthChanges !== member.canApproveTruthChanges) throw unavailableEvidence();
+    const grant: ActiveProjectAuthorization = { id: base.id, projectId, userId: actor.userId,
+      projectRole: base.projectRole, canApproveTruthChanges: base.canApproveTruthChanges, isActive: true };
+    await sealLineage(this.prisma, projectId, actor.userId, [{ kind: "project", id: projectId }]);
+    await this.prisma.project.findFirstOrThrow({ where: { id: projectId, orgId: actor.orgId }, select: { id: true } });
+    const targetRef = redact(input.targetRef);
+    if (targetRef !== input.targetRef) throw new AppError(400, "Use a target without credentials", "decision_target_invalid");
+    const key = { projectId, decisionId: input.decisionId, targetType: input.targetType, targetRef,
+      relationshipType: input.relationshipType };
+    const where = { projectId_decisionId_targetType_targetRef_relationshipType: key };
+    const observed = await this.prisma.fdeDecisionEngineeringLink.findUnique({ where });
+    const expected = await this.prepareLink(this.prisma, projectId, actor, input, targetRef);
+    const lock = "decision-link:" + JSON.stringify([projectId.toLowerCase(), input.decisionId.toLowerCase(),
+      input.targetType, targetRef, input.relationshipType]);
+    return this.prisma.$transaction(async tx => {
+      // Serialize first inserts too. Lock the existing row before checking
+      // for receipt pins. Issuance takes a shared lock on the same row.
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lock}, 0))::text`;
+      await tx.$queryRaw`SELECT id FROM fde_decision_engineering_links
+        WHERE project_id=${projectId}::uuid AND decision_id=${input.decisionId}::uuid
+        AND target_type=${input.targetType} AND target_ref=${targetRef}
+        AND relationship_type=${input.relationshipType} FOR UPDATE`;
+      const previous = await tx.fdeDecisionEngineeringLink.findUnique({ where });
+      if (previous && (previous.orgId !== actor.orgId || previous.archivedAt)) throw unavailableEvidence();
+      // Older upserts persisted [] on a retry instead of the generated
+      // defaults. Do not rewrite these historical bytes just to normalize
+      // them. Explicit nonempty request fields must still match exactly.
+      const implicit = new Set([
+        ...(!input.citations.length ? ["citationsJson"] : []),
+        ...(!input.openTargets.length ? ["openTargetsJson"] : []),
+        ...(!input.limitations.length ? ["limitationsJson"] : [])
+      ]);
+      const replay = previous && Object.entries(expected.data).every(([name, value]) => {
+        const stored = Reflect.get(previous, name);
+        return isDeepStrictEqual(stored, value) || implicit.has(name) && Array.isArray(stored) && !stored.length;
+      });
+      let row = previous;
+      if (!replay) {
+        // A sequential edit can complete an unfinished evidence set. A
+        // competing edit cannot silently replace what this request reviewed.
+        if (!isDeepStrictEqual(previous, observed) || (previous && await tx.decisionReceipt.findFirst({
+          where: { orgId: actor.orgId, projectId, decisionRecordId: key.decisionId,
+            receiptJson: { path: ["__lineage", "refs"], array_contains: [{ kind: "fde_link", id: previous.id }] } },
+          select: { id: true }
+        }))) throw new AppError(409, "This link changed or supports an issued receipt.", "decision_link_conflict");
+        row = await tx.fdeDecisionEngineeringLink.upsert({
+          where, create: { ...key, orgId: actor.orgId, createdByUserId: actor.userId, ...expected.data },
+          update: expected.data
+        });
+        await this.auditService.recordWithClient(tx, { orgId: actor.orgId, projectId, actorUserId: actor.userId,
+          eventType: previous ? "decision_engineering_link.updated" : "decision_engineering_link.created",
+          entityType: "fde_readiness", entityId: row.id,
+          payload: { decisionId: key.decisionId, targetType: key.targetType } });
+      }
+      if (!row) throw unavailableEvidence();
+      const result = { ...this.decisionLinkDto(row), readOnly: true, truthMutationAllowed: false };
+      return verifyDeliveryWrite(tx, actor.orgId, grant, expected.refs, false, async () => {
+        const current = await this.prepareLink(tx, projectId, actor, input, targetRef);
+        if (!isDeepStrictEqual(current, expected)) throw unavailableEvidence();
+        return result;
+      });
+    }, { isolationLevel: "ReadCommitted", timeout: 15_000 });
+  }
+
+  private async prepareLink(db: Prisma.TransactionClient, projectId: string, actor: Actor,
+    input: DecisionEngineeringLinkInput, targetRef: string) {
+    const decision = await db.decisionRecord.findFirst({ where: { id: input.decisionId, projectId, status: "accepted" } });
+    if (!decision || decision.id !== input.decisionId || !hasRecordedApproval(decision))
+      throw new AppError(404, "Accepted decision not found", "accepted_decision_not_found");
+    const refs:LineageRef[] = [{kind:"decision_record",id:decision.id}];
     if (input.evidenceIds.length > 0) {
       const [engineeringEvidence, githubEvidence] = await Promise.all([
-        this.prisma.engineeringEvidenceItem.findMany({
-          where: { projectId, id: { in: input.evidenceIds }, archivedAt: null },
+        db.engineeringEvidenceItem.findMany({
+          where: { projectId, orgId: actor.orgId, id: { in: input.evidenceIds }, archivedAt: null },
           select: { id: true }
         }),
-        this.prisma.gitHubEngineeringEvidence.findMany({
-          where: { projectId, id: { in: input.evidenceIds }, evidenceStatus: "active" },
+        db.gitHubEngineeringEvidence.findMany({
+          where: { projectId, orgId: actor.orgId, id: { in: input.evidenceIds }, evidenceStatus: "active" },
           select: { id: true }
         })
       ]);
       const resolvedIds = new Set([...engineeringEvidence, ...githubEvidence].map((item) => item.id));
       const unresolvedIds = input.evidenceIds.filter((id) => !resolvedIds.has(id));
-      if (unresolvedIds.length > 0) {
+      if (unresolvedIds.length > 0 || resolvedIds.size !== engineeringEvidence.length + githubEvidence.length) {
         throw new AppError(400, "Every linked evidence ID must resolve to active evidence in this project", "decision_evidence_invalid");
       }
+      refs.push(...engineeringEvidence.map(row=>({kind:"engineering_evidence",id:row.id})),
+        ...githubEvidence.map(row=>({kind:"github_evidence",id:row.id})));
     }
-    const row = await this.prisma.fdeDecisionEngineeringLink.upsert({
-      where: {
-        projectId_decisionId_targetType_targetRef_relationshipType: {
-          projectId,
-          decisionId: input.decisionId,
-          targetType: input.targetType,
-          targetRef: input.targetRef,
-          relationshipType: input.relationshipType
-        }
-      },
-      create: {
-        orgId: project.orgId,
-        projectId,
-        decisionId: input.decisionId,
-        targetType: input.targetType,
-        targetRef: redact(input.targetRef),
-        relationshipType: input.relationshipType,
-        confidence: input.confidence,
-        evidenceIdsJson: redactJson(input.evidenceIds),
-        citationsJson: redactJson(input.citations.length ? input.citations : [{ source: "decision_record", decisionId: input.decisionId }]),
-        openTargetsJson: redactJson(input.openTargets.length ? input.openTargets : [{ targetType: "decision_record", targetRef: { decisionRecordId: input.decisionId } }]),
-        limitationsJson: redactJson(input.limitations.length ? input.limitations : ["Decision engineering links connect existing accepted decisions to engineering evidence; they do not create accepted decisions."]),
-        metadataJson: redactJson(input.metadata),
-        createdByUserId: actor.userId
-      },
-      update: {
-        confidence: input.confidence,
-        evidenceIdsJson: redactJson(input.evidenceIds),
-        citationsJson: redactJson(input.citations),
-        openTargetsJson: redactJson(input.openTargets),
-        limitationsJson: redactJson(input.limitations),
-        metadataJson: redactJson(input.metadata),
-        archivedAt: null
-      }
-    });
-    await this.audit("decision_engineering_link.created", projectId, actor, { decisionId: input.decisionId, targetType: input.targetType, targetRef: input.targetRef });
-    return { ...this.decisionLinkDto(row), readOnly: true, truthMutationAllowed: false };
+    const __lineage = await sealLineage(db,projectId,actor.userId,refs);
+    await sealProjectLineage(db,projectId,__lineage.refs);
+    const subject = { orgId: actor.orgId, projectId, decisionId: decision.id, targetType: input.targetType,
+      targetRef, relationshipType: input.relationshipType, confidence: input.confidence,
+      evidenceIdsJson: input.evidenceIds, metadataJson: { __lineage } };
+    const [providers] = implementationLink(subject)
+      ? await linkProviders(db, projectId, actor.orgId, [subject]) : [[]];
+    const metadataJson = redactJson({ ...input.metadata, __lineage,
+      __delivery: providers.length ? linkProof(subject, providers) : null });
+    return { refs: __lineage.refs, data: {
+      confidence: input.confidence, evidenceIdsJson: redactJson(input.evidenceIds),
+      citationsJson: redactJson(input.citations.length ? input.citations : [{ source: "decision_record", decisionId: input.decisionId }]),
+      openTargetsJson: redactJson(input.openTargets.length ? input.openTargets :
+        [{ targetType: "decision_record", targetRef: { decisionRecordId: input.decisionId } }]),
+      limitationsJson: redactJson(input.limitations.length ? input.limitations :
+        ["Decision engineering links connect existing accepted decisions to engineering evidence; they do not create accepted decisions."]),
+      metadataJson
+    } };
   }
 
   async listDecisionEngineeringLinks(projectId: string, actor: Actor) {
     this.assertEnabled();
     await this.loadProject(projectId, actor);
     const rows = await this.prisma.fdeDecisionEngineeringLink.findMany({ where: { projectId, orgId: actor.orgId, archivedAt: null }, orderBy: { updatedAt: "desc" }, take: 200 });
-    return this.baseCollection(projectId, rows.map((row: any) => this.decisionLinkDto(row)));
+    const visible = await visibleEngineering(this.prisma,projectId,actor.userId,rows,row=>[decisionLinkRef(row)]);
+    return this.baseCollection(projectId, visible.map(row=>this.decisionLinkDto(row)));
   }
 
   private async runRefresh(projectId: string, actor: Actor, runType: string, build: (evidence: EvidenceRow[]) => FindingInput[]) {
@@ -287,8 +362,8 @@ export class FdeReadinessIntelligenceService {
       await this.prisma.fdeReadinessRun.update({ where: { id: run.id }, data: { status: "completed", finishedAt: new Date(), countsJson: counts } });
       await this.audit(`${auditPrefix(runType)}.refresh_completed`, projectId, actor, { runId: run.id, counts });
       return { projectId, runId: run.id, status: "completed", counts, ...this.baseFlags() };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "FDE readiness refresh failed";
+    } catch {
+      const message = "FDE readiness refresh failed";
       await this.prisma.fdeReadinessRun.update({ where: { id: run.id }, data: { status: "failed", finishedAt: new Date(), errorsJson: [{ message: message.slice(0, 500) }] } });
       await this.audit(`${auditPrefix(runType)}.refresh_failed`, projectId, actor, { runId: run.id, error: message.slice(0, 200) });
       throw new AppError(500, "FDE readiness refresh failed", "fde_readiness_refresh_failed");
@@ -434,7 +509,7 @@ export class FdeReadinessIntelligenceService {
       reasonsJson: redactJson(finding.reasons),
       limitationsJson: redactJson(finding.limitations ?? []),
       warningsJson: redactJson([NOTICE, NO_WRITE_NOTICE, ...(finding.warnings ?? [])]),
-      metadataJson: redactJson(finding.metadata ?? {}),
+      metadataJson: redactJson({...finding.metadata,__lineage:{v:1,refs:finding.evidence.map(registryRef)}}),
       createdByUserId: actor.userId,
       archivedAt: null,
       dismissedAt: null
@@ -445,7 +520,7 @@ export class FdeReadinessIntelligenceService {
       update: data
     });
     if (finding.findingType === "conflict") await this.audit("conflict_radar.finding_created", project.id, actor, { findingId: row.id, findingSubType: finding.findingSubType, severity: finding.severity });
-    if (finding.findingType === "safe_to_touch") await this.audit("safe_to_touch.signal_created", project.id, actor, { findingId: row.id, targetKind: finding.targetKind, targetRef: finding.targetRef });
+    if (finding.findingType === "safe_to_touch") await this.audit("safe_to_touch.signal_created", project.id, actor, { findingId: row.id, targetKind: finding.targetKind });
     if (finding.findingType === "duplicate_work") await this.audit("duplicate_work.finding_created", project.id, actor, { findingId: row.id, findingSubType: finding.findingSubType });
     if (finding.findingType === "live_working_signal") await this.audit("live_working_map.signal_created", project.id, actor, { findingId: row.id, targetKind: finding.targetKind });
     return row;
@@ -469,7 +544,8 @@ export class FdeReadinessIntelligenceService {
       orderBy: [{ updatedAt: "desc" }],
       take: Math.min(query.limit * 5, 1000)
     });
-    const sortedRows = rows
+    const visible = await visibleEngineering(this.prisma,projectId,actor.userId,rows,row=>[{kind:"fde_finding",id:row.id}]);
+    const sortedRows = visible
       .sort((a: any, b: any) => severityRank(b.severity) - severityRank(a.severity) || timestamp(b.updatedAt) - timestamp(a.updatedAt))
       .slice(0, query.limit);
     return this.baseCollection(projectId, sortedRows.map((row: any) => this.findingDto(row)));
@@ -477,6 +553,7 @@ export class FdeReadinessIntelligenceService {
 
   private async loadProject(projectId: string, actor: Actor) {
     await this.projectService.ensureProjectAccess(projectId, actor.userId);
+    await sealLineage(this.prisma,projectId,actor.userId,[{kind:"project",id:projectId}]);
     return this.prisma.project.findFirstOrThrow({ where: { id: projectId, orgId: actor.orgId }, select: { id: true, orgId: true } });
   }
 
@@ -487,18 +564,18 @@ export class FdeReadinessIntelligenceService {
       orderBy: [{ occurredAt: "desc" }, { updatedAt: "desc" }],
       take: this.env.FDE_READINESS_MAX_EVIDENCE_ITEMS
     })) as unknown as EvidenceRow[];
-    if (!this.env.MVP_MODE) return rows;
-    const filtered = rows.filter((row) => isMvpVisibleProvider(row));
+    const filtered = this.env.MVP_MODE ? rows.filter(row => isMvpVisibleProvider(row)) : rows;
     if (filtered.length !== rows.length) {
       await this.audit("readiness_intelligence.disabled_provider_evidence_excluded", projectId, actor, {
         excludedCount: rows.length - filtered.length
       });
     }
-    return filtered;
+    return visibleEngineering(this.prisma,projectId,actor.userId,filtered,row=>[registryRef(row)]);
   }
 
   private async loadAcceptedDecisions(projectId: string) {
-    return this.prisma.decisionRecord.findMany({ where: { projectId, status: "accepted" }, orderBy: { acceptedAt: "desc" }, take: 50 });
+    const rows = await this.prisma.decisionRecord.findMany({ where: { projectId, status: "accepted" }, orderBy: { acceptedAt: "desc" }, take: 50 });
+    return rows.filter(hasRecordedApproval);
   }
 
   private evidenceHop(row: EvidenceRow, hopOrder: number) {
@@ -520,17 +597,17 @@ export class FdeReadinessIntelligenceService {
     };
   }
 
-  private decisionHop(decision: any, hopOrder: number) {
+  private decisionHop(decision: any, hopOrder: number, exact: boolean) {
     return {
       hopOrder,
       hopType: "decision",
       sourceType: "decision_record",
       sourceRef: decision.id,
       title: redact(decision.title),
-      excerpt: redact(decision.statement ?? decision.sourceSummary ?? "").slice(0, 1000),
+      excerpt: redact(decision.statement ?? "").slice(0, 1000),
       actor: decision.acceptedBy,
       occurredAt: decision.acceptedAt,
-      confidence: "exact_link",
+      confidence: exact ? "exact_link" : "weak_semantic",
       citationJson: redactJson({ source: "accepted_decision", decisionRecordId: decision.id }),
       openTargetJson: redactJson({ targetType: "decision_record", targetRef: { decisionRecordId: decision.id } }),
       inclusionReason: "Accepted decision text matched the requested anchor.",

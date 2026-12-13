@@ -32,7 +32,8 @@ const validInvite = {
 
 function createPrisma(
   existingUser: Record<string, unknown> | null = null,
-  invitation: Record<string, any> = validInvite
+  invitation: Record<string, any> = validInvite,
+  grant: { globalRole: string; workspaceRoleDefault: string } | null = { globalRole: "member", workspaceRoleDefault: "dev" }
 ) {
   const prisma = {
     projectJoinCode: {
@@ -43,10 +44,7 @@ function createPrisma(
       findUnique: vi.fn(async () => existingUser),
       create: vi.fn(async ({ data }: any) => ({ id: "55555555-5555-4555-8555-555555555555", isActive: true, ...data }))
     },
-    organizationMembership: {
-      findUnique: vi.fn(async () => null),
-      upsert: vi.fn(async ({ create }: any) => ({ id: "66666666-6666-4666-8666-666666666666", isActive: true, ...create }))
-    },
+    organizationMembership: { createMany: vi.fn(async () => ({ count: 1 })) },
     projectMember: {
       findUnique: vi.fn(async () => null),
       upsert: vi.fn(async () => ({ id: "77777777-7777-4777-8777-777777777777" }))
@@ -55,6 +53,10 @@ function createPrisma(
       create: vi.fn(async ({ data }: any) => ({ id: "88888888-8888-4888-8888-888888888888", ...data }))
     },
     refreshToken: { create: vi.fn(async () => undefined) },
+    $queryRaw: vi.fn(async (sql: TemplateStringsArray) =>
+      sql[0].includes("FROM projects") ? [invitation.project] :
+      sql[0].includes("FROM organization_memberships") ? (grant ? [grant] : []) :
+      [{ id: "authorized" }]),
     $transaction: vi.fn(async (callback: any) => callback(prisma))
   } as any;
   return prisma;
@@ -105,7 +107,10 @@ describe("durable invitation completion", () => {
       })
     });
     expect(prisma.user.create.mock.calls[0][0].data.passwordHash).not.toBeNull();
-    expect(prisma.organizationMembership.upsert).toHaveBeenCalled();
+    expect(prisma.organizationMembership.createMany).toHaveBeenCalledWith({
+      data: expect.objectContaining({ organizationId: validInvite.orgId, globalRole: "member", workspaceRoleDefault: "dev" }),
+      skipDuplicates: true
+    });
     expect(prisma.projectMember.upsert).toHaveBeenCalled();
     expect(prisma.projectJoinCodeRedemption.create).toHaveBeenCalled();
     expect(prisma.projectJoinCode.updateMany).toHaveBeenCalledWith(expect.objectContaining({
@@ -117,18 +122,69 @@ describe("durable invitation completion", () => {
     });
   });
 
+  const existingUser = {
+    id: "99999999-9999-4999-8999-999999999999",
+    orgId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    email: "invitee@example.com",
+    normalizedEmail: "invitee@example.com",
+    passwordHash: "$2b$08$wiPjiOQcgiXB2J2UIrCVWug6AjOqbysInKRlkKvr1LMsW6FVMceAe",
+    displayName: "Existing User",
+    globalRole: "member",
+    workspaceRoleDefault: "dev",
+    isActive: true
+  };
+
+  it("does not restore suspended organization rights through a project invitation", async () => {
+    const prisma = createPrisma(existingUser, validInvite, null);
+    prisma.organizationMembership.createMany.mockResolvedValue({ count: 0 });
+    const service = new AuthService(prisma, env, { recordWithClient: vi.fn() } as any);
+    await expect(service.redeemInvitationForExistingAccount({
+      email: validInvite.invitedEmail, password: "Password123!", code: "ORCH-ABC123-DEF456"
+    })).rejects.toMatchObject({ statusCode: 403, code: "auth_membership_inactive" });
+    expect(prisma.projectMember.upsert).not.toHaveBeenCalled();
+    expect(prisma.projectJoinCodeRedemption.create).not.toHaveBeenCalled();
+    expect(prisma.refreshToken.create).not.toHaveBeenCalled();
+  });
+
+  it("keeps project manager redemption separate from the workspace default", async () => {
+    const prisma = createPrisma(existingUser, { ...validInvite, projectRole: "manager" });
+    prisma.organizationMembership.createMany.mockResolvedValue({ count: 0 });
+    const service = new AuthService(prisma, env, { recordWithClient: vi.fn() } as any);
+    const result = await service.redeemInvitationForExistingAccount({
+      email: validInvite.invitedEmail, password: "Password123!", code: "ORCH-ABC123-DEF456"
+    });
+    expect(jwt.decode(result.accessToken)).toMatchObject({ globalRole: "member", workspaceRoleDefault: "dev" });
+    expect(prisma.projectMember.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      create: expect.objectContaining({ projectRole: "manager" })
+    }));
+  });
+
+  it("does not elevate an existing workspace client through an internal invitation", async () => {
+    const prisma = createPrisma(existingUser, validInvite, { globalRole: "member", workspaceRoleDefault: "client" });
+    prisma.organizationMembership.createMany.mockResolvedValue({ count: 0 });
+    const service = new AuthService(prisma, env, { recordWithClient: vi.fn() } as any);
+    await expect(service.redeemInvitationForExistingAccount({
+      email: validInvite.invitedEmail, password: "Password123!", code: "ORCH-ABC123-DEF456"
+    })).rejects.toMatchObject({ statusCode: 403, code: "client_internal_access_forbidden" });
+    expect(prisma.projectMember.upsert).not.toHaveBeenCalled();
+    expect(prisma.projectJoinCodeRedemption.create).not.toHaveBeenCalled();
+    expect(prisma.refreshToken.create).not.toHaveBeenCalled();
+  });
+
+  it("requires an invitation newer than the inactive project grant at consumption", async () => {
+    const prisma = createPrisma(existingUser);
+    const removed = new Date();
+    prisma.projectMember.findUnique.mockResolvedValue({ isActive: false, updatedAt: removed });
+    prisma.projectJoinCode.updateMany.mockImplementation(async ({ where }: any) =>
+      ({ count: where.createdAt?.gt === removed ? 0 : 1 }));
+    const service = new AuthService(prisma, env, { recordWithClient: vi.fn() } as any);
+    await expect(service.redeemInvitationForExistingAccount({
+      email: validInvite.invitedEmail, password: "Password123!", code: "ORCH-ABC123-DEF456"
+    })).rejects.toMatchObject({ code: "join_code_unavailable" });
+    expect(prisma.refreshToken.create).not.toHaveBeenCalled();
+  });
+
   it("requires an existing account password before atomically redeeming into the invited organization", async () => {
-    const existingUser = {
-      id: "99999999-9999-4999-8999-999999999999",
-      orgId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-      email: "invitee@example.com",
-      normalizedEmail: "invitee@example.com",
-      passwordHash: "$2b$08$wiPjiOQcgiXB2J2UIrCVWug6AjOqbysInKRlkKvr1LMsW6FVMceAe",
-      displayName: "Existing User",
-      globalRole: "member",
-      workspaceRoleDefault: "dev",
-      isActive: true
-    };
     const prisma = createPrisma(existingUser);
     const service = new AuthService(prisma, env, { record: vi.fn(), recordWithClient: vi.fn() } as any);
 
@@ -139,7 +195,7 @@ describe("durable invitation completion", () => {
     });
 
     expect(prisma.user.create).not.toHaveBeenCalled();
-    expect(prisma.organizationMembership.upsert).toHaveBeenCalled();
+    expect(prisma.organizationMembership.createMany).toHaveBeenCalledWith(expect.objectContaining({ skipDuplicates: true }));
     expect(prisma.projectMember.upsert).toHaveBeenCalled();
     expect(prisma.projectJoinCodeRedemption.create).toHaveBeenCalledWith({
       data: expect.objectContaining({ userId: existingUser.id, joinCodeId: validInvite.id })

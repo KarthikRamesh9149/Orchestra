@@ -1,3 +1,4 @@
+import { requireReviewedDigest } from "../changes/decision-snapshot.js";
 import type { FastifyPluginAsync } from "fastify";
 import {
   internalAuthGuard as authGuard,
@@ -59,7 +60,8 @@ export const registerChangeProposalRoutes: FastifyPluginAsync = async (app) => {
       const proposal = await request.appContext.services.changeProposalService.accept(
         params.projectId,
         params.proposalId,
-        request.authUser!.userId
+        request.authUser!.userId,
+        requireReviewedDigest(request.body)
       );
       return { data: proposal, meta: null, error: null };
     })
@@ -74,7 +76,8 @@ export const registerChangeProposalRoutes: FastifyPluginAsync = async (app) => {
       const proposal = await request.appContext.services.changeProposalService.reject(
         params.projectId,
         params.proposalId,
-        request.authUser!.userId
+        request.authUser!.userId,
+        requireReviewedDigest(request.body)
       );
       return { data: proposal, meta: null, error: null };
     })

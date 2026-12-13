@@ -32,7 +32,8 @@ export function runMatchesEvidence(run: { commitSha: string | null; prUrl: strin
   let repository: string | null = null;
   try {
     const url = new URL(run.prUrl ?? "");
-    if (url.hostname === "github.com" && /^\/[^/]+\/[^/]+\/pull\/\d+\/?$/.test(url.pathname)) {
+    if (url.protocol === "https:" && url.host === "github.com" && !url.username && !url.password &&
+        /^\/[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9]\d*\/?$/.test(url.pathname)) {
       repository = url.pathname.split("/").slice(1, 3).join("/");
     }
   } catch { /* Missing repository identity cannot certify delivery. */ }

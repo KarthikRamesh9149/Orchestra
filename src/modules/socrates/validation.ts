@@ -1,3 +1,8 @@
+import { contextIndexInclude, currentContextChunk } from "../../lib/retrieval/context-chunks.js";
+import { authorizeLineage, withoutLineage, type Lineage } from "../../lib/retrieval/lineage.js";
+import { readDashboardEvidence } from "../../lib/retrieval/dashboard-evidence.js";
+import { lineageDigest } from "../../lib/retrieval/lineage-digest.js";
+import { authorizeDocumentEvidence, canReadCommunicationChunk, hasRecordedApproval, canReadCommunicationMessage, readableCommunicationSelect, readableCommunicationWhere } from "../../lib/retrieval/source-access.js";
 import type { EvidenceCard } from "../../lib/retrieval/evidence-pack.js";
 import { liveDocArtifactSchema } from "../live-doc/schemas.js";
 import { citationSchema, openTargetRefSchema, type CitationSchema, type OpenTargetRef } from "./schemas.js";
@@ -20,6 +25,8 @@ export interface ValidationDrop {
 }
 
 export interface CitationValidationInput {
+  actorUserId?: string;
+  seal?: Lineage;
   citations: unknown[];
   evidenceCards: EvidenceCard[];
   projectId: string;
@@ -33,6 +40,8 @@ export interface CitationValidationResult {
 }
 
 export interface OpenTargetValidationInput {
+  actorUserId?: string;
+  seal?: Lineage;
   targets: unknown[];
   citations: CitationSchema[];
   evidenceCards: EvidenceCard[];
@@ -162,7 +171,7 @@ export class CitationValidationService {
         dropped.push({ refId: citation.refId, reason: "client_forbidden" });
         continue;
       }
-      const existence = await this.validateExistence(citation, input.projectId, input.isClientContext, input.intent);
+      const existence = await this.validateExistence(citation, input);
       if (!existence.valid) {
         dropped.push({ refId: citation.refId, reason: existence.reason });
         continue;
@@ -179,10 +188,9 @@ export class CitationValidationService {
 
   private async validateExistence(
     citation: CitationSchema,
-    projectId: string,
-    isClientContext: boolean,
-    intent: RetrievalIntent
+    input: CitationValidationInput
   ): Promise<{ valid: true } | { valid: false; reason: ValidationDropReason }> {
+    const { projectId, isClientContext, intent } = input;
     switch (citation.type) {
       case "live_doc_section": {
         const artifact = await this.prisma.artifactVersion.findFirst({
@@ -190,7 +198,7 @@ export class CitationValidationService {
           orderBy: { versionNumber: "desc" },
         });
         if (!artifact) return { valid: false, reason: "missing_or_deleted" };
-        const payload = liveDocArtifactSchema.parse(artifact.payloadJson);
+        const payload = liveDocArtifactSchema.parse(withoutLineage(artifact.payloadJson));
         return payload.sections.some((section) => section.sectionKey === citation.refId)
           ? { valid: true }
           : { valid: false, reason: "missing_or_deleted" };
@@ -232,13 +240,8 @@ export class CitationValidationService {
         if (!isCurrentParsedChunk(chunk)) {
           return { valid: false, reason: "stale_or_not_current" };
         }
-        const driveFile = await this.prisma.projectDriveFile.findFirst({
-          where: { projectId, OR: [{ documentVersionId: chunk.documentVersionId }, { documentId: chunk.documentVersion.documentId }] }
-        });
-        if (!driveFile) return { valid: false, reason: "missing_or_deleted" };
-        if (!(await isDriveFileAllowedBySelectedRoots(this.prisma, projectId, driveFile))) {
-          return { valid: false, reason: "missing_or_deleted" };
-        }
+        const [bound] = await authorizeDocumentEvidence(this.prisma, projectId, [chunk]);
+        if (!bound?.driveFile) return { valid: false, reason: "missing_or_deleted" };
         if (isClientContext && chunk.documentVersion.document.visibility !== "shared_with_client") {
           return { valid: false, reason: "client_forbidden" };
         }
@@ -246,9 +249,9 @@ export class CitationValidationService {
       }
       case "message": {
         const message = await this.prisma.communicationMessage.findFirst({
-          where: { id: citation.refId, projectId, isDeletedByProvider: false },
+          where: { id: citation.refId, ...readableCommunicationWhere(projectId) }, select: readableCommunicationSelect
         });
-        return message ? { valid: true } : { valid: false, reason: "missing_or_deleted" };
+        return message && canReadCommunicationMessage(message) ? { valid: true } : { valid: false, reason: "missing_or_deleted" };
       }
       case "brain_node": {
         const node = await this.prisma.brainNode.findFirst({ where: { id: citation.refId, projectId } });
@@ -277,7 +280,7 @@ export class CitationValidationService {
           where: { id: citation.refId, projectId },
         });
         if (!proposal) return { valid: false, reason: "missing_or_deleted" };
-        if (intent === "current_truth" && proposal.status !== "accepted") {
+        if ((intent === "current_truth" || proposal.status === "accepted") && !hasRecordedApproval(proposal)) {
           return { valid: false, reason: "not_accepted_truth" };
         }
         return { valid: true };
@@ -285,22 +288,26 @@ export class CitationValidationService {
       case "decision_record": {
         const decision = await this.prisma.decisionRecord.findFirst({ where: { id: citation.refId, projectId } });
         if (!decision) return { valid: false, reason: "missing_or_deleted" };
-        if (intent === "current_truth" && decision.status !== "accepted") {
+        if ((intent === "current_truth" || decision.status === "accepted") && !hasRecordedApproval(decision)) {
           return { valid: false, reason: "not_accepted_truth" };
         }
         return { valid: true };
       }
       case "dashboard_snapshot": {
         const snapshot = await this.prisma.dashboardSnapshot.findFirst({
-          where: {
-            id: citation.refId,
-            OR: [
-              { projectId },
-              { projectId: null, scope: "general", organization: { projects: { some: { id: projectId } } } },
-            ],
-          },
+          where: { id: citation.refId, projectId, scope: "project" },
+          select: { id: true, computedAt: true, payloadJson: true }
         });
-        return snapshot ? { valid: true } : { valid: false, reason: "missing_or_deleted" };
+        if (!snapshot) return { valid: false, reason: "missing_or_deleted" };
+        // A shared presentation can contain personal data. Only the bounded,
+        // source-backed projection supplied to this turn is citable.
+        const pin = input.seal?.refs.find(r => r.kind === "dashboard" && r.id === citation.refId && r.hash);
+        if (!pin || !input.actorUserId || !readDashboardEvidence(projectId, snapshot) ||
+            pin.hash !== lineageDigest(snapshot) ||
+            !(await authorizeLineage(this.prisma, projectId, input.actorUserId, [[pin]]))[0]) {
+          return { valid: false, reason: "stale_or_not_current" };
+        }
+        return { valid: true };
       }
       case "project_responsibility": {
         if (isClientContext) return { valid: false, reason: "client_forbidden" };
@@ -427,7 +434,7 @@ export class OpenTargetValidationService {
           orderBy: { versionNumber: "desc" },
         });
         if (!artifact) return { valid: false, reason: "missing_or_deleted" };
-        const payload = liveDocArtifactSchema.parse(artifact.payloadJson);
+        const payload = liveDocArtifactSchema.parse(withoutLineage(artifact.payloadJson));
         const sectionExists = payload.sections.some((section) => section.sectionKey === target.targetRef.sectionKey);
         if (!sectionExists) return { valid: false, reason: "missing_or_deleted" };
         if (target.targetRef.diagramId) {
@@ -474,33 +481,38 @@ export class OpenTargetValidationService {
         return chunk ? { valid: true } : { valid: false, reason: "not_backed_by_citation" };
       }
       case "google_drive_file": {
-        const file = await this.prisma.projectDriveFile.findFirst({
-          where: { id: target.targetRef.driveFileId, projectId: input.projectId }
+        const cited = input.citations.filter(c => c.type === "google_drive_document").map(c => c.refId);
+        if (!cited.length) return { valid: false, reason: "not_backed_by_citation" };
+        const rows = await this.prisma.documentChunk.findMany({
+          where: { projectId: input.projectId, id: { in: cited } },
+          include: { documentVersion: { include: { document: true } } }
         });
-        if (!file) return { valid: false, reason: "missing_or_deleted" };
-        if (!(await isDriveFileAllowedBySelectedRoots(this.prisma, input.projectId, file))) {
-          return { valid: false, reason: "missing_or_deleted" };
-        }
-        const hasDriveCitation = input.citations.some((citation) => citation.type === "google_drive_document");
-        return hasDriveCitation ? { valid: true } : { valid: false, reason: "not_backed_by_citation" };
+        const allowed = await authorizeDocumentEvidence(this.prisma, input.projectId, rows.filter(isCurrentParsedChunk));
+        const targetFile = target.targetRef;
+        const exact = allowed.some(row => row.driveFile && row.driveFile.id === targetFile.driveFileId &&
+          (!targetFile.driveProviderFileId || row.driveFile.driveFileId === targetFile.driveProviderFileId));
+        return exact ? { valid: true } : { valid: false, reason: "not_backed_by_citation" };
       }
       case "message": {
         if (!this.hasCitation(input, "message", target.targetRef.messageId)) {
           return { valid: false, reason: "not_backed_by_citation" };
         }
         const message = await this.prisma.communicationMessage.findFirst({
-          where: { id: target.targetRef.messageId, projectId: input.projectId, isDeletedByProvider: false },
+          where: { id: target.targetRef.messageId, ...readableCommunicationWhere(input.projectId) },
+          select: { id: true, ...readableCommunicationSelect }
         });
-        if (!message) return { valid: false, reason: "missing_or_deleted" };
+        if (!message || !canReadCommunicationMessage(message)) return { valid: false, reason: "missing_or_deleted" };
         if (target.targetRef.highlightChunkId) {
           const chunk = await this.prisma.communicationMessageChunk.findFirst({
             where: {
               id: target.targetRef.highlightChunkId,
               messageId: message.id,
               projectId: input.projectId,
+              message: readableCommunicationWhere(input.projectId),
             },
+            include: { message: true, thread: true, connector: true }
           });
-          return chunk ? { valid: true } : { valid: false, reason: "missing_or_deleted" };
+          return chunk && canReadCommunicationChunk(chunk) ? { valid: true } : { valid: false, reason: "missing_or_deleted" };
         }
         return { valid: true };
       }
@@ -515,13 +527,11 @@ export class OpenTargetValidationService {
         if (!thread) return { valid: false, reason: "missing_or_deleted" };
         const message = await this.prisma.communicationMessage.findFirst({
           where: {
-            id: { in: messageCitationIds },
-            threadId: thread.id,
-            projectId: input.projectId,
-            isDeletedByProvider: false,
-          },
+            id: { in: messageCitationIds }, threadId: thread.id,
+            ...readableCommunicationWhere(input.projectId)
+          }, select: readableCommunicationSelect
         });
-        return message ? { valid: true } : { valid: false, reason: "not_backed_by_citation" };
+        return message && canReadCommunicationMessage(message) ? { valid: true } : { valid: false, reason: "not_backed_by_citation" };
       }
       case "brain_node": {
         if (!this.hasCitation(input, "brain_node", target.targetRef.nodeId)) {
@@ -585,13 +595,14 @@ export class OpenTargetValidationService {
         if (!context) return { valid: false, reason: "missing_or_deleted" };
         if (target.targetRef.contextChunkId) {
           const chunk = await this.prisma.projectContextChunk.findFirst({
+            include: { contextEntry: { include: contextIndexInclude } },
             where: {
               id: target.targetRef.contextChunkId,
               contextEntryId: context.id,
               projectId: input.projectId
             }
           });
-          if (!chunk) return { valid: false, reason: "missing_or_deleted" };
+          if (!chunk || !currentContextChunk(chunk)) return { valid: false, reason: "missing_or_deleted" };
         }
         if (target.targetRef.attachmentId) {
           const attachment = await this.prisma.projectContextAttachment.findFirst({
@@ -633,15 +644,12 @@ export class OpenTargetValidationService {
         return requirements ? { valid: true } : { valid: false, reason: "missing_or_deleted" };
       }
       case "project_event": {
-        const event = await this.prisma.projectEvent.findFirst({
-          where: {
-            id: target.targetRef.eventId,
-            projectId: input.projectId
-          }
-        });
-        return event && this.hasCitation(input, "dashboard_snapshot")
-          ? { valid: true }
-          : { valid: false, reason: event ? "not_backed_by_citation" : "missing_or_deleted" };
+        const pin = input.seal?.refs.find(r => r.kind === "project_event" && r.id === target.targetRef.eventId && r.hash);
+        const cited = input.citations.some(c => c.type === "dashboard_snapshot" &&
+          input.seal?.refs.some(r => r.kind === "dashboard" && r.id === c.refId && r.hash));
+        if (!pin || !cited || !input.actorUserId) return { valid: false, reason: "not_backed_by_citation" };
+        const [current] = await authorizeLineage(this.prisma, input.projectId, input.actorUserId, [[pin]]);
+        return current ? { valid: true } : { valid: false, reason: "missing_or_deleted" };
       }
       case "agent_run": {
         if (!this.hasCitation(input, "agent_run", target.targetRef.agentRunId)) {
@@ -708,33 +716,4 @@ export class OpenTargetValidationService {
       }
     }
   }
-}
-
-async function isDriveFileAllowedBySelectedRoots(prisma: any, projectId: string, file: any) {
-  if (!prisma.projectDriveSyncRoot?.findMany) return false;
-  const roots = await prisma.projectDriveSyncRoot.findMany({
-    where: {
-      projectId,
-      connectionId: file.connectionId,
-      selected: true,
-      rootType: { in: ["folder", "selected_file"] }
-    },
-    select: { id: true, rootType: true, googleFileId: true }
-  });
-  if (!roots.length) return false;
-  const parents = readStringArray(file.parentsJson);
-  const metadata = readRecord(file.metadataJson);
-  const allowedRootIds = readStringArray(metadata["allowedRootIds"]);
-  return roots.some((root: any) =>
-    (root.rootType === "selected_file" && root.googleFileId === file.driveFileId) ||
-    (root.rootType === "folder" && Boolean(root.googleFileId) && (parents.includes(root.googleFileId) || allowedRootIds.includes(root.id)))
-  );
-}
-
-function readRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
-function readStringArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.length > 0) : [];
 }

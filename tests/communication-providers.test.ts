@@ -1697,12 +1697,13 @@ describe("communication layer C3 providers", () => {
   });
 
   it("persists selected Notion resources through Project Memory without storing credential material", async () => {
-    const uploadFile = vi.fn(async () => ({
-      documentId: "doc-1",
-      documentVersionId: "version-1",
-      status: "pending"
-    }));
-    const upsert = vi.fn(async () => ({}));
+    const create = vi.fn(async () => ({}));
+    const grant = vi.fn(async () => ({ id: "connector-1" }));
+    const uploadFile = vi.fn(async input => {
+      const revision = { documentId: "doc-1", documentVersionId: "version-1", status: "pending" };
+      await input.bindSource({ projectNotionResource: { create }, communicationConnector: { findFirstOrThrow: grant } }, revision);
+      return revision;
+    });
     const service = new SyncService(
       {
         project: {
@@ -1710,7 +1711,6 @@ describe("communication layer C3 providers", () => {
         },
         projectNotionResource: {
           findUnique: vi.fn(async () => null),
-          upsert,
           update: vi.fn()
         }
       } as any,
@@ -1758,9 +1758,12 @@ describe("communication layer C3 providers", () => {
         contentType: "text/markdown"
       })
     );
-    expect(upsert).toHaveBeenCalledWith(
+    expect(grant).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: "connector-1", projectId: "project-1", provider: "notion", createdBy: "manager-1" })
+    }));
+    expect(create).toHaveBeenCalledWith(
       expect.objectContaining({
-        create: expect.objectContaining({
+        data: expect.objectContaining({
           documentId: "doc-1",
           documentVersionId: "version-1",
           notionResourceId: "page-1",
@@ -1769,8 +1772,8 @@ describe("communication layer C3 providers", () => {
         })
       })
     );
-    expect(JSON.stringify(upsert.mock.calls)).not.toContain("must-not-persist");
-    expect(JSON.stringify(upsert.mock.calls)).not.toContain("Bearer secret");
+    expect(JSON.stringify(create.mock.calls)).not.toContain("must-not-persist");
+    expect(JSON.stringify(create.mock.calls)).not.toContain("Bearer secret");
     expect(result.summary).toMatchObject({
       notionDocumentsCreated: 1,
       notionDocumentsUpdated: 0,
@@ -3899,7 +3902,7 @@ describe("communication layer C3 providers", () => {
       },
       credentialsRef: "vault:slack:connector-1",
       lastSyncedAt: null,
-      lastError: "Bearer connector.secret.token failed",
+      lastError: "private.fixture/connector Bearer connector.secret.token failed",
       createdAt: new Date("2026-01-01T00:00:00.000Z"),
       updatedAt: new Date("2026-01-02T00:00:00.000Z"),
       _count: { threads: 1, messages: 2, syncRuns: 3 },
@@ -3933,7 +3936,7 @@ describe("communication layer C3 providers", () => {
             cursorBeforeJson: { accessToken: "xoxb-before" },
             cursorAfterJson: { refreshToken: "xoxb-after" },
             summaryJson: { imported: 1, nested: { authorization: "Bearer public-sync-token" } },
-            errorMessage: "Bearer public-error-token failed",
+            errorMessage: "private.fixture/sync Bearer public-error-token failed",
             startedAt: new Date("2026-01-04T00:00:01.000Z"),
             finishedAt: new Date("2026-01-04T00:00:02.000Z"),
             createdAt: new Date("2026-01-04T00:00:00.000Z")
@@ -3952,7 +3955,7 @@ describe("communication layer C3 providers", () => {
             scheduledAt: new Date("2026-01-03T00:00:00.000Z"),
             startedAt: new Date("2026-01-03T00:00:01.000Z"),
             finishedAt: new Date("2026-01-03T00:00:02.000Z"),
-            lastError: "Bearer abc.def.ghi failed",
+            lastError: "private.fixture/job Bearer abc.def.ghi failed",
             createdAt: new Date("2026-01-03T00:00:00.000Z")
           }
         ])
@@ -3983,9 +3986,10 @@ describe("communication layer C3 providers", () => {
     expect(JSON.stringify(detail)).not.toContain("secret-refresh");
     expect(JSON.stringify(detail)).not.toContain("connector.secret.token");
     expect(JSON.stringify(detail)).not.toContain("xoxb-sync-secret");
-    expect(listed[0]?.lastError).toBe("Bearer [redacted] failed");
-    expect(detail.lastError).toBe("Bearer [redacted] failed");
-    expect(detail.recentSyncRuns[0]?.errorMessage).toBe("access_token=[redacted] failed");
+    expect(JSON.stringify([listed, detail, jobRuns, syncRuns])).not.toContain("private.fixture/");
+    expect(listed[0]?.lastError).toBe("Check the connection and try again.");
+    expect(detail.lastError).toBe("Check the connection and try again.");
+    expect(detail.recentSyncRuns[0]?.errorMessage).toBe("Sync failed. Check the connection and try again.");
     expect(detail).toHaveProperty("readiness.state", "enabled");
     expect(readiness.map((item) => item.provider)).toEqual(
       expect.arrayContaining(["manual_import", "slack", "gmail", "outlook", "microsoft_teams", "whatsapp_business"])
@@ -3994,7 +3998,7 @@ describe("communication layer C3 providers", () => {
     expect(jobRuns[0]).toMatchObject({
       id: "job-1",
       status: "failed",
-      lastError: "Bearer [redacted] failed"
+      lastError: "The background job failed."
     });
     expect(JSON.stringify(syncRuns)).not.toContain("cursorBeforeJson");
     expect(JSON.stringify(syncRuns)).not.toContain("cursorAfterJson");
@@ -4002,7 +4006,7 @@ describe("communication layer C3 providers", () => {
     expect(JSON.stringify(syncRuns)).not.toContain("public-error-token");
     expect(syncRuns[0]).toMatchObject({
       id: "sync-public",
-      errorMessage: "Bearer [redacted] failed",
+      errorMessage: "Sync failed. Check the connection and try again.",
       summary: { imported: 1, nested: {} }
     });
   });
@@ -4823,7 +4827,7 @@ describe("communication layer C3 providers", () => {
           {
             provider: "slack",
             sync: vi.fn(async () => {
-              throw new Error("Bearer xoxb-provider-secret failed access_token=xoxb-access refresh_token=refresh-secret client_secret=client-secret");
+              throw new Error("Bearer xoxb-provider-secret failed access_token=xoxb-access refresh_token=refresh-secret client_secret=client-secret private.example.invalid/internal");
             })
           } as any
         ]
@@ -4852,10 +4856,10 @@ describe("communication layer C3 providers", () => {
     expect(persisted).not.toContain("xoxb-access");
     expect(persisted).not.toContain("refresh-secret");
     expect(persisted).not.toContain("client-secret");
-    expect(persisted).toContain("Bearer [redacted]");
-    expect(persisted).toContain("access_token=[redacted]");
-    expect(persisted).toContain("refresh_token=[redacted]");
-    expect(persisted).toContain("client_secret=[redacted]");
+    // No arbitrary provider response or fragment of a credential should reach
+    // any of the four persistence paths, even with its recognized tokens masked.
+    expect(persisted).not.toMatch(/Bearer|access_token|refresh_token|client_secret|private\.example\.invalid/);
+    expect(persisted.match(/handler_failed/g)).toHaveLength(4);
   });
 
   it("does not advance connector cursor when batch persistence fails", async () => {
@@ -4889,7 +4893,7 @@ describe("communication layer C3 providers", () => {
         findUniqueOrThrow: vi.fn(async () => ({ orgId: "org-1" }))
       },
       jobRun: {
-        upsert: vi.fn(async () => undefined),
+        upsert: vi.fn(async ({ create }) => ({ ...create, attemptCount: 0 })),
         update: vi.fn(async () => undefined)
       }
     } as any;
@@ -4939,7 +4943,7 @@ describe("communication layer C3 providers", () => {
       expect.objectContaining({
         data: expect.objectContaining({
           status: "error",
-          lastError: "database write failed"
+          lastError: "handler_failed"
         })
       })
     );
@@ -5041,7 +5045,7 @@ describe("communication layer C3 providers", () => {
       expect.objectContaining({
         data: expect.objectContaining({
           status: "error",
-          lastError: "fireflies persistence failed"
+          lastError: "handler_failed"
         })
       })
     );

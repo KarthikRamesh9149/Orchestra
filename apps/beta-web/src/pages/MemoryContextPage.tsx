@@ -45,7 +45,7 @@ export function MemoryContextPage() {
     <div className="h-full overflow-y-auto bg-bg px-8 py-10">
       <div className="mx-auto max-w-[980px]">
         <Link to="/memory" className="font-mono text-[11px] uppercase tracking-[0.16em] text-[var(--teal-text)] hover:underline">← Project Memory</Link>
-        {error ? <p role="alert" className="mt-8 rounded-xl border border-[var(--red)]/20 bg-[var(--tint-red)] p-4 font-sans text-[13px] text-[var(--red)]">{error}</p> : null}
+        {error ? <p role="alert" className="mt-8 rounded-xl border border-[var(--red)]/20 bg-[var(--tint-red)] p-4 font-sans text-[13px] text-[var(--red-text)]">{error}</p> : null}
         {!entry && !error ? <p className="mt-8 font-sans text-[13px] text-[var(--text-muted)]">{activeProject?.id ? "Loading saved research…" : "Select a workspace to open saved research."}</p> : null}
         {entry && report ? (
           <article className="mt-7 rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-card)] p-7">

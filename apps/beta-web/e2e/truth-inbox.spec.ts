@@ -2,7 +2,11 @@ import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
 
 const userId = "11111111-1111-4111-8111-111111111111";
+const reviewDigest = "e".repeat(64);
+const stateDigest = "d".repeat(64);
+const reviewWording = ["Authentication: Google login is required"];
 let assignedOwnerId: string | null = null;
+let acceptanceWrites = 0;
 
 function envelope(data: unknown) {
   return JSON.stringify({ data, meta: null, error: null });
@@ -13,6 +17,9 @@ function inboxPayload() {
     items: [{
       id: "proposal:33333333-3333-4333-8333-333333333333",
       sourceType: "proposal",
+      reviewDigest,
+      stateDigest,
+      reviewWording,
       sourceId: "33333333-3333-4333-8333-333333333333",
       category: "spec_drift",
       title: "Google login requested before launch",
@@ -149,12 +156,13 @@ function packetPayload() {
 
 test.beforeEach(async ({ page }) => {
   assignedOwnerId = null;
+  acceptanceWrites = 0;
   await page.route("http://localhost:3000/v1/**", async (route) => {
     const request = route.request();
     const { pathname } = new URL(request.url());
     const fulfill = (data: unknown) => route.fulfill({ status: 200, contentType: "application/json", body: envelope(data) });
 
-    if (pathname === "/v1/auth/me") return fulfill({
+    const user = {
       id: userId,
       orgId: "22222222-2222-4222-8222-222222222222",
       email: "karthik@example.com",
@@ -162,8 +170,8 @@ test.beforeEach(async ({ page }) => {
       globalRole: "owner",
       workspaceRoleDefault: "manager",
       emailVerified: true
-    });
-    if (pathname === "/v1/me/workspaces") return fulfill([{
+    };
+    const workspaces = [{
       projectId: "e2e-project",
       name: "Orchestra E2E",
       slug: "orchestra-e2e",
@@ -172,18 +180,55 @@ test.beforeEach(async ({ page }) => {
       organizationSlug: "orchestra",
       role: "manager",
       current: true
-    }]);
+    }];
+    if (pathname === "/v1/auth/bootstrap" && request.method() === "POST") {
+      expect(request.postDataJSON()).toEqual({ sessionMode: "browser" });
+      return fulfill({ user, workspaces });
+    }
+    if (pathname === "/v1/auth/me") return fulfill(user);
+    if (pathname === "/v1/me/workspaces") return fulfill(workspaces);
     if (pathname === "/v1/me/appearance-preference") return fulfill({ theme: "light", updatedAt: "2026-08-23T00:00:00.000Z" });
     if (pathname === "/v1/auth/csrf") return fulfill({ csrfToken: "truth-inbox-e2e-csrf" });
     if (pathname === `/v1/projects/e2e-project/truth-inbox` && request.method() === "GET") return fulfill(inboxPayload());
-    if (pathname.endsWith("/packet") && request.method() === "GET") return fulfill(packetPayload());
+    if (pathname === "/v1/projects/e2e-project/timeline" && request.method() === "GET") {
+      const item = inboxPayload().items[0];
+      return fulfill({items:[{id:item.id, proposalId:item.sourceId, source:"approval", sourceRef:item.sourceId,
+        title:item.title, description:item.description, timestamp:item.updatedAt, tier:"milestone", type:"change", status:"pending"}]});
+    }
+    if (pathname.includes("/delivery/traces/") && request.method() === "GET") {
+      const item = inboxPayload().items[0];
+      expect(decodeURIComponent(pathname.split("/").pop()!)).toBe(item.id);
+      return fulfill({id:"trace-1", projectId:"e2e-project", proposalId:item.sourceId, decisionRecordId:null, evidenceRestricted:false,
+        title:item.title, status:acceptanceWrites ? "in_delivery" : "awaiting_decision", steps:[],
+        completedSteps:0, applicableSteps:0, receiptEligible:false, receiptBlockers:[], receipt:null,
+        generatedAt:item.updatedAt, limitations:[]});
+    }
+    if (pathname.endsWith("/packet") && request.method() === "GET") {
+      const packet = packetPayload();
+      expect(pathname).toBe("/v1/projects/e2e-project/truth-inbox/" + encodeURIComponent(packet.item.id) + "/packet");
+      if (acceptanceWrites === 1) {
+        packet.proposedChange.status = "accepted";
+        packet.item.status = "resolved";
+        Object.assign(packet.item, {comparison:{status:"accepted",prior:null,requested:reviewWording[0],
+          acceptedWording:reviewWording[0],decision:null}});
+        packet.item.capabilities.accept = false;
+        packet.item.capabilities.reject = false;
+        packet.decision.required = false;
+        packet.decision.options = [];
+        packet.currentAcceptedTruth = [{ ...packet.currentAcceptedTruth[0], type: "accepted_decision", detail: "Earlier decision about email access." }];
+      }
+      return fulfill(packet);
+    }
     if (pathname.endsWith("/actions/assign_owner") && request.method() === "POST") {
+      expect(request.postDataJSON()).toEqual({assignedUserId:userId,reviewedDigest:reviewDigest,stateDigest});
       expect(request.headers()["x-csrf-token"]).toBe("truth-inbox-e2e-csrf");
       assignedOwnerId = (request.postDataJSON() as { assignedUserId: string }).assignedUserId;
       return fulfill({ item: inboxPayload().items[0], outcome: null, action: "assign_owner" });
     }
     if (pathname.endsWith("/actions/accept") && request.method() === "POST") {
+      expect(request.postDataJSON()).toEqual({reviewedDigest:reviewDigest});
       expect(request.headers()["x-csrf-token"]).toBe("truth-inbox-e2e-csrf");
+      acceptanceWrites++;
       return fulfill({ item: null, outcome: { proposal: { status: "accepted" } }, action: "accept" });
     }
     return route.fulfill({
@@ -193,6 +238,7 @@ test.beforeEach(async ({ page }) => {
     });
   });
 
+  await page.clock.setFixedTime(new Date("2026-12-12T01:00:00.000Z"));
   await page.goto("/truth-inbox");
   await expect(page.getByRole("heading", { name: "Truth Inbox" })).toBeVisible();
   await page.addStyleTag({ content: "*, *::before, *::after { animation: none !important; transition: none !important; caret-color: transparent !important; }" });
@@ -201,6 +247,7 @@ test.beforeEach(async ({ page }) => {
 test("Truth Inbox is responsive, visually stable, and WCAG AA clean", async ({ page }) => {
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await expect(page.getByRole("heading", { name: "Google login requested before launch" })).toBeVisible();
+  await page.getByText("Evidence & actions", { exact: true }).click();
   await page.getByText("View evidence (1)").click();
   await expect(page.getByText("Google login must be included before launch.")).toBeVisible();
 
@@ -215,24 +262,166 @@ test("Truth Inbox is responsive, visually stable, and WCAG AA clean", async ({ p
   await page.evaluate(() => document.documentElement.setAttribute("data-theme", "light"));
   await page.getByRole("heading", { name: "Truth Inbox" }).scrollIntoViewIfNeeded();
   await expect(page).toHaveScreenshot("truth-inbox.png", { fullPage: true });
+  const accept = page.getByRole("button", { name: "Accept change" });
+  const reject = page.getByRole("button", { name: "Reject change" });
+  await expect(accept).toHaveAttribute("aria-expanded", "false");
+  await accept.press("Enter");
+  const approval = page.getByRole("group", { name: "accept confirmation" });
+  await expect(approval).toBeFocused();
+  await expect(approval.getByText(reviewWording[0], { exact: true })).toBeInViewport();
+  await expect(accept).toHaveAttribute("aria-expanded", "true");
+  await expect(accept).toHaveAttribute("aria-controls", (await approval.getAttribute("id"))!);
+  await expect(reject).toHaveAttribute("aria-expanded", "false");
+  await page.keyboard.press("Tab");
+  await expect(approval.getByRole("button", { name: "Confirm" })).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(accept).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(approval).toHaveCount(0);
+  await page.keyboard.press("Tab");
+  await expect(reject).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("group", { name: "reject confirmation" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(reject).toBeFocused();
+  await expect(reject).toHaveAttribute("aria-expanded", "false");
+  await accept.press("Enter");
+  await expect(approval.getByText(reviewWording[0],{exact:true})).toBeVisible();
+  await page.getByRole("button",{name:"Cancel"}).click();
+  await expect(accept).toBeFocused();
+  await expect(accept).toHaveAttribute("aria-expanded", "false");
+  await page.goto("/timeline");
+  const link = page.getByRole("link",{name:"Review proposal"});
+  await expect(link).toHaveAttribute("href","/truth-inbox/" + encodeURIComponent(inboxPayload().items[0].id));
+  await link.press("Enter");
+  await expect(page.getByRole("heading",{name:inboxPayload().items[0].title})).toBeVisible();
+  await expect(page.getByText(reviewWording[0],{exact:true})).toBeVisible();
+  await expect(page.getByRole("button",{name:"Accept change"})).toBeVisible();
+  await expect(page.getByRole("button",{name:"Confirm"})).toHaveCount(0);
+  expect(acceptanceWrites).toBe(0);
 });
 
+for (const view of ["queue", "packet"]) {
+  test(`${view} keeps clarification and keyboard position through delayed save failures`, async ({ page }) => {
+    const writes: unknown[] = [];
+    let pending: Promise<void> | null = null;
+    await page.route("**/actions/request_clarification", async route => {
+      writes.push(route.request().postDataJSON());
+      if (pending) {
+        await pending;
+        return route.fulfill({ status: 503, json: { data: null, error: { code: "unavailable", message: "Please retry shortly." } } });
+      }
+      return route.fulfill({ json: { data: { item: inboxPayload().items[0], outcome: null, action: "request_clarification" }, error: null } });
+    });
+    if (view === "queue") await page.getByText("Evidence & actions", { exact: true }).click();
+    else await page.getByRole("link", { name: "Review change" }).press("Enter");
+
+    const trigger = page.getByRole("button", { name: "Request clarification" });
+    const panel = page.getByRole("group", { name: /clarification confirmation/i });
+    const field = panel.getByRole("textbox", { name: "Clarification request" });
+    const confirm = panel.getByRole("button", { name: "Confirm" });
+    const alert = panel.getByRole("alert");
+    for (const note of ["Which devices?", "Which browsers?"]) {
+      const moved = writes.length === 0;
+      let release!: () => void;
+      pending = new Promise(resolve => { release = resolve; });
+      await trigger.press("Enter");
+      await expect(field).toBeFocused();
+      await expect(field).toHaveValue("");
+      await field.fill(note);
+      await page.keyboard.press("Tab");
+      await expect(confirm).toBeFocused();
+      await page.keyboard.press("Enter");
+      try {
+        await expect(panel.getByRole("button", { name: "Saving…" })).toBeDisabled();
+        await expect.poll(() => writes.length).toBe(moved ? 1 : 2);
+        if (moved) await field.focus();
+      } finally { release(); }
+      await expect(alert).toHaveText("Please retry shortly.");
+      await expect(panel).toHaveAccessibleDescription(/Google login is required.*Please retry shortly/);
+      await expect(confirm).toHaveAccessibleDescription("Please retry shortly.");
+      await expect(field).toHaveValue(note);
+      await expect(moved ? field : alert).toBeFocused();
+      if (moved) {
+        await page.keyboard.press("Escape");
+        await expect(trigger).toBeFocused();
+        await expect(panel).toHaveCount(0);
+        expect(writes).toHaveLength(1);
+      } else {
+        await expect(alert).toBeInViewport();
+        pending = null;
+        await page.keyboard.press("Tab");
+        await expect(confirm).toBeFocused();
+        await page.keyboard.press("Enter");
+        await expect(panel).toHaveCount(0);
+      }
+    }
+    expect(writes).toEqual(["Which devices?", "Which browsers?", "Which browsers?"].map(note => ({ note, reviewedDigest: reviewDigest, stateDigest })));
+    expect(acceptanceWrites).toBe(0);
+    expect(await page.pageErrors()).toEqual([]);
+  });
+}
+
 test("owner assignment is authoritative and survives reload", async ({ page }) => {
+  await page.getByText("Evidence & actions", { exact: true }).click();
   const owner = page.getByRole("combobox", { name: "Owner for Google login requested before launch" });
   await owner.selectOption(userId);
   await expect(owner).toHaveValue(userId);
   await page.reload();
   await expect(page.getByRole("heading", { name: "Truth Inbox" })).toBeVisible();
+  await page.getByText("Evidence & actions", { exact: true }).click();
   await expect(page.getByRole("combobox", { name: "Owner for Google login requested before launch" })).toHaveValue(userId);
 });
 
+test("a historical approval cannot expose earlier packet evidence or actions", async ({page}, info) => {
+  const item = inboxPayload().items[0];
+  let release!: () => void;
+  const pending = new Promise<void>(resolve=>{release=resolve;});
+  let requested = false;
+  await page.route("**/delivery/traces/**",async route => {
+    if (requested) return route.fallback();
+    requested = true;
+    await pending;
+    return route.fulfill({status:200,contentType:"application/json",body:envelope({
+      projectId:"e2e-project",proposalId:item.sourceId,evidenceRestricted:true,
+      steps:[{key:"human_approved",status:"complete",detail:"Earlier decision about email access.",evidence:[]}]
+    })});
+  });
+  await page.getByRole("link",{name:"Review change"}).click();
+  await expect.poll(()=>requested).toBe(true);
+  const verifyHidden = async () => {
+    await expect(page.getByText(item.title)).toHaveCount(0);
+    await expect(page.getByText(item.evidence[0].excerpt)).toHaveCount(0);
+    await expect(page.getByRole("button",{name:/Accept change|Issue receipt|Ask Socrates/})).toHaveCount(0);
+    await expect(page.locator("a[href*='44444444-4444-4444-8444-444444444444']")).toHaveCount(0);
+  };
+  await verifyHidden();
+  release();
+  await expect(page.getByRole("heading",{name:"Historical approval"})).toBeVisible();
+  await expect(page.getByText("Earlier decision about email access.")).toBeVisible();
+  await verifyHidden();
+  for (const theme of ["light","dark"] as const) {
+    await page.evaluate(value=>document.documentElement.setAttribute("data-theme",value),theme);
+    await page.screenshot({path:info.outputPath(theme+"-restricted.png"),animations:"disabled"});
+  }
+  await page.getByRole("button",{name:"Check access again"}).press("Enter");
+  await expect(page.getByText(item.evidence[0].excerpt)).toBeVisible();
+  expect(acceptanceWrites).toBe(0);
+});
+
 test("Truth Change Packet preserves state boundaries, responsiveness, and explicit approval", async ({ page }) => {
-  await page.getByRole("link", { name: /Open change packet/ }).click();
+  await page.getByRole("link", { name: "Review change" }).click();
   await expect(page).toHaveURL(/\/truth-inbox\/proposal%3A33333333-3333-4333-8333-333333333333$/);
-  await expect(page.getByText("Evidence", { exact: true })).toBeVisible();
-  await expect(page.getByText("Accepted truth", { exact: true }).first()).toBeVisible();
+  await expect(page.getByRole("heading", { name: "New evidence" })).toBeVisible();
+  await expect(page.getByText("Google login must be included before launch.")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "In effect" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Requested", exact: true })).toBeVisible();
+  await page.getByText("Decision history & interpretation", { exact: true }).click();
+  await expect(page.getByLabel("Truth state boundary").getByText("Evidence", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Truth state boundary").getByText("Accepted truth", { exact: true })).toBeVisible();
   await expect(page.getByText("Interpretation only")).toBeVisible();
   await expect(page.getByText("Authentication: Google login is required")).toBeVisible();
+  await page.getByText("Impact & affected areas", { exact: true }).click();
   await expect(page.getByRole("heading", { name: "Change Impact Map" })).toBeVisible();
   await expect(page.getByText("12/13")).toBeVisible();
   await expect(page.getByText("AGENTS.md")).toBeVisible();
@@ -254,8 +443,38 @@ test("Truth Change Packet preserves state boundaries, responsiveness, and explic
   await impactMap.evaluate((element) => element.scrollIntoView({ block: "start" }));
   await expect(page).toHaveScreenshot("truth-impact-map.png");
 
-  await page.getByRole("button", { name: "Accept change" }).click();
+  const reject = page.getByRole("button", { name: "Reject change" });
+  await reject.press("Enter");
+  await expect(page.getByRole("group", { name: "Reject change confirmation" })).toBeFocused();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(reject).toBeFocused();
+  await expect(reject).toHaveAttribute("aria-expanded", "false");
+  const accept = page.getByRole("button", { name: "Accept change" });
+  await accept.press("Enter");
+  const approval = page.getByRole("group", { name: "Accept change confirmation" });
+  await expect(approval).toBeFocused();
+  await expect(accept).toHaveAttribute("aria-controls", (await approval.getAttribute("id"))!);
+  await expect(accept).toHaveAttribute("aria-expanded", "true");
   await expect(page.getByText("Confirm this evidence-backed proposal as accepted truth?")).toBeVisible();
-  await page.getByRole("button", { name: "Confirm" }).click();
+  await expect(approval.getByText(reviewWording[0], { exact: true })).toBeInViewport();
+  await page.keyboard.press("Tab");
+  await expect(approval.getByRole("button", { name: "Confirm" })).toBeFocused();
+  expect(acceptanceWrites).toBe(0);
+  await page.keyboard.press("Enter");
+  const status = page.getByRole("group", { name: "Packet status" });
+  await expect(status).toContainText("Accepted");
+  await expect(status).toBeFocused();
+  await expect(status).toBeInViewport();
+  await expect(page.getByRole("heading", { name: "Accepted wording" })).toBeVisible();
+  await expect(page.getByRole("region",{name:"Accepted proposal wording"})).toContainText(reviewWording[0]);
+  await expect(page.getByRole("region",{name:"Linked decisions"})).toContainText("Earlier decision about email access.");
+  await expect(page.getByRole("button", { name: "Accept change" })).toHaveCount(0);
+  await page.reload();
+  await expect(status).toContainText("Accepted");
+  expect(acceptanceWrites).toBe(1);
+  await page.getByRole("link", { name: "Truth Inbox", exact: true }).click();
   await expect(page).toHaveURL(/\/truth-inbox\/?$/);
 });

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { AppError } from "../src/app/errors.js";
 import { CodingRequirementsService } from "../src/modules/coding-requirements/service.js";
 import { codingRequirementsPayloadSchema } from "../src/modules/coding-requirements/schemas.js";
+import { lineageDigest } from "../src/lib/retrieval/lineage-digest.js";
 
 const projectId = "37e6d602-cc1b-4cc9-bc6c-5547241fbf90";
 const orgId = "8d1b9f96-b2e2-4e2f-9a50-000000000001";
@@ -9,6 +10,10 @@ const actorUserId = "11111111-1111-4111-8111-111111111111";
 const artifactVersionId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const codingRequirementsId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const diagramId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const projectMetadata = {name:"Project Alpha",description:null};
+const projectPin = {kind:"project",id:projectId,hash:lineageDigest(projectMetadata)};
+const brainPayload = {modules:["Authentication","Dashboard"],constraints:["Internal-only access"],__lineage:{v:1,refs:[projectPin]}};
+const codingPins = {v:1,refs:[{kind:"artifact",id:"brain-artifact-1",hash:lineageDigest(brainPayload)},projectPin]};
 
 function payload(overrides: Record<string, unknown> = {}) {
   return codingRequirementsPayloadSchema.parse({
@@ -80,12 +85,16 @@ function row(payloadJson = payload(), diagramOverrides: Record<string, unknown> 
       artifactType: "engineering_requirements",
       versionNumber: 1,
       status: "accepted",
-      payloadJson,
+      payloadJson: {...payloadJson,__lineage:codingPins},
+      sourceRefsJson: [{type:"product_brain",refId:"brain-artifact-1"}],
       createdAt: new Date("2026-05-19T00:00:00.000Z"),
       ...artifactOverrides
     },
     mermaidDiagram: {
       id: diagramId,
+      orgId,linkedArtifactVersionId:artifactVersionId,deletedAt:null,
+      linkedDocumentSectionIdsJson:[],linkedContextEntryIdsJson:[],linkedBrainNodeIdsJson:[],
+      lineageJson:{__lineage:codingPins},
       projectId,
       title: "Main Coding Flowchart",
       description: "Derived from the current coding requirements artifact.",
@@ -105,10 +114,17 @@ function createDeps(generatedPayload = payload()) {
   let createdCoding: any;
   let createdDiagram: any;
   const prisma: any = {
+    projectMember:{findFirst:vi.fn(async()=>({projectRole:"manager",project:{orgId}}))},
+    $queryRaw:vi.fn(async()=>[{projectRole:"manager",userId:actorUserId,projectId,isActive:true}]),
     project: {
+      findFirst:vi.fn(async()=>projectMetadata),
       findUnique: vi.fn(async () => ({ id: projectId, orgId, name: "Project Alpha" }))
     },
     artifactVersion: {
+      findMany:vi.fn(async({where}:any)=>[
+        {id:"brain-artifact-1",status:"accepted",payloadJson:brainPayload},
+        row(generatedPayload).artifactVersion
+      ].filter(artifact=>where.id.in.includes(artifact.id))),
       findFirst: vi.fn(async ({ where }: any) => {
         if (where.artifactType === "product_brain" && where.status === "accepted") {
           return {
@@ -117,7 +133,7 @@ function createDeps(generatedPayload = payload()) {
             artifactType: "product_brain",
             versionNumber: 3,
             status: "accepted",
-            payloadJson: { modules: ["Authentication", "Dashboard"], constraints: ["Internal-only access"] }
+            payloadJson: brainPayload
           };
         }
         return null;
@@ -155,7 +171,7 @@ function createDeps(generatedPayload = payload()) {
       count: vi.fn(async () => 1)
     },
     socratesSuggestion: { deleteMany: vi.fn(async () => ({ count: 0 })) },
-    jobRun: { upsert: vi.fn(async () => ({})) },
+    jobRun: { upsert: vi.fn(async ({ create }) => ({ ...create, attemptCount: 0 })) },
     $transaction: vi.fn(async (callback: any) => callback(prisma))
   };
   const generationProvider = {
@@ -166,12 +182,49 @@ function createDeps(generatedPayload = payload()) {
     ensureProjectMemberCanManageTeamContext: vi.fn(async () => ({ projectRole: "manager", isActive: true })),
     ensureProjectTruthApprover: vi.fn(async () => ({ authority: "manager", delegatedApproverGrantId: null }))
   } as any;
-  const auditService = { record: vi.fn(async () => undefined) } as any;
+  const auditService = { record: vi.fn(async () => undefined), recordWithClient:vi.fn(async()=>undefined) } as any;
   const jobs = { enqueue: vi.fn(async () => undefined) } as any;
   return { prisma, generationProvider, projectService, auditService, jobs };
 }
 
 describe("CodingRequirementsService", () => {
+  it("withholds current requirements, history, retrieval, and summaries after the source Brain is retired", async () => {
+    const {prisma,generationProvider,projectService,auditService,jobs} = createDeps();
+    const service = new CodingRequirementsService(prisma,generationProvider,projectService,auditService,jobs);
+    await expect(service.getCurrent(projectId,actorUserId)).resolves.toMatchObject({id:codingRequirementsId});
+    prisma.artifactVersion.findMany.mockResolvedValue([]);
+    await expect(service.getCurrent(projectId,actorUserId)).rejects.toMatchObject({statusCode:404});
+    await expect(service.getHistory(projectId,actorUserId,{page:1,pageSize:20})).resolves.toMatchObject({items:[]});
+    await expect(service.getCodingRequirementsForRetrieval(projectId,"login",5)).resolves.toEqual([]);
+    await expect(service.buildEngineeringSummary(projectId)).resolves.toMatchObject({hasCodingRequirements:false});
+  });
+
+  it("does not publish a draft if the approval grant was revoked at commit", async () => {
+    const {prisma,generationProvider,projectService,auditService,jobs} = createDeps();
+    const service = new CodingRequirementsService(prisma,generationProvider,projectService,auditService,jobs);
+    prisma.projectCodingRequirements.findFirst.mockResolvedValueOnce(
+      row(payload(), {status:"draft"}, {status:"draft",acceptedAt:null})
+    );
+    prisma.$queryRaw.mockResolvedValue([]);
+    await expect(service.acceptDraft(projectId,codingRequirementsId,actorUserId)).rejects.toMatchObject({statusCode:403});
+    expect(prisma.projectDiagram.update).not.toHaveBeenCalled();
+    expect(auditService.recordWithClient).not.toHaveBeenCalled();
+  });
+
+  it("rechecks generation inputs after an in-flight project metadata change", async () => {
+    const {prisma,generationProvider,projectService,auditService,jobs} = createDeps();
+    const service = new CodingRequirementsService(prisma,generationProvider,projectService,auditService,jobs);
+    generationProvider.generateObject.mockImplementation(async () => {
+      prisma.project.findFirst.mockResolvedValue({name:"A newer project name",description:null});
+      return payload();
+    });
+    await expect(service.generate(projectId,actorUserId,{
+      focus:"full_project",includeMermaid:true,saveFlowchart:true,sourceRefs:[]
+    })).rejects.toMatchObject({statusCode:409});
+    expect(prisma.artifactVersion.create).not.toHaveBeenCalled();
+    expect(prisma.projectDiagram.create).not.toHaveBeenCalled();
+  });
+
   it("generates, validates, persists, audits, and creates a flowchart diagram", async () => {
     const deps = createDeps();
     const service = new CodingRequirementsService(
@@ -252,7 +305,7 @@ describe("CodingRequirementsService", () => {
       data: expect.objectContaining({ status: "accepted", acceptedAt: expect.any(Date) })
     }));
     expect(deps.prisma.projectDiagram.update).toHaveBeenCalledWith(expect.objectContaining({
-      where: { id: diagramId },
+      where: { id: diagramId,projectId,orgId,status:"draft",deletedAt:null,linkedArtifactVersionId:artifactVersionId,updatedAt:new Date("2026-05-19T00:00:00.000Z") },
       data: expect.objectContaining({ status: "active" })
     }));
     expect(accepted).toMatchObject({ reviewStatus: "accepted", flowchartAvailable: true });

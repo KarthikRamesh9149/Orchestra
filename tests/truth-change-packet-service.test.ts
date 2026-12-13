@@ -1,3 +1,4 @@
+import { lineageDigest } from "../src/lib/retrieval/lineage-digest.js";
 import { describe, expect, it, vi } from "vitest";
 import { TruthChangePacketService } from "../src/modules/truth-inbox/truth-change-packet.service.js";
 
@@ -44,6 +45,19 @@ function item(overrides: Record<string, unknown> = {}) {
   };
 }
 
+const threadIdentity = {
+  id: "66666666-6666-4666-8666-666666666666", provider: "microsoft_teams", subject: "Launch scope", connectorId: "teams-1"
+};
+const messageRef = { kind: "message", id: "55555555-5555-4555-8555-555555555555", hash: "packet-message" };
+const insight = {
+  id: "insight-1", messageId: messageRef.id, bodyHash: messageRef.hash,
+  threadId: threadIdentity.id, thread: { ...threadIdentity, projectId: PROJECT_ID },
+  provider: threadIdentity.provider, connectorId: threadIdentity.connectorId,
+  evidenceJson: { __lineage: { v: 1, refs: [
+    messageRef, { kind: "thread_subject", id: threadIdentity.id, hash: lineageDigest(threadIdentity) }
+  ] } }
+};
+
 function proposal() {
   return {
     id: "44444444-4444-4444-8444-444444444444",
@@ -53,6 +67,12 @@ function proposal() {
     proposalType: "requirement_change",
     status: "needs_review",
     sourceMessageCount: 1,
+    lineageJson: { __lineage: { v: 1, refs: [
+      messageRef, { kind: "thread", id: threadIdentity.id },
+      { kind: "message_insight", id: insight.id, hash: lineageDigest(insight) },
+      { kind: "document_section", id: "77777777-7777-4777-8777-777777777777" },
+      { kind: "brain_node", id: "88888888-8888-4888-8888-888888888888" }
+    ] } },
     oldUnderstandingJson: { authentication: "Email and password only" },
     newUnderstandingJson: { authentication: "Google login is required" },
     impactSummaryJson: { scopeImpact: "high", engineeringImpact: "high", summary: "Authentication and onboarding change." },
@@ -77,8 +97,14 @@ function harness(input: { inboxItem?: ReturnType<typeof item>; proposalRow?: Ret
   const inbox = { get: vi.fn(async () => input.inboxItem ?? item()) };
   const proposalRow = input.proposalRow === undefined ? proposal() : input.proposalRow;
   const prisma = {
+    projectMember: { findFirst: vi.fn(async () => ({ projectRole: "manager", project: { orgId: ACTOR.orgId } })) },
+    documentVersion: { findMany: vi.fn(async () => [{ id: "version-1", parseRevision: 1, document: { currentVersionId: "version-1" } }]) },
+    artifactVersion: { findMany: vi.fn(async () => [{ id: "brain-version-1", status: input.acceptedNode === false ? "draft" : "accepted",
+      payloadJson: { __lineage: { v: 1, refs: [] } } }]) },
     specChangeProposal: { findFirst: vi.fn(async () => proposalRow) },
+    messageInsight: { findMany: vi.fn(async () => [insight]) },
     communicationMessage: { findMany: vi.fn(async () => [{
+      bodyHash: messageRef.hash,
       id: "55555555-5555-4555-8555-555555555555",
       provider: "microsoft_teams",
       providerPermalink: "https://teams.example/message",
@@ -86,12 +112,16 @@ function harness(input: { inboxItem?: ReturnType<typeof item>; proposalRow?: Ret
       sentAt: new Date("2026-08-23T00:00:00.000Z"),
       bodyText: "Google login must be included before launch.",
       threadId: "66666666-6666-4666-8666-666666666666",
-      thread: { subject: "Launch scope" }
+      isDeletedByProvider: false, connectorId: "teams-1", projectId: PROJECT_ID,
+      connector: { projectId: PROJECT_ID, provider: "microsoft_teams", status: "connected", credentialsRef: "private-credential" },
+      thread: { subject: "Launch scope", connectorId: "teams-1", projectId: PROJECT_ID, provider: "microsoft_teams" }
     }]) },
-    communicationThread: { findMany: vi.fn(async () => [{ id: "66666666-6666-4666-8666-666666666666", provider: "microsoft_teams", subject: "Launch scope", threadUrl: "https://teams.example/thread", lastMessageAt: new Date("2026-08-23T00:00:00.000Z") }]) },
+    communicationThread: { findMany: vi.fn(async ({ select }) =>
+      select?.connectorId && !select?.messages ? [threadIdentity] : [{ ...threadIdentity,
+      messages: [{ id: "55555555-5555-4555-8555-555555555555", connectorId: "teams-1" }], threadUrl: "https://teams.example/thread", lastMessageAt: new Date("2026-08-23T00:00:00.000Z") }]) },
     documentSection: { findMany: vi.fn(async () => [{
       id: "77777777-7777-4777-8777-777777777777",
-      anchorId: "authentication",
+      anchorId: "authentication", documentVersionId: "version-1", parseRevision: 1,
       headingPath: ["Authentication"],
       normalizedText: "Users sign in with email and password.",
       pageNumber: 4,
@@ -103,7 +133,7 @@ function harness(input: { inboxItem?: ReturnType<typeof item>; proposalRow?: Ret
       title: "Authentication",
       summary: "Email and password login.",
       status: "active",
-      artifactVersionId: "brain-version-1",
+      artifactVersionId: "brain-version-1", sectionLinks: [],
       artifactVersion: { artifactType: "brain_graph", status: input.acceptedNode === false ? "draft" : "accepted", acceptedAt: new Date("2026-08-20T00:00:00.000Z") }
     }]) }
   };
@@ -122,6 +152,7 @@ describe("TruthChangePacketService", () => {
     expect(inbox.get).toHaveBeenCalledWith(PROJECT_ID, item().id, ACTOR);
     expect(prisma.specChangeProposal.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: item().sourceId, projectId: PROJECT_ID } }));
     expect(packet.readiness).toBe("decision_ready");
+    expect(JSON.stringify(packet)).not.toContain("private-credential");
     expect(packet.newEvidence.map((evidence) => evidence.id)).toEqual(expect.arrayContaining([
       "message:55555555-5555-4555-8555-555555555555",
       "thread:66666666-6666-4666-8666-666666666666"
@@ -139,13 +170,28 @@ describe("TruthChangePacketService", () => {
     }));
   });
 
+  it("retains only the verified body in accepted packet fields", async () => {
+    const proposalRow = { ...proposal(), status: "accepted", acceptedBy: ACTOR.userId, acceptedAt: new Date(),
+      summary: "Two reviewers", newUnderstandingJson: { statement: "Five reviewers", description: "No reviewers" } };
+    const { service } = harness({ proposalRow: proposalRow as unknown as ReturnType<typeof proposal> });
+    const packet = await service.get(PROJECT_ID, item().id, ACTOR);
+    expect(packet.proposedChange).toMatchObject({ summary: "Five reviewers", statements: ["Five reviewers"] });
+    expect(JSON.stringify(packet.proposedChange)).not.toMatch(/Two reviewers|No reviewers/);
+  });
+
   it("blocks acceptance when an affected node is not accepted truth", async () => {
     const { service } = harness({ acceptedNode: false });
-    const packet = await service.get(PROJECT_ID, item().id, ACTOR);
-    expect(packet.readiness).toBe("needs_context");
-    expect(packet.currentAcceptedTruth).toEqual([]);
-    expect(packet.decision.options).not.toContain("accept");
-    expect(packet.decision.blockers).toContain("No linked accepted Product Brain node or accepted decision was resolved.");
+    await expect(service.get(PROJECT_ID, item().id, ACTOR)).rejects.toMatchObject({ code: "source_access_changed" });
+  });
+
+  it("blocks publication if a referenced source disappears while deriving the impact map", async () => {
+    const { service, prisma, impactMap } = harness();
+    const build = impactMap.buildForProposal.getMockImplementation()!;
+    impactMap.buildForProposal.mockImplementationOnce(async () => {
+      prisma.communicationMessage.findMany.mockResolvedValue([]);
+      return build();
+    });
+    await expect(service.get(PROJECT_ID, item().id, ACTOR)).rejects.toMatchObject({ code: "source_access_changed" });
   });
 
   it("keeps non-proposal Inbox signals review-only without querying proposal data", async () => {

@@ -1,3 +1,4 @@
+import {withAiDispatch} from '../src/lib/ai/dispatch.js';
 import {describe,expect,it,vi} from 'vitest';
 import {z} from 'zod';
 import {DesktopAiProvider,desktopAiEnvironment,type DesktopAi} from '../src/desktop/ai-provider.js';
@@ -12,6 +13,18 @@ function setup(events:unknown[]=[{type:'response.output_text.delta',delta:'Evide
  return {provider:new DesktopAiProvider(config,{checkRequestLimit},client),checkRequestLimit,create,embed};
 }
 describe('desktop external AI boundary',()=>{
+ it('suspends downstream calls until a source change is committed and never revives revoked AI',async()=>{
+  const {provider,checkRequestLimit,embed}=setup();
+  provider.setSourceChangePending(true);
+  await expect(provider.embedText('unverified')).rejects.toMatchObject({code:'source_access_changed'});
+  expect(checkRequestLimit).not.toHaveBeenCalled();
+  provider.setSourceChangePending(false);
+  await provider.embedText('authorized');
+  provider.setSourceChangePending(true);
+  provider.revoke();provider.setSourceChangePending(false);
+  await expect(provider.embedText('revoked')).rejects.toMatchObject({code:'ai_revoked'});
+  expect(embed).toHaveBeenCalledTimes(1);
+ });
  it('does not cut off a healthy stream at its inactivity deadline',async()=>{const {provider,create}=setup();create.mockImplementation(async()=> (async function*(){for(let i=0;i<4;i++){await new Promise(resolve=>setTimeout(resolve,10));yield {type:'response.output_text.delta',delta:'word '};}yield completed('word word word word ');})());await expect(provider.streamText({prompt:'test',fallback:()=>'',onDelta:()=>{},timeoutMs:30})).resolves.toBe('word word word word ');});
  it('aligns router, classifier, escalation and client metadata with the selected model',()=>{const env=desktopAiEnvironment(config);expect(env).not.toHaveProperty('SOCRATES_MODEL_ROUTER');for(const key of ['SOCRATES_ROUTER_MODEL','SOCRATES_ESCALATION_MODEL','SOCRATES_CLASSIFIER_MODEL','SOCRATES_SUMMARY_MODEL','SOCRATES_RERANK_MODEL','VSCODE_SOCRATES_MODEL'])expect(env[key as keyof typeof env]).toBe('chosen-model');});
  it('honours the caller deadline for streaming and structured requests',async()=>{for(const structured of [false,true]){const {provider,create}=setup();create.mockImplementation((_input,options)=>new Promise((_resolve,reject)=>options!.signal.addEventListener('abort',()=>reject(new DOMException('Timed out','AbortError')),{once:true})));const request=structured?provider.generateObject({prompt:'test',schema:z.object({ok:z.boolean()}),fallback:()=>({ok:false}),timeoutMs:5}):provider.streamText({prompt:'test',fallback:()=>'',onDelta:()=>{},timeoutMs:5});await expect(request).rejects.toMatchObject({name:'AbortError'});expect(create).toHaveBeenCalledTimes(1);}});
@@ -25,4 +38,23 @@ describe('desktop external AI boundary',()=>{
  it('honours cancellation before transmission',async()=>{const {provider,create}=setup();await expect(provider.streamText({prompt:'x',signal:AbortSignal.abort(),fallback:()=>'',onDelta:()=>{}})).rejects.toMatchObject({name:'AbortError'});expect(create).not.toHaveBeenCalled();});
  it('revocation prevents future requests',async()=>{const {provider,embed}=setup();provider.revoke();await expect(provider.embedText('x')).rejects.toMatchObject({code:'ai_revoked'});expect(embed).not.toHaveBeenCalled();});
  it('pins embedding identity and rejects invalid vector shape',async()=>{const {provider,embed}=setup();expect((await provider.embedText('x')).length).toBe(1536);expect(embed).toHaveBeenCalledWith({model:'text-embedding-3-small',dimensions:1536,input:'x'},expect.anything());embed.mockResolvedValue({data:[{embedding:[0.1]}]});await expect(provider.embedText('x')).rejects.toMatchObject({code:'ai_provider_failed'});});
+});
+
+describe("late disclosure checks", () => {
+ it.each(["object", "stream", "embedding"])("stops %s if authorization changes in the request allowance", async kind => {
+  const {provider,checkRequestLimit,create,embed}=setup();
+  let revoked=false;
+  checkRequestLimit.mockImplementationOnce(async () => {revoked=true; return {allowed:true};});
+  const check=vi.fn(async()=>{if(revoked)throw new Error("synthetic revoked source");});
+  await expect(withAiDispatch(check, async () => {
+   if(kind==="embedding") return provider.embedText("private");
+   if(kind==="stream") return provider.streamText({prompt:"private",onDelta:()=>{},fallback:()=>""});
+   return provider.generateObject({prompt:"private",schema:z.object({ok:z.boolean()}),fallback:()=>({ok:false})});
+  })).rejects.toMatchObject({code:"source_access_changed"});
+  expect(checkRequestLimit).toHaveBeenCalledOnce();
+  expect(check).toHaveBeenCalledOnce();
+  expect(create).not.toHaveBeenCalled();
+  expect(embed).not.toHaveBeenCalled();
+  await expect(provider.embedText("unrelated permitted request")).resolves.toHaveLength(1536);
+ });
 });

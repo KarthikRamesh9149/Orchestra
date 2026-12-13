@@ -48,6 +48,8 @@ export const truthInboxListQuerySchema = z.object({
 });
 
 export const truthInboxActionBodySchema = z.object({
+  reviewedDigest: z.string().optional(),
+  stateDigest: z.string().optional(),
   assignedUserId: z.string().guid().nullable().optional(),
   note: z.string().trim().min(1).max(2000).optional(),
   until: z.string().datetime({ offset: true }).optional()

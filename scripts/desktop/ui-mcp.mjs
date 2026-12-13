@@ -26,8 +26,8 @@ try{
  await app.evaluate(({dialog})=>{dialog.showMessageBox=async()=>({response:1,checkboxChecked:false});});
  const paired=await page.evaluate(input=>window.orchestra.mcp.pair(input),{projectId,packId:pack.id,client:'codex'});
  assert(paired.ok,JSON.stringify(paired));pairing=paired.data;
- const inspected=await page.evaluate(()=>window.orchestra.mcp.inspect());assert(inspected.ok);
- const publicPair=inspected.data.find(p=>p.id===pairing.id);assert(publicPair);assert(!/mcp_[A-Za-z0-9_-]{43}/.test(publicPair.setup));pass('native pairing persists without exposing a bearer token in client setup');
+ const inspected=await page.evaluate(input=>window.orchestra.mcp.inspect(input),{actorUserId:boot.data.user.id,projectId,packId:pack.id,client:'codex'});assert(inspected.ok);
+ const publicPair=inspected.data.pairings.find(p=>p.id===pairing.id);assert(publicPair?.status==='active'&&publicPair.setup.includes(pairing.id));assert(!/mcp_[A-Za-z0-9_-]{43}/.test(publicPair.setup));pass('native pairing persists without exposing a bearer token in client setup');
  relay=spawn(executable,[`--orchestra-mcp=${pairing.id}`,`--user-data-dir=${profile}`],{env,stdio:['pipe','pipe','pipe']});
  let buffer='',sequence=0;const pending=new Map();
  relay.stdout.on('data',chunk=>{buffer+=chunk;let n;while((n=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,n);buffer=buffer.slice(n+1);let response;try{response=JSON.parse(line);}catch{continue;}pending.get(response.id)?.(response);}});

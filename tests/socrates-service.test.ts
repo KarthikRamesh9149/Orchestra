@@ -1,3 +1,5 @@
+import { testCalendar, boundCalendarEvent } from "./socrates-calendar.fixture.js";
+import { lineageDigest } from "../src/lib/retrieval/lineage-digest.js";
 /**
  * Service-level unit tests for SocratesService.
  *
@@ -89,7 +91,7 @@ function makeService(envOverrides: Partial<AppEnv> = {}) {
   const prismaMessageCreate = vi.fn<AnyFn>();
   const prismaMessageUpdate = vi.fn<AnyFn>();
   const prismaMessageFindMany = vi.fn<AnyFn>();
-  const prismaMemberFindFirst = vi.fn<AnyFn>();
+  const prismaMemberFindFirst = vi.fn<AnyFn>().mockResolvedValue({ projectRole: "manager", project: { orgId: ORG_ID } });
   const prismaProjectFindUnique = vi.fn<AnyFn>();
   const prismaProjectFindUniqueOrThrow = vi.fn<AnyFn>();
   const prismaDocumentFindFirst = vi.fn<AnyFn>();
@@ -121,7 +123,9 @@ function makeService(envOverrides: Partial<AppEnv> = {}) {
       findMany: prismaMessageFindMany,
     },
     projectMember: { findFirst: prismaMemberFindFirst },
+    $transaction: async (run: AnyFn) => run(prisma),
     project: {
+      findFirst: prismaProjectFindUnique,
       findUnique: prismaProjectFindUnique,
       findUniqueOrThrow: prismaProjectFindUniqueOrThrow,
     },
@@ -136,7 +140,11 @@ function makeService(envOverrides: Partial<AppEnv> = {}) {
     specChangeProposal: { findFirst: prismaChangeProposalFindFirst },
     decisionRecord: { findFirst: prismaDecisionRecordFindFirst },
     artifactVersion: { findFirst: prismaArtifactVersionFindFirst },
-    projectEvent: { findMany: prismaProjectEventFindMany },
+    projectCalendarConnection: { findMany: vi.fn(async () => [testCalendar]) },
+    projectEvent: { findMany: async (args: any) => {
+      const rows = await prismaProjectEventFindMany(args) ?? [];
+      return args.select ? rows.map((row: any) => Object.fromEntries(Object.keys(args.select).map(key => [key, row[key]]))) : rows;
+    } },
   };
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -269,11 +277,28 @@ describe("SocratesService.patchContext – suggestion invalidation", () => {
 });
 
 describe("SocratesService.getSuggestions", () => {
+  it.each([
+    null,
+    { context: "other", __lineage: { v: 1, refs: [] } },
+    { context: lineageDigest(["brain_overview", null, null]), __lineage: { v: 1,
+      refs: [{ kind: "project_event", id: "withdrawn", hash: "old" }] } }
+  ])("replaces inaccessible or mismatched prompt text before returning a cached suggestion", async lineageJson => {
+    const fixture = makeService();
+    fixture.prismaProjectFindUnique.mockResolvedValue({ id: PROJECT_ID, orgId: ORG_ID, name: "Current" });
+    fixture.prismaSessionFindFirst.mockResolvedValue(makeBaseSession());
+    fixture.prismaSuggestionFindFirst.mockResolvedValue({ lineageJson, suggestionsJson: { suggestions: ["Hidden meeting"] } });
+    const result = await fixture.service.getSuggestions(PROJECT_ID, SESSION_ID, USER_ID);
+    expect(result.cached).toBe(false);
+    expect(JSON.stringify(result)).not.toContain("Hidden meeting");
+    expect(fixture.prismaSuggestionCreate.mock.calls[0][0].data.lineageJson.__lineage.refs)
+      .toContainEqual(expect.objectContaining({ kind: "project", id: PROJECT_ID }));
+  });
   it("returns cached suggestions when cache is fresh", async () => {
     const { service, prismaSessionFindFirst, prismaSuggestionFindFirst, prismaSuggestionCreate } = makeService();
     prismaSessionFindFirst.mockResolvedValue(makeBaseSession());
     prismaSuggestionFindFirst.mockResolvedValue({
       id: "sug-1",
+      lineageJson: { __lineage: { v: 1, refs: [] }, context: lineageDigest(["brain_overview", null, null]) },
       suggestionsJson: { suggestions: ["Cached suggestion 1", "Cached suggestion 2"] },
       expiresAt: new Date(Date.now() + 60_000),
     });
@@ -318,6 +343,7 @@ describe("SocratesService.getSuggestions", () => {
         projectId: PROJECT_ID,
         title: "Design review",
         source: "imported",
+        ...boundCalendarEvent,
         startsAt: new Date(Date.now() + 60_000),
         createdAt: new Date()
       }

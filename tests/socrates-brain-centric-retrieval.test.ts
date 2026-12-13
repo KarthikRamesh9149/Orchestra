@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { hybridRetrieveDetailed } from "../src/lib/retrieval/hybrid.js";
 import { buildRetrievalPlan, domainsFromPlan } from "../src/lib/retrieval/planner.js";
+import { lineageDigest } from "../src/lib/retrieval/lineage-digest.js";
 import { rerank } from "../src/lib/retrieval/rerank.js";
 
 const baseInput = {
@@ -15,7 +16,17 @@ const baseInput = {
 };
 
 function makePrisma() {
+  const computedAt = new Date();
+  const project = { name: "Atlas", description: null };
+  const __lineage = { v: 1, refs: [{ kind: "project", id: "project-1", hash: lineageDigest(project) }] };
+  const snapshot = {
+    id: "snapshot-1", computedAt,
+    payloadJson: { evidenceVersion: 1, dashboardKind: "fde_readiness", scope: "project", computedAt: computedAt.toISOString(),
+      project: { id: "project-1", name: project.name }, decisions: [], changes: [], documents: [], responsibilities: [],
+      findings: [], __lineage }
+  };
   const artifactVersion = {
+    findMany: vi.fn().mockResolvedValue([{ id: "brain-1", status: "accepted", payloadJson: { __lineage } }]),
     findFirst: vi.fn(async ({ where }: any) => {
       if (where.artifactType === "product_brain") {
         return {
@@ -34,8 +45,14 @@ function makePrisma() {
 
   return {
     artifactVersion,
+    project: { findFirst: async () => project },
+    projectMember: { findFirst: async () => ({ project: { orgId: "org-1" }, projectRole: "manager" }) },
+    documentVersion: { findMany: async () => [{ id: "version-1", checksumSha256: "content",
+      parseRevision: 1, document: { currentVersionId: "version-1" } }] },
+    documentChunk: { findMany: async () => [{ id: "chunk-1", documentVersionId: "version-1", parseRevision: 1 }] },
     documentSection: {
-      findMany: vi.fn().mockResolvedValue([]),
+      findMany: vi.fn(async ({ select }: any) => select?.parseRevision ?
+        [{ id: "section-1", documentVersionId: "version-1", parseRevision: 1 }] : []),
     },
     specChangeLink: {
       findMany: vi.fn().mockResolvedValue([]),
@@ -43,7 +60,7 @@ function makePrisma() {
     specChangeProposal: {
       findMany: vi.fn().mockResolvedValue([
         {
-          id: "proposal-1",
+          id: "proposal-1", sourceMessageCount: 0, links: [],
           title: "Weekly exception reporting",
           summary: "Accepted change: managers get weekly exception reports.",
         },
@@ -56,10 +73,8 @@ function makePrisma() {
       findMany: vi.fn().mockResolvedValue([]),
     },
     dashboardSnapshot: {
-      findFirst: vi.fn().mockResolvedValue({
-        id: "snapshot-1",
-        payloadJson: { brainFreshness: { status: "fresh" }, communicationSummary: { openItems: 1 } },
-      }),
+      findFirst: vi.fn().mockResolvedValue(snapshot),
+      findMany: vi.fn().mockResolvedValue([snapshot]),
     },
     $queryRawUnsafe: vi.fn().mockResolvedValue([
       {
@@ -140,6 +155,7 @@ function makeDocViewerPrisma() {
                 linkRefId: "section-selected",
                 proposal: {
                   id: "proposal-1",
+                  projectId: "project-1", status: "accepted", acceptedBy: "manager-1", acceptedAt: new Date(),
                   title: "Assignment approval",
                   summary: "Accepted change requires manager approval before assignment activation.",
                   decisionRecordId: "decision-1",
@@ -162,7 +178,8 @@ function makeDocViewerPrisma() {
           bodyText: "Client confirmed manager approval is required.",
           senderLabel: "Client",
           threadId: "thread-1",
-          thread: { subject: "Assignment approval" },
+          projectId: "project-1", connectorId: "connector-1", provider: "manual_import", isDeletedByProvider: false, connector: { projectId: "project-1", status: "connected", provider: "manual_import" },
+          thread: { projectId: "project-1", connectorId: "connector-1", provider: "manual_import", subject: "Assignment approval" },
         },
       ]),
     },
@@ -263,7 +280,7 @@ describe("brain-centric retrieval orchestration", () => {
     });
 
     const raw = await hybridRetrieveDetailed(makePrisma(), {} as any, "org-1", {
-      ...baseInput,
+      ...baseInput, actorUserId: "manager-1", pageContext: "dashboard_project",
       query: "What is the project status?",
       intent: "dashboard_status",
       domains: domainsFromPlan(plan),
@@ -279,6 +296,9 @@ describe("brain-centric retrieval orchestration", () => {
     });
 
     expect(ranked[0].sourceType).toBe("dashboard_snapshot");
+    expect(ranked[0].content).toContain("Atlas");
+    expect(ranked[0].content).not.toContain("__lineage");
+    expect(ranked[0]).toMatchObject({ isInternalOnly: true, isClientSafe: false });
   });
 
   it("retrieves project responsibilities first for team ownership questions", async () => {
@@ -494,7 +514,7 @@ describe("brain-centric retrieval orchestration", () => {
 
     await expect(
       hybridRetrieveDetailed(prisma, {} as any, "org-1", {
-        ...baseInput,
+        ...baseInput, actorUserId: "manager-1", pageContext: "dashboard_project",
         query: "What is project status?",
         intent: "dashboard_status",
         domains: domainsFromPlan(plan),
@@ -507,7 +527,7 @@ describe("brain-centric retrieval orchestration", () => {
     const prisma = makePrisma();
     prisma.decisionRecord.findMany = vi.fn().mockResolvedValue([
       {
-        id: "decision-1",
+        id: "decision-1", status: "accepted", acceptedAt: new Date(), acceptedBy: "manager-1",
         title: "Reporting cadence",
         statement: "Use weekly exception reporting.",
       },
@@ -515,13 +535,14 @@ describe("brain-centric retrieval orchestration", () => {
     prisma.communicationMessage.findMany = vi.fn().mockResolvedValue([
       {
         id: "message-1",
-        bodyText: "Please use weekly exception reports.",
+        bodyText: "Please use weekly exception reports.", bodyHash: "weekly",
         senderLabel: "Client",
         threadId: "thread-1",
         connectorId: "connector-1",
         provider: "manual_import",
         projectId: "project-1",
-        thread: { subject: "Reporting", participantsJson: [] },
+        isDeletedByProvider: false, connector: { projectId: "project-1", status: "connected", provider: "manual_import" },
+          thread: { projectId: "project-1", connectorId: "connector-1", provider: "manual_import", subject: "Reporting", participantsJson: [] },
         attachments: [],
       },
     ]);
@@ -530,7 +551,13 @@ describe("brain-centric retrieval orchestration", () => {
     };
     prisma.specChangeProposal.findMany = vi.fn().mockResolvedValue([
       {
-        id: "proposal-1",
+        id: "proposal-1", sourceMessageCount: 1, status: "accepted", acceptedBy: "manager-1", acceptedAt: new Date(),
+        lineageJson: { __lineage: { v: 1, refs: [
+          { kind: "message", id: "message-1", hash: "weekly" }, { kind: "document_section", id: "section-1" }
+        ] } },
+        links: [
+          { linkType: "message", linkRefId: "message-1" }, { linkType: "document_section", linkRefId: "section-1" }
+        ],
         title: "Weekly exception reporting",
         summary: "Accepted change: managers get weekly exception reports.",
         decisionRecordId: "decision-1",
@@ -544,7 +571,7 @@ describe("brain-centric retrieval orchestration", () => {
       if (query.includes("communication_message_chunks")) {
         return [
           {
-            message_id: "message-1",
+            message_id: "message-1", body_hash: "weekly", metadata_json: { sourceBodyHash: "weekly" },
             thread_id: "thread-1",
             content: "Please use weekly exception reports.",
             contextual_content: "Reporting\nPlease use weekly exception reports.",
@@ -590,7 +617,7 @@ describe("brain-centric retrieval orchestration", () => {
     plan.requiresDashboardSnapshot = true;
 
     const raw = await hybridRetrieveDetailed(prisma, { embedText: vi.fn().mockResolvedValue([0.1, 0.2]) } as any, "org-1", {
-      ...baseInput,
+      ...baseInput, actorUserId: "manager-1", pageContext: "dashboard_project",
       query: "Compare reporting status with the client message",
       intent: "comparison_or_diff",
       domains: domainsFromPlan(plan),

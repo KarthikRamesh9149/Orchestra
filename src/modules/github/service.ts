@@ -67,8 +67,29 @@ export async function fetchGitHubWithRetry(
   return response!;
 }
 
-function githubWarning(scope: string, error: unknown) {
-  return `${scope} backfill skipped: ${error instanceof AppError ? error.message : "GitHub API request failed"}`;
+const githubBackfillFailure = { code: "github_backfill_failed", message: "GitHub read-only backfill failed" } as const;
+const githubWarnings = {
+  branches: "Some GitHub branches could not be imported.",
+  pull_requests: "Some GitHub pull requests could not be imported.",
+  pull_request_files: "Some pull request files could not be imported.",
+  reviews: "Some GitHub reviews could not be imported.",
+  review_comments: "Some review comments could not be imported.",
+  commits: "Some GitHub commits could not be imported.",
+  commit_files: "Some commit files could not be imported.",
+  dry_run: "Dry-run backfill recorded readiness only; no GitHub API was called.",
+  metadata: "Repository metadata mode skipped PR and commit backfill by request."
+} as const;
+
+function projectGithubWarnings(raw: unknown) {
+  if (raw == null) return null;
+  const reviewed = new Set<string>(Object.values(githubWarnings));
+  return (Array.isArray(raw) ? raw : [raw]).map(value =>
+    typeof value === "string" && reviewed.has(value) ? value : "Some GitHub history could not be imported.");
+}
+
+function projectGithubErrors(raw: unknown) {
+  if (raw == null) return null;
+  return (Array.isArray(raw) ? raw : [raw]).map(() => ({ ...githubBackfillFailure }));
 }
 
 type Actor = {
@@ -534,7 +555,7 @@ export class GitHubIntegrationService {
           ? await this.runReadOnlyBackfill(link, input)
           : {
               counts: { repositories: 1, evidenceItems: 1 },
-              warnings: ["Dry-run backfill recorded readiness only; no GitHub API was called."]
+              warnings: [githubWarnings.dry_run]
             };
       completedRun = await this.prisma.gitHubSyncRun.update({
         where: { id: syncRun.id },
@@ -545,14 +566,13 @@ export class GitHubIntegrationService {
           warningsJson: result.warnings
         }
       });
-    } catch (error) {
-      const message = redactAndLimit(error instanceof Error ? error.message : "GitHub backfill failed", 500);
+    } catch {
       completedRun = await this.prisma.gitHubSyncRun.update({
         where: { id: syncRun.id },
         data: {
           status: "failed",
           finishedAt: new Date(),
-          errorsJson: [{ message }]
+          errorsJson: [{ ...githubBackfillFailure }]
         }
       });
       await this.auditService.record({
@@ -562,7 +582,7 @@ export class GitHubIntegrationService {
         eventType: "github.backfill.failed",
         entityType: "github_sync_run",
         entityId: syncRun.id,
-        payload: { repoLinkId: link.id, error: redactAndLimit(message, 200) }
+        payload: { repoLinkId: link.id, error: githubBackfillFailure.code }
       });
       this.invalidateCodeStatusBundleCache(projectId);
       throw new AppError(502, "GitHub read-only backfill failed", "github_backfill_failed");
@@ -831,11 +851,10 @@ export class GitHubIntegrationService {
         });
       }
       return { status: processed.status, deliveryId, eventType };
-    } catch (error) {
-      const message = redactAndLimit(error instanceof Error ? error.message : "Webhook processing failed", 500);
+    } catch {
       await this.prisma.gitHubWebhookEvent.updateMany({
         where: { id: webhookEvent.id, status: "queued", errorMessage: lease },
-        data: { status: "failed", errorMessage: message, processedAt: new Date() }
+        data: { status: "failed", errorMessage: "github_webhook_processing_failed", processedAt: new Date() }
       });
       throw new AppError(500, "GitHub webhook processing failed", "github_webhook_processing_failed");
     }
@@ -1158,8 +1177,8 @@ export class GitHubIntegrationService {
     const branches = await this.githubRequest<unknown[]>(
       `/repos/${encodeURIComponent(verifiedRepository.owner)}/${encodeURIComponent(verifiedRepository.name)}/branches?per_page=${branchLimit}`,
       link.installation.githubInstallationId
-    ).catch((error) => {
-      warnings.push(githubWarning("branches", error));
+    ).catch(() => {
+      warnings.push(githubWarnings.branches);
       return [];
     });
     for (const branch of branches.slice(0, branchLimit)) {
@@ -1194,8 +1213,8 @@ export class GitHubIntegrationService {
       const prs = await this.githubRequest<unknown[]>(
         `/repos/${encodeURIComponent(verifiedRepository.owner)}/${encodeURIComponent(verifiedRepository.name)}/pulls?state=all&per_page=${prBackfillLimit}`,
         link.installation.githubInstallationId
-      ).catch((error) => {
-        warnings.push(githubWarning("pull_requests", error));
+      ).catch(() => {
+        warnings.push(githubWarnings.pull_requests);
         return [];
       });
       let prDetailCount = 0;
@@ -1229,8 +1248,8 @@ export class GitHubIntegrationService {
           const prFiles = await this.githubRequest<unknown[]>(
             `/repos/${encodeURIComponent(verifiedRepository.owner)}/${encodeURIComponent(verifiedRepository.name)}/pulls/${prNumber}/files?per_page=${prFileLimit}`,
             link.installation.githubInstallationId
-          ).catch((error) => {
-            warnings.push(githubWarning(`pull_request_${prNumber}_files`, error));
+          ).catch(() => {
+            warnings.push(githubWarnings.pull_request_files);
             return [];
           });
           for (const file of prFiles.slice(0, prFileLimit)) {
@@ -1269,8 +1288,8 @@ export class GitHubIntegrationService {
             const reviews = await this.githubRequest<unknown[]>(
               `/repos/${encodeURIComponent(verifiedRepository.owner)}/${encodeURIComponent(verifiedRepository.name)}/pulls/${prNumber}/reviews?per_page=${this.env.GITHUB_SYNC_PAGE_SIZE}`,
               link.installation.githubInstallationId
-            ).catch((error) => {
-              warnings.push(githubWarning(`pull_request_${prNumber}_reviews`, error));
+            ).catch(() => {
+              warnings.push(githubWarnings.reviews);
               return [];
             });
             for (const review of reviews.slice(0, this.env.GITHUB_SYNC_PAGE_SIZE)) {
@@ -1302,8 +1321,8 @@ export class GitHubIntegrationService {
             const reviewComments = await this.githubRequest<unknown[]>(
               `/repos/${encodeURIComponent(verifiedRepository.owner)}/${encodeURIComponent(verifiedRepository.name)}/pulls/${prNumber}/comments?per_page=${this.env.GITHUB_SYNC_PAGE_SIZE}`,
               link.installation.githubInstallationId
-            ).catch((error) => {
-              warnings.push(githubWarning(`pull_request_${prNumber}_review_comments`, error));
+            ).catch(() => {
+              warnings.push(githubWarnings.review_comments);
               return [];
             });
             for (const comment of reviewComments.slice(0, this.env.GITHUB_SYNC_PAGE_SIZE)) {
@@ -1343,8 +1362,8 @@ export class GitHubIntegrationService {
       const commits = await this.githubRequest<unknown[]>(
         `/repos/${encodeURIComponent(verifiedRepository.owner)}/${encodeURIComponent(verifiedRepository.name)}/commits?per_page=${commitBackfillLimit}`,
         link.installation.githubInstallationId
-      ).catch((error) => {
-        warnings.push(githubWarning("commits", error));
+      ).catch(() => {
+        warnings.push(githubWarnings.commits);
         return [];
       });
       let commitDetailCount = 0;
@@ -1376,8 +1395,8 @@ export class GitHubIntegrationService {
           ? await this.githubRequest<unknown>(
               `/repos/${encodeURIComponent(verifiedRepository.owner)}/${encodeURIComponent(verifiedRepository.name)}/commits/${encodeURIComponent(sha)}`,
               link.installation.githubInstallationId
-            ).catch((error) => {
-              warnings.push(githubWarning(`commit_${sha}_files`, error));
+            ).catch(() => {
+              warnings.push(githubWarnings.commit_files);
               return null;
             })
           : null;
@@ -1414,7 +1433,7 @@ export class GitHubIntegrationService {
         }
       }
     } else {
-      warnings.push("Repository metadata mode skipped PR and commit backfill by request.");
+      warnings.push(githubWarnings.metadata);
     }
 
     return { counts, warnings };
@@ -1998,8 +2017,8 @@ export class GitHubIntegrationService {
       startedAt: row.startedAt.toISOString(),
       finishedAt: row.finishedAt?.toISOString() ?? null,
       counts: row.countsJson,
-      warnings: row.warningsJson,
-      errors: row.errorsJson,
+      warnings: projectGithubWarnings(row.warningsJson),
+      errors: projectGithubErrors(row.errorsJson),
       createdAt: row.createdAt.toISOString(),
       readOnlyMode: true,
       writeActionsEnabled: false
@@ -2167,7 +2186,7 @@ export class GitHubIntegrationService {
       id: run.id,
       type: "github_sync_run",
       title: `GitHub sync ${run.status}`,
-      summary: { mode: run.mode, counts: run.countsJson, warnings: run.warningsJson },
+      summary: { mode: run.mode, counts: run.countsJson, warnings: projectGithubWarnings(run.warningsJson) },
       actor: null,
       branch: null,
       sha: null,

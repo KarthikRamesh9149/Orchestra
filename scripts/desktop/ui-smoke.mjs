@@ -1,5 +1,6 @@
 // Synthetic packaged-Mac acceptance. No production accounts or external AI.
 import {_electron} from '../../apps/beta-web/node_modules/playwright/index.mjs';
+import {closeAcceptance,within} from './acceptance-process.mjs';
 import {createDesktopSmokePdf} from './pdf-fixtures.mjs';
 import {readFile,mkdtemp,writeFile} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
@@ -9,13 +10,24 @@ const packageRoot=process.argv[2]?resolve(process.argv[2]):(await readFile(join(
 const data=await mkdtemp('/private/tmp/orchestra-step4-acceptance-');
 const pdf=await createDesktopSmokePdf();
 const results={profile:data,packageRoot,passed:[],errors:[],httpFailures:[]};
-const launch=()=>_electron.launch({executablePath:join(packageRoot,'Orchestra Desktop Internal.app/Contents/MacOS/Orchestra Desktop Internal'),args:['--user-data-dir='+data],env:{PATH:'',TMPDIR:process.env.TMPDIR??'',HOME:process.env.HOME},timeout:60000});
-let app=await launch(),page=await app.firstWindow();
+const executablePath=join(packageRoot,'Orchestra Desktop Internal.app/Contents/MacOS/Orchestra Desktop Internal');
+const launch=()=>_electron.launch({executablePath,args:['--user-data-dir='+data,'--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1'],env:{PATH:'',TMPDIR:process.env.TMPDIR??'',HOME:process.env.HOME},timeout:60000});
+let app, page;
+async function start(){
+ app=await launch();
+ page=await app.firstWindow({timeout:60_000});
+ observe();
+}
+async function stop(){
+ const closing=app;
+ app=undefined;
+ if(closing)await closeAcceptance(closing,data,executablePath);
+}
 function observe(){page.on('pageerror',error=>results.errors.push(error.message));page.on('response',response=>{if(response.url().includes('/v1/')&&response.status()>=400)results.httpFailures.push({url:response.url(),status:response.status()});});}
 const record=name=>{results.passed.push(name);console.log('PASS',name);};
-observe();
 try{
- await page.getByRole('checkbox').check();await page.getByRole('button',{name:'Continue locally',exact:true}).click({timeout:180000});
+ await start();
+ await page.getByRole('checkbox').check({timeout:75_000});await page.getByRole('button',{name:'Continue locally',exact:true}).click({timeout:180000});
  await page.getByLabel('New workspace name').fill('Mac Acceptance Workspace');await page.getByRole('button',{name:'Create workspace',exact:true}).click();
  await page.waitForURL('**/memory',{timeout:30000});record('local onboarding and workspace creation');
  await page.getByRole('group',{name:'Memory view'}).getByRole('button',{name:'Source list',exact:true}).click();
@@ -32,7 +44,7 @@ try{
  await composer.fill('Unsent restart acceptance draft');await page.getByRole('button',{name:'Project Memory',exact:true}).click();await page.getByRole('button',{name:'Socrates',exact:true}).click();await page.getByPlaceholder('Ask Socrates anything about your project…').waitFor();assert.equal(await page.getByPlaceholder('Ask Socrates anything about your project…').inputValue(),'Unsent restart acceptance draft');record('chat and unsent draft survive feature navigation');
  for(const route of ['/dashboard','/truth-inbox','/delivery','/timeline','/settings']){await page.goto('orchestra://app'+route);await page.waitForTimeout(1500);const text=await page.locator('body').innerText();assert(!text.includes('ACCESS UNAVAILABLE'),route);console.log(route,text.slice(0,250));}
  record('major local routes load without access rejection');
- await app.close();app=await launch();page=await app.firstWindow();observe();
+ await stop();page=undefined;await start();
  await page.waitForURL('**/memory',{timeout:180000});await page.getByRole('group',{name:'Memory view'}).getByRole('button',{name:'Source list',exact:true}).click();await page.getByRole('button',{name:'Open actions for Desktop-Pilot-Requirements',exact:true}).waitFor({timeout:30000});
  await page.goto(conversation);await page.getByPlaceholder('Ask Socrates anything about your project…').waitFor();assert.equal(await page.getByPlaceholder('Ask Socrates anything about your project…').inputValue(),'Unsent restart acceptance draft');record('workspace document chat and draft survive application restart');
  await page.goto('orchestra://app/settings');await page.locator('#workspace').getByRole('button',{name:'Edit',exact:true}).click();await page.locator('#workspace input').first().fill('Renamed Mac Workspace');await page.locator('#workspace').getByRole('button',{name:'Save',exact:true}).click();await page.locator('#workspace').getByText('Renamed Mac Workspace',{exact:true}).waitFor();await page.reload();await page.locator('#workspace').getByText('Renamed Mac Workspace',{exact:true}).waitFor();record('workspace rename survives reload');
@@ -41,5 +53,25 @@ try{
  await page.getByRole('button',{name:'Delete chat What is required for local acceptance?',exact:true}).click();await page.getByRole('alertdialog').getByRole('button',{name:'Delete',exact:true}).click();await page.getByRole('alertdialog').waitFor({state:'hidden'});await page.reload();await page.getByRole('link',{name:'When is the desktop pilot launch date?',exact:true}).waitFor();assert.equal(await page.getByRole('button',{name:'Delete chat What is required for local acceptance?',exact:true}).count(),0);record('chat deletion confirmed after reload');
  assert.deepEqual(results.errors,[]);assert.deepEqual(results.httpFailures,[]);
  await page.screenshot({path:join(data,'chat.png')});
-}catch(error){results.failure=String(error);console.log('FAILURE',page.url(),await page.locator('body').innerText());await page.screenshot({path:join(data,'failure.png')});throw error;}
-finally{await writeFile(join(data,'result.json'),JSON.stringify(results,null,2));console.log('Evidence',join(data,'result.json'));await app.close();}
+}catch(error){
+ results.failure=String(error);
+ if(page){
+  console.log('FAILURE',page.url(),await within(()=>page.locator('body').innerText(),4000,'Read page').catch(()=>'(page unavailable)'));
+  await within(()=>page.screenshot({path:join(data,'failure.png')}),4000,'Screenshot').catch(()=>{});
+ }
+ throw error;
+}finally{
+ const report=join(data,'result.json');
+ const persist=()=>writeFile(report,JSON.stringify(results,null,2),{mode:0o600});
+ results.shutdown='pending';
+ await persist();
+ console.log('Evidence',report);
+ try{
+  await stop();
+  results.shutdown=results.failure?'cleanup after failure':'graceful';
+ }catch(error){
+  results.shutdown='failed';
+  results.shutdownFailure=String(error);
+  if(!results.failure)throw error;
+ }finally{await persist();}
+}

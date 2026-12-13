@@ -1,4 +1,7 @@
-import type { FastifyPluginAsync } from "fastify";
+import type { FastifyPluginAsync, FastifyRequest } from "fastify";
+import { unavailableEvidence } from "../../lib/retrieval/lineage.js";
+import { internalProjectRead, verifyInternalProjectRead } from "../dashboard/internal-project-read.js";
+import type { AgentFilesService } from "./service.js";
 import { internalAuthGuard } from "../../app/auth.js";
 import {
   agentFileParamsSchema,
@@ -18,10 +21,23 @@ import {
   updateAgentFileSyncRunSchema
 } from "./schemas.js";
 
+function grant(request: FastifyRequest) {
+  const initial = request.projectAuthorization;
+  if (!initial) throw unavailableEvidence();
+  return initial;
+}
+
+function projectionRead<T>(read: (request: FastifyRequest, files: AgentFilesService) => Promise<T>) {
+  return internalAuthGuard(request => {
+    const files = request.appContext.services.agentFilesService.at(new Date());
+    return verifyInternalProjectRead(request, current => read(current, files));
+  });
+}
+
 export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
   app.get(
     "/projects/:projectId/agent-files",
-    internalAuthGuard(async (request) => {
+    internalProjectRead(async (request) => {
       const params = projectAgentFilesParamsSchema.parse(request.params);
       const query = listAgentFileSetsQuerySchema.parse(request.query);
       const result = await request.appContext.services.agentFilesService.listFileSets(
@@ -41,7 +57,8 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
       const result = await request.appContext.services.agentFilesService.createDefaultFileSet(
         params.projectId,
         request.authUser!.userId,
-        body
+        body,
+        grant(request)
       );
       reply.code(201);
       return { data: result, meta: null, error: null };
@@ -50,9 +67,9 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/agent-files/default",
-    internalAuthGuard(async (request) => {
+    internalProjectRead(async (request) => {
       const params = projectAgentFilesParamsSchema.parse(request.params);
-      const result = await request.appContext.services.agentFilesService.getOrCreateDefault(
+      const result = await request.appContext.services.agentFilesService.findDefault(
         params.projectId,
         request.authUser!.userId
       );
@@ -64,16 +81,12 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
     "/projects/:projectId/agent-files/default/preview",
     internalAuthGuard(async (request) => {
       const params = projectAgentFilesParamsSchema.parse(request.params);
-      const fileSet = await request.appContext.services.agentFilesService.getOrCreateDefault(
-        params.projectId,
-        request.authUser!.userId
-      );
       const body = previewAgentFileSetSchema.parse(request.body ?? {});
-      const result = await request.appContext.services.agentFilesService.previewFileSet(
+      const result = await request.appContext.services.agentFilesService.previewDefault(
         params.projectId,
-        fileSet.id,
         request.authUser!.userId,
-        body
+        body,
+        grant(request)
       );
       return { data: result, meta: null, error: null };
     })
@@ -83,16 +96,12 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
     "/projects/:projectId/agent-files/default/generate",
     internalAuthGuard(async (request) => {
       const params = projectAgentFilesParamsSchema.parse(request.params);
-      const fileSet = await request.appContext.services.agentFilesService.getOrCreateDefault(
-        params.projectId,
-        request.authUser!.userId
-      );
       const body = previewAgentFileSetSchema.parse(request.body ?? {});
-      const result = await request.appContext.services.agentFilesService.generateFileSet(
+      const result = await request.appContext.services.agentFilesService.generateDefault(
         params.projectId,
-        fileSet.id,
         request.authUser!.userId,
-        body
+        body,
+        grant(request)
       );
       return { data: result, meta: null, error: null };
     })
@@ -100,7 +109,7 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/agent-files/file-sets/:fileSetId",
-    internalAuthGuard(async (request) => {
+    internalProjectRead(async (request) => {
       const params = agentFileSetParamsSchema.parse(request.params);
       const result = await request.appContext.services.agentFilesService.getFileSet(
         params.projectId,
@@ -120,7 +129,8 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
         params.projectId,
         params.fileSetId,
         request.authUser!.userId,
-        body
+        body,
+        grant(request)
       );
       return { data: result, meta: null, error: null };
     })
@@ -135,7 +145,8 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
         params.projectId,
         params.fileSetId,
         request.authUser!.userId,
-        body
+        body,
+        grant(request)
       );
       return { data: result, meta: null, error: null };
     })
@@ -148,7 +159,8 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
       const result = await request.appContext.services.agentFilesService.archiveFileSet(
         params.projectId,
         params.fileSetId,
-        request.authUser!.userId
+        request.authUser!.userId,
+        grant(request)
       );
       return { data: result, meta: null, error: null };
     })
@@ -163,7 +175,8 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
         params.projectId,
         params.fileSetId,
         request.authUser!.userId,
-        body
+        body,
+        grant(request)
       );
       return { data: result, meta: null, error: null };
     })
@@ -171,9 +184,9 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/agent-files/file-sets/:fileSetId/staleness",
-    internalAuthGuard(async (request) => {
+    projectionRead(async (request, files) => {
       const params = agentFileSetParamsSchema.parse(request.params);
-      const result = await request.appContext.services.agentFilesService.getStaleness(
+      const result = await files.getStaleness(
         params.projectId,
         params.fileSetId,
         request.authUser!.userId
@@ -184,9 +197,9 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/agent-files/file-sets/:fileSetId/diff",
-    internalAuthGuard(async (request) => {
+    projectionRead(async (request, files) => {
       const params = agentFileSetParamsSchema.parse(request.params);
-      const result = await request.appContext.services.agentFilesService.getDiff(
+      const result = await files.getDiff(
         params.projectId,
         params.fileSetId,
         request.authUser!.userId
@@ -197,9 +210,9 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/agent-files/file-sets/:fileSetId/download",
-    internalAuthGuard(async (request) => {
+    projectionRead(async (request, files) => {
       const params = agentFileSetParamsSchema.parse(request.params);
-      const result = await request.appContext.services.agentFilesService.downloadBundle(
+      const result = await files.downloadBundle(
         params.projectId,
         params.fileSetId,
         request.authUser!.userId
@@ -210,9 +223,9 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/agent-files/file-sets/:fileSetId/manifest",
-    internalAuthGuard(async (request) => {
+    projectionRead(async (request, files) => {
       const params = agentFileSetParamsSchema.parse(request.params);
-      const result = await request.appContext.services.agentFilesService.getManifest(
+      const result = await files.getManifest(
         params.projectId,
         params.fileSetId,
         request.authUser!.userId
@@ -223,9 +236,9 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/agent-files/file-sets/:fileSetId/github-readiness",
-    internalAuthGuard(async (request) => {
+    projectionRead(async (request, files) => {
       const params = agentFileSetParamsSchema.parse(request.params);
-      const result = await request.appContext.services.agentFilesService.getGithubReadiness(
+      const result = await files.getGithubReadiness(
         params.projectId,
         params.fileSetId,
         request.authUser!.userId
@@ -243,7 +256,8 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
         params.projectId,
         params.fileSetId,
         request.authUser!.userId,
-        body
+        body,
+        grant(request)
       );
       return { data: result, meta: null, error: null };
     })
@@ -251,9 +265,9 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/agent-files/file-sets/:fileSetId/quality",
-    internalAuthGuard(async (request) => {
+    projectionRead(async (request, files) => {
       const params = agentFileSetParamsSchema.parse(request.params);
-      const result = await request.appContext.services.agentFilesService.getQualityReport(
+      const result = await files.getQualityReport(
         params.projectId,
         params.fileSetId,
         request.authUser!.userId
@@ -271,7 +285,8 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
         params.projectId,
         params.fileSetId,
         request.authUser!.userId,
-        body
+        body,
+        grant(request)
       );
       return { data: result, meta: null, error: null };
     })
@@ -279,9 +294,9 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/agent-files/file-sets/:fileSetId/drift",
-    internalAuthGuard(async (request) => {
+    projectionRead(async (request, files) => {
       const params = agentFileSetParamsSchema.parse(request.params);
-      const result = await request.appContext.services.agentFilesService.getDriftReport(
+      const result = await files.getDriftReport(
         params.projectId,
         params.fileSetId,
         request.authUser!.userId
@@ -299,7 +314,8 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
         params.projectId,
         params.fileSetId,
         request.authUser!.userId,
-        body
+        body,
+        grant(request)
       );
       return { data: result, meta: null, error: null };
     })
@@ -307,9 +323,9 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/agent-files/file-sets/:fileSetId/release-gate",
-    internalAuthGuard(async (request) => {
+    projectionRead(async (request, files) => {
       const params = agentFileSetParamsSchema.parse(request.params);
-      const result = await request.appContext.services.agentFilesService.checkReleaseGate(
+      const result = await files.getReleaseGate(
         params.projectId,
         params.fileSetId,
         request.authUser!.userId
@@ -325,7 +341,8 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
       const result = await request.appContext.services.agentFilesService.checkReleaseGate(
         params.projectId,
         params.fileSetId,
-        request.authUser!.userId
+        request.authUser!.userId,
+        grant(request)
       );
       return { data: result, meta: null, error: null };
     })
@@ -340,7 +357,8 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
         params.projectId,
         params.fileSetId,
         request.authUser!.userId,
-        body
+        body,
+        grant(request)
       );
       return { data: result, meta: null, error: null };
     })
@@ -348,7 +366,7 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/agent-files/file-sets/:fileSetId/files/:fileId/latest",
-    internalAuthGuard(async (request) => {
+    internalProjectRead(async (request) => {
       const params = agentFileParamsSchema.parse(request.params);
       const result = await request.appContext.services.agentFilesService.getLatestFile(
         params.projectId,
@@ -369,7 +387,8 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
         params.projectId,
         params.fileSetId,
         request.authUser!.userId,
-        body
+        body,
+        grant(request)
       );
       reply.code(201);
       return { data: result, meta: null, error: null };
@@ -378,7 +397,7 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/agent-files/file-sets/:fileSetId/sync-runs",
-    internalAuthGuard(async (request) => {
+    internalProjectRead(async (request) => {
       const params = agentFileSetParamsSchema.parse(request.params);
       const result = await request.appContext.services.agentFilesService.listSyncRuns(
         params.projectId,
@@ -391,7 +410,7 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/agent-files/file-sets/:fileSetId/sync-runs/:syncRunId",
-    internalAuthGuard(async (request) => {
+    internalProjectRead(async (request) => {
       const params = agentFileSyncRunParamsSchema.parse(request.params);
       const result = await request.appContext.services.agentFilesService.getSyncRun(
         params.projectId,
@@ -413,7 +432,8 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
         params.fileSetId,
         params.syncRunId,
         request.authUser!.userId,
-        body
+        body,
+        grant(request)
       );
       return { data: result, meta: null, error: null };
     })
@@ -421,7 +441,7 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/agent-files/file-sets/:fileSetId/files/:fileId",
-    internalAuthGuard(async (request) => {
+    internalProjectRead(async (request) => {
       const params = agentFileParamsSchema.parse(request.params);
       const result = await request.appContext.services.agentFilesService.getFile(
         params.projectId,
@@ -435,7 +455,7 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/agent-files/file-sets/:fileSetId/files/:fileId/versions",
-    internalAuthGuard(async (request) => {
+    internalProjectRead(async (request) => {
       const params = agentFileParamsSchema.parse(request.params);
       const result = await request.appContext.services.agentFilesService.listFileVersions(
         params.projectId,
@@ -449,7 +469,7 @@ export const registerAgentFilesRoutes: FastifyPluginAsync = async (app) => {
 
   app.get(
     "/projects/:projectId/agent-files/file-sets/:fileSetId/files/:fileId/versions/:versionId",
-    internalAuthGuard(async (request) => {
+    internalProjectRead(async (request) => {
       const params = agentFileVersionParamsSchema.parse(request.params);
       const result = await request.appContext.services.agentFilesService.getFileVersion(
         params.projectId,

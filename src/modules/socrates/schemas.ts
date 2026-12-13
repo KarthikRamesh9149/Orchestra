@@ -142,7 +142,27 @@ export const socratesV1SourceSchema = z.enum([
   "vscode"
 ]);
 
+// A handoff can name evidence, but only the server can resolve and seal it.
+export const questionSourceSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("document"),
+    documentId: z.string().guid(),
+    versionId: z.string().guid(),
+    parseRevision: z.number().int().min(1).max(2147483647),
+    title: z.string().min(1).max(240),
+    anchorId: z.string().min(1).max(1024).optional(),
+    quote: z.string().min(1).max(8000).optional()
+  }).strict(),
+  z.object({ kind: z.literal("suggestion"), messageId: z.string().guid() }).strict(),
+  z.object({ kind: z.literal("prior_question"), sessionId: z.string().guid(), messageId: z.string().guid(),
+    questionDigest: z.string().regex(/^[0-9a-f]{64}$/) }).strict()
+]).refine(source => source.kind !== "document" ||
+  ((source.anchorId === undefined) === (source.quote === undefined) && source.quote?.trim() !== ""),
+  "A quotation requires its passage anchor.");
+export type QuestionSource = z.infer<typeof questionSourceSchema>;
+
 export const socratesV1AskBodySchema = z.object({
+  questionSource: questionSourceSchema.optional(),
   question: z.string().trim().min(1).max(8000).optional(),
   content: z.string().trim().min(1).max(8000).optional(),
   prompt: z.string().trim().min(1).max(8000).optional(),
@@ -205,6 +225,7 @@ export const openTargetRefSchema = z.union([
     targetType: z.literal("live_doc_section"),
     targetRef: z.object({
       sectionKey: z.string().min(1).max(200),
+      revisionId: z.string().guid().optional(),
       diagramId: z.string().guid().optional(),
     }).strict(),
   }).strict(),

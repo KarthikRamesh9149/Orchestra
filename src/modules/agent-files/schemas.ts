@@ -12,7 +12,7 @@ const safeText = (label: string, min = 1, max = 200) =>
     .refine((value) => !safeTextPattern.test(value), { message: `${label} contains unsafe content` });
 
 export const agentFileBranchProfileSchema = z.enum(["main", "mvp-v0", "custom"]);
-export const agentFileRedactionModeSchema = z.enum(["internal", "implementation_only", "client_safe"]).default("internal");
+export const agentFileRedactionModeSchema = z.literal("internal").default("internal");
 
 export const projectAgentFilesParamsSchema = z.object({
   projectId: z.string().guid()

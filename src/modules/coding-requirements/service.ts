@@ -1,3 +1,4 @@
+import { withAiDispatch } from "../../lib/ai/dispatch.js";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import { createHash } from "node:crypto";
 import { AppError } from "../../app/errors.js";
@@ -15,6 +16,20 @@ import {
 } from "./schemas.js";
 import { ProjectService } from "../projects/service.js";
 import type { CitationSchema, OpenTargetRef } from "../socrates/schemas.js";
+import { lockDecisionAuthority } from "../changes/decision-authority.js";
+import {
+  authorizeLineage, authorizeProjectLineage, diagramLineage, readLineage, sealLineage, sealProjectLineage,
+  unavailableEvidence, withoutLineage, type Lineage, type LineageRef
+} from "../../lib/retrieval/lineage.js";
+import { lineageDigest } from "../../lib/retrieval/lineage-digest.js";
+
+function evidenceRef(citation: Pick<CitationSchema, "type" | "refId">): LineageRef {
+  const kind = ({
+    product_brain: "artifact", project_responsibility: "responsibility", project_diagram: "diagram",
+    coding_requirements: "coding_requirement"
+  } as Record<string, string>)[citation.type] ?? citation.type;
+  return { kind, id: citation.refId };
+}
 
 type EvidenceCard = {
   evidenceId: string;
@@ -33,6 +48,23 @@ type CodingRequirementsRow = Prisma.ProjectCodingRequirementsGetPayload<{
   };
 }>;
 
+function inputsFor(projectId: string, row: CodingRequirementsRow) {
+  const artifact = row.artifactVersion;
+  if (row.projectId !== projectId || artifact.projectId !== projectId || artifact.id !== row.artifactVersionId ||
+    artifact.artifactType !== "engineering_requirements") return null;
+  const pins = readLineage(artifact.payloadJson);
+  if (!pins?.some(ref => ref.kind === "project" && ref.id === projectId && ref.hash) ||
+      !Array.isArray(artifact.sourceRefsJson)) return null;
+  const indexed = new Set(pins.map(ref => ref.kind + ":" + ref.id));
+  for (const citation of artifact.sourceRefsJson) {
+    if (!citation || typeof citation !== "object" || Array.isArray(citation) ||
+        typeof citation.type !== "string" || typeof citation.refId !== "string") return null;
+    const ref = evidenceRef(citation as CitationSchema);
+    if (!indexed.has(ref.kind + ":" + ref.id)) return null;
+  }
+  return pins;
+}
+
 export class CodingRequirementsService {
   constructor(
     private readonly prisma: PrismaClient,
@@ -42,33 +74,44 @@ export class CodingRequirementsService {
     private readonly jobs: JobDispatcher
   ) {}
 
-  async generate(projectId: string, actorUserId: string, input: GenerateCodingRequirementsInput) {
+  async generate(projectId: string, actorUserId: string, input: GenerateCodingRequirementsInput, origin?: { lineage: Lineage }) {
     await this.projectService.ensureProjectMemberCanManageTeamContext(projectId, actorUserId);
-    const project = await this.loadProject(projectId);
-    const evidence = await this.buildEvidencePack(projectId, input);
+    // Select the exact source text and pin its owner, status and revision in
+    // the same read snapshot. Do not keep a transaction open for the model.
+    const { project, evidence, lineage } = await this.prisma.$transaction(async tx => {
+      const project = await this.loadProject(tx, projectId);
+      const evidence = await this.buildEvidencePack(tx, projectId, actorUserId, input);
+      const lineage = await sealLineage(tx, projectId, actorUserId, [
+        ...(origin?.lineage.refs ?? []), { kind: "project", id: projectId },
+        ...evidence.cards.map(card => evidenceRef(card.citationRef))
+      ]);
+      return { project, evidence, lineage };
+    }, { isolationLevel: "RepeatableRead" });
+    await sealLineage(this.prisma, projectId, actorUserId, lineage.refs);
     const fallback = this.buildFallbackPayload(evidence.cards);
-    const generated = await this.generationProvider.generateObject({
-      task: "coding_requirements_generation",
-      systemPrompt: buildCodingRequirementsSystemPrompt(),
-      prompt: buildCodingRequirementsPrompt({
-        projectName: project.name,
-        focus: input.focus,
-        prompt: input.prompt,
-        evidenceText: this.formatEvidenceForPrompt(evidence.cards)
-      }),
-      schema: codingRequirementsPayloadSchema,
-      fallback: () => fallback,
-      maxOutputTokens: 6000,
-      timeoutMs: 30_000,
-      telemetry: {
-        projectId,
-        focus: input.focus,
-        sourceRefCount: input.sourceRefs.length
-      }
-    });
+    const generated = await withAiDispatch(() => sealLineage(this.prisma, projectId, actorUserId, lineage.refs), () =>
+      this.generationProvider.generateObject({
+        task: "coding_requirements_generation",
+        systemPrompt: buildCodingRequirementsSystemPrompt(),
+        prompt: buildCodingRequirementsPrompt({
+          projectName: project.name,
+          focus: input.focus,
+          prompt: input.prompt,
+          evidenceText: this.formatEvidenceForPrompt(evidence.cards)
+        }),
+        schema: codingRequirementsPayloadSchema,
+        fallback: () => fallback,
+        maxOutputTokens: 6000,
+        timeoutMs: 30_000,
+        telemetry: {
+          projectId,
+          focus: input.focus,
+          sourceRefCount: input.sourceRefs.length
+        }
+      }));
 
     const payload = this.validatePayload(generated, evidence.cards);
-    const persisted = await this.persistPayload(project, actorUserId, payload, input, evidence.cards);
+    const persisted = await this.persistPayload(project, actorUserId, payload, input, evidence.cards, lineage);
     return {
       ...persisted,
       next: {
@@ -85,7 +128,7 @@ export class CodingRequirementsService {
 
   async getCurrent(projectId: string, actorUserId: string) {
     await this.projectService.ensureProjectMemberCanUseSocrates(projectId, actorUserId);
-    const row = await this.loadCurrent(projectId);
+    const row = await this.loadCurrent(projectId, actorUserId);
     if (!row) {
       throw new AppError(404, "Coding requirements not found", "coding_requirements_not_found");
     }
@@ -93,25 +136,34 @@ export class CodingRequirementsService {
   }
 
   async acceptDraft(projectId: string, codingRequirementsId: string, actorUserId: string) {
-    const approval = await this.projectService.ensureProjectTruthApprover(projectId, actorUserId);
+    await this.projectService.ensureProjectTruthApprover(projectId, actorUserId);
     const existing = await this.prisma.projectCodingRequirements.findFirst({
       where: { id: codingRequirementsId, projectId },
       include: { artifactVersion: true, mermaidDiagram: true }
     });
     if (!existing) throw new AppError(404, "Coding requirements draft not found", "coding_requirements_not_found");
-    if (existing.artifactVersion.status === "accepted") return this.toDto(existing, true);
+    if (existing.artifactVersion.status === "accepted") {
+      const [visible] = await this.visibleRows(projectId, actorUserId, [existing]);
+      if (!visible) throw unavailableEvidence();
+      return this.toDto(visible, true);
+    }
     if (existing.artifactVersion.status !== "draft") {
       throw new AppError(409, "Only a draft coding-requirements artifact can be accepted", "coding_requirements_not_acceptable");
     }
 
     await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM projects WHERE id = ${projectId}::uuid FOR UPDATE`;
+      const refs = inputsFor(projectId, existing);
+      if (!refs) throw unavailableEvidence();
       const claimed = await tx.artifactVersion.updateMany({
-        where: { id: existing.artifactVersionId, projectId, artifactType: "engineering_requirements", status: "draft" },
+        where: { id: existing.artifactVersionId, projectId, artifactType: "engineering_requirements", status: "draft",
+          payloadJson: { equals: existing.artifactVersion.payloadJson as Prisma.InputJsonValue } },
         data: { status: "accepted", acceptedAt: new Date() }
       });
       if (claimed.count !== 1) {
         throw new AppError(409, "Coding requirements changed while being reviewed; reload before accepting", "coding_requirements_state_changed");
       }
+      const approval = await lockDecisionAuthority(tx, projectId, existing.orgId, actorUserId);
       await tx.artifactVersion.updateMany({
         where: {
           projectId,
@@ -121,50 +173,64 @@ export class CodingRequirementsService {
         },
         data: { status: "superseded" }
       });
+      // A draft may explicitly depend on a prior engineering artifact.
+      // Validate the new state before committing a self-invalidating approval.
+      await sealLineage(tx, projectId, actorUserId, refs);
+      await sealProjectLineage(tx, projectId, refs);
       if (existing.mermaidDiagramId) {
+        const diagram = existing.mermaidDiagram;
+        if (!diagram || diagram.id !== existing.mermaidDiagramId || diagram.projectId !== projectId ||
+            diagram.orgId !== existing.orgId || diagram.linkedArtifactVersionId !== existing.artifactVersionId ||
+            diagram.status !== "draft" || diagram.deletedAt || lineageDigest(readLineage(diagram.lineageJson)) !== lineageDigest(refs))
+          throw unavailableEvidence();
+        const parents = diagramLineage(diagram);
+        if (!parents) throw unavailableEvidence();
+        await sealProjectLineage(tx, projectId, parents);
         await tx.projectDiagram.update({
-          where: { id: existing.mermaidDiagramId },
+          where: { id: existing.mermaidDiagramId, projectId, orgId: existing.orgId, status: "draft",
+            deletedAt: null, updatedAt: diagram.updatedAt, linkedArtifactVersionId: existing.artifactVersionId },
           data: { status: "active", updatedByUserId: actorUserId }
         });
       }
       await tx.socratesSuggestion.deleteMany({ where: { session: { projectId } } });
+      await this.auditService.recordWithClient(tx, {
+        orgId: existing.orgId, projectId, actorUserId, eventType: "coding_requirements_accepted",
+        entityType: "coding_requirements", entityId: codingRequirementsId,
+        payload: { artifactVersionId: existing.artifactVersionId, acceptedByAuthority: approval.authority,
+          delegatedApproverGrantId: approval.delegatedApproverGrantId }
+      });
     });
 
     const accepted = await this.prisma.projectCodingRequirements.findFirstOrThrow({
       where: { id: codingRequirementsId, projectId },
       include: { artifactVersion: true, mermaidDiagram: true }
     });
-    await this.auditService.record({
-      orgId: accepted.orgId,
-      projectId,
-      actorUserId,
-      eventType: "coding_requirements_accepted",
-      entityType: "coding_requirements",
-      entityId: codingRequirementsId,
-      payload: {
-        artifactVersionId: accepted.artifactVersionId,
-        acceptedByAuthority: approval.authority,
-        delegatedApproverGrantId: approval.delegatedApproverGrantId
-      }
-    });
     await enqueueProjectDashboardRefreshByProjectId(this.prisma, this.jobs, projectId, "coding_requirements_accepted");
-    return this.toDto(accepted, true);
+    const [visible] = await this.visibleRows(projectId, actorUserId, [accepted]);
+    if (!visible || visible.artifactVersion.status !== "accepted") throw unavailableEvidence();
+    return this.toDto(visible, true);
   }
 
   async getHistory(projectId: string, actorUserId: string, query: { page: number; pageSize: number }) {
     await this.projectService.ensureProjectMemberCanUseSocrates(projectId, actorUserId);
     const page = Math.max(query.page, 1);
     const pageSize = Math.min(Math.max(query.pageSize, 1), 50);
-    const [totalCount, rows] = await Promise.all([
-      this.prisma.projectCodingRequirements.count({ where: { projectId } }),
-      this.prisma.projectCodingRequirements.findMany({
+    const rows: CodingRequirementsRow[] = [];
+    let totalCount = 0;
+    let cursor: string | undefined;
+    for (;;) {
+      const batch: CodingRequirementsRow[] = await this.prisma.projectCodingRequirements.findMany({
         where: { projectId },
         include: { artifactVersion: true, mermaidDiagram: true },
-        orderBy: { createdAt: "desc" },
-        skip: (page - 1) * pageSize,
-        take: pageSize
-      })
-    ]);
+        orderBy: [{ createdAt: "desc" }, { id: "asc" }],
+        take: 100, ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {})
+      });
+      for (const row of await this.visibleRows(projectId, actorUserId, batch)) {
+        if (totalCount++ >= (page - 1) * pageSize && rows.length < pageSize) rows.push(row);
+      }
+      if (batch.length < 100) break;
+      cursor = batch.at(-1)!.id;
+    }
     return {
       items: rows.map((row) => this.toDto(row, false)),
       meta: {
@@ -178,11 +244,11 @@ export class CodingRequirementsService {
 
   async getFlowchart(projectId: string, actorUserId: string) {
     await this.projectService.ensureProjectMemberCanUseSocrates(projectId, actorUserId);
-    const row = await this.loadCurrent(projectId);
+    const row = await this.loadCurrent(projectId, actorUserId);
     if (!row) {
       throw new AppError(404, "Coding requirements not found", "coding_requirements_not_found");
     }
-    const payload = codingRequirementsPayloadSchema.parse(row.artifactVersion.payloadJson);
+    const payload = codingRequirementsPayloadSchema.parse(withoutLineage(row.artifactVersion.payloadJson));
     return {
       mermaid: payload.mermaid,
       diagram: isActiveCodingFlowchart(row.mermaidDiagram)
@@ -204,14 +270,10 @@ export class CodingRequirementsService {
     };
   }
 
-  async buildEngineeringSummary(projectId: string) {
-    const row = await this.prisma.projectCodingRequirements.findFirst({
-      where: { projectId, artifactVersion: { status: "accepted", artifactType: "engineering_requirements" } },
-      include: { artifactVersion: true, mermaidDiagram: true },
-      orderBy: { createdAt: "desc" }
-    });
+  async buildEngineeringSummary(projectId: string, actor: string | null = null, db: Prisma.TransactionClient = this.prisma) {
+    const row = await this.loadCurrent(projectId, actor, db);
     if (!row) return this.emptyEngineeringSummary(projectId);
-    const payload = codingRequirementsPayloadSchema.parse(row.artifactVersion.payloadJson);
+    const payload = codingRequirementsPayloadSchema.parse(withoutLineage(row.artifactVersion.payloadJson));
     return {
       hasCodingRequirements: true,
       latestGeneratedAt: payload.generatedAt,
@@ -233,9 +295,9 @@ export class CodingRequirementsService {
       take: 20
     });
     const tokens = tokenize(query);
-    return rows
+    return (await this.visibleRows(projectId, null, rows))
       .map((row) => {
-        const payload = codingRequirementsPayloadSchema.parse(row.artifactVersion.payloadJson);
+        const payload = codingRequirementsPayloadSchema.parse(withoutLineage(row.artifactVersion.payloadJson));
         const text = [
           payload.summary,
           payload.modules.map((module) => `${module.name} ${module.purpose} ${module.requirements.join(" ")}`).join(" "),
@@ -282,7 +344,7 @@ export class CodingRequirementsService {
       }));
   }
 
-  private async buildEvidencePack(projectId: string, input: GenerateCodingRequirementsInput) {
+  private async buildEvidencePack(db: Prisma.TransactionClient, projectId: string, actorUserId: string, input: GenerateCodingRequirementsInput) {
     const cards: EvidenceCard[] = [];
     const add = (card: EvidenceCard) => {
       const key = `${card.citationRef.type}:${card.citationRef.refId}`;
@@ -292,8 +354,9 @@ export class CodingRequirementsService {
     };
 
     for (const ref of input.sourceRefs) {
-      add(await this.resolveSourceRef(projectId, ref));
+      add(await this.resolveSourceRef(db, projectId, ref));
     }
+    const explicitCount = cards.length;
 
     const [
       productBrain,
@@ -306,35 +369,35 @@ export class CodingRequirementsService {
       changes,
       messages
     ] = await Promise.all([
-      this.prisma.artifactVersion.findFirst({
+      db.artifactVersion.findFirst({
         where: { projectId, artifactType: "product_brain", status: "accepted" },
         orderBy: { versionNumber: "desc" }
       }),
-      this.prisma.brainNode.findMany({ where: { projectId }, orderBy: { createdAt: "desc" }, take: 8 }),
-      this.prisma.documentSection.findMany({
+      db.brainNode.findMany({ where: { projectId }, orderBy: { createdAt: "desc" }, take: 8 }),
+      db.documentSection.findMany({
         where: { projectId },
         orderBy: { createdAt: "desc" },
         take: 8,
         include: { documentVersion: { include: { document: true } } }
       }),
-      this.prisma.projectContextEntry.findMany({
+      db.projectContextEntry.findMany({
         where: { projectId, status: "active" },
         orderBy: { updatedAt: "desc" },
         take: 8
       }),
-      this.prisma.projectResponsibility.findMany({ where: { projectId }, orderBy: { updatedAt: "desc" }, take: 8 }),
-      this.prisma.projectDiagram.findMany({ where: { projectId, status: "active" }, orderBy: { updatedAt: "desc" }, take: 5 }),
-      this.prisma.decisionRecord.findMany({
+      db.projectResponsibility.findMany({ where: { projectId }, orderBy: { updatedAt: "desc" }, take: 8 }),
+      db.projectDiagram.findMany({ where: { projectId, status: "active" }, orderBy: { updatedAt: "desc" }, take: 5 }),
+      db.decisionRecord.findMany({
         where: { projectId, status: { in: ["accepted", "open"] } },
         orderBy: { updatedAt: "desc" },
         take: 6
       }),
-      this.prisma.specChangeProposal.findMany({
+      db.specChangeProposal.findMany({
         where: { projectId, status: { in: ["accepted", "needs_review"] } },
         orderBy: { updatedAt: "desc" },
         take: 6
       }),
-      this.prisma.communicationMessage.findMany({
+      db.communicationMessage.findMany({
         where: { projectId, isDeletedByProvider: false },
         orderBy: { sentAt: "desc" },
         take: 6,
@@ -347,7 +410,7 @@ export class CodingRequirementsService {
         evidenceId: `product_brain:${productBrain.id}`,
         sourceType: "product_brain",
         title: "Accepted Product Brain",
-        excerpt: excerpt(JSON.stringify(productBrain.payloadJson), 1600),
+        excerpt: excerpt(JSON.stringify(withoutLineage(productBrain.payloadJson)), 1600),
         whySelected: "latest accepted Product Brain",
         citationRef: { type: "product_brain", refId: productBrain.id, label: "Accepted Product Brain", confidence: 1 }
       });
@@ -420,8 +483,8 @@ export class CodingRequirementsService {
         evidenceId: `decision_record:${decision.id}`,
         sourceType: "decision_record",
         title: decision.title,
-        excerpt: excerpt(`${decision.status} ${decision.statement} ${decision.sourceSummary ?? ""}`, 700),
-        whySelected: "accepted/open decision context",
+        excerpt: excerpt(`${decision.status} ${decision.statement}`, 700),
+        whySelected: "approved decision",
         citationRef: { type: "decision_record", refId: decision.id, label: decision.title },
         openTarget: { targetType: "decision_record", targetRef: { decisionId: decision.id } }
       });
@@ -449,14 +512,21 @@ export class CodingRequirementsService {
       });
     }
 
-    return { cards: cards.slice(0, 40) };
+    const permissions = await authorizeLineage(db, projectId, actorUserId, cards.map(card => [evidenceRef(card.citationRef)]));
+    if (permissions.slice(0, explicitCount).some(ok => !ok)) throw unavailableEvidence();
+    return { cards: cards.filter((_, i) => permissions[i]).slice(0, 40) };
   }
 
-  private async resolveSourceRef(projectId: string, ref: CodingRequirementsSourceRef): Promise<EvidenceCard> {
+  private async resolveSourceRef(db: Prisma.TransactionClient, projectId: string, ref: CodingRequirementsSourceRef): Promise<EvidenceCard> {
     switch (ref.type) {
       case "document": {
-        const section = await this.prisma.documentSection.findFirst({
-          where: { projectId, documentVersion: { documentId: ref.id, document: { projectId } } },
+        const document = await db.document.findFirst({ where: { id: ref.id, projectId, archivedAt: null }, select: { currentVersionId: true } });
+        const version = document?.currentVersionId && await db.documentVersion.findFirst({
+          where: { id: document.currentVersionId, projectId, documentId: ref.id }, select: { id: true, parseRevision: true }
+        });
+        if (!version) throw unavailableEvidence();
+        const section = await db.documentSection.findFirst({
+          where: { projectId, documentVersionId: version.id, parseRevision: version.parseRevision },
           include: { documentVersion: { include: { document: true } } },
           orderBy: { orderIndex: "asc" }
         });
@@ -475,7 +545,7 @@ export class CodingRequirementsService {
         };
       }
       case "document_section": {
-        const section = await this.prisma.documentSection.findFirst({
+        const section = await db.documentSection.findFirst({
           where: { id: ref.id, projectId },
           include: { documentVersion: { include: { document: true } } }
         });
@@ -494,7 +564,7 @@ export class CodingRequirementsService {
         };
       }
       case "brain_node": {
-        const node = await this.prisma.brainNode.findFirst({ where: { id: ref.id, projectId } });
+        const node = await db.brainNode.findFirst({ where: { id: ref.id, projectId } });
         if (!node) throw new AppError(422, "Invalid coding requirements source reference", "invalid_coding_requirements_source_ref");
         return {
           evidenceId: `brain_node:${node.id}`,
@@ -507,7 +577,7 @@ export class CodingRequirementsService {
         };
       }
       case "project_context": {
-        const context = await this.prisma.projectContextEntry.findFirst({ where: { id: ref.id, projectId, status: "active" } });
+        const context = await db.projectContextEntry.findFirst({ where: { id: ref.id, projectId, status: "active" } });
         if (!context) throw new AppError(422, "Invalid coding requirements source reference", "invalid_coding_requirements_source_ref");
         return {
           evidenceId: `project_context:${context.id}`,
@@ -520,7 +590,7 @@ export class CodingRequirementsService {
         };
       }
       case "project_responsibility": {
-        const responsibility = await this.prisma.projectResponsibility.findFirst({ where: { id: ref.id, projectId } });
+        const responsibility = await db.projectResponsibility.findFirst({ where: { id: ref.id, projectId } });
         if (!responsibility) throw new AppError(422, "Invalid coding requirements source reference", "invalid_coding_requirements_source_ref");
         return {
           evidenceId: `project_responsibility:${responsibility.id}`,
@@ -533,7 +603,7 @@ export class CodingRequirementsService {
         };
       }
       case "project_diagram": {
-        const diagram = await this.prisma.projectDiagram.findFirst({ where: { id: ref.id, projectId, status: "active" } });
+        const diagram = await db.projectDiagram.findFirst({ where: { id: ref.id, projectId, status: "active" } });
         if (!diagram) throw new AppError(422, "Invalid coding requirements source reference", "invalid_coding_requirements_source_ref");
         return {
           evidenceId: `project_diagram:${diagram.id}`,
@@ -546,10 +616,10 @@ export class CodingRequirementsService {
         };
       }
       case "artifact_version": {
-        const artifact = await this.prisma.artifactVersion.findFirst({ where: { id: ref.id, projectId, status: "accepted" } });
+        const artifact = await db.artifactVersion.findFirst({ where: { id: ref.id, projectId, status: "accepted" } });
         if (!artifact) throw new AppError(422, "Invalid coding requirements source reference", "invalid_coding_requirements_source_ref");
         if (artifact.artifactType === "engineering_requirements") {
-          const requirements = await this.prisma.projectCodingRequirements.findFirst({
+          const requirements = await db.projectCodingRequirements.findFirst({
             where: { projectId, artifactVersionId: artifact.id }
           });
           if (!requirements) {
@@ -559,7 +629,7 @@ export class CodingRequirementsService {
             evidenceId: `coding_requirements:${requirements.id}`,
             sourceType: "coding_requirements",
             title: `Engineering requirements v${artifact.versionNumber}`,
-            excerpt: excerpt(JSON.stringify(artifact.payloadJson), 1000),
+            excerpt: excerpt(JSON.stringify(withoutLineage(artifact.payloadJson)), 1000),
             whySelected: "explicit engineering requirements artifact source ref",
             citationRef: { type: "coding_requirements", refId: requirements.id, label: `Engineering requirements v${artifact.versionNumber}` },
             openTarget: {
@@ -575,7 +645,7 @@ export class CodingRequirementsService {
           evidenceId: `artifact_version:${artifact.id}`,
           sourceType: "product_brain",
           title: `${artifact.artifactType} v${artifact.versionNumber}`,
-          excerpt: excerpt(JSON.stringify(artifact.payloadJson), 1000),
+          excerpt: excerpt(JSON.stringify(withoutLineage(artifact.payloadJson)), 1000),
           whySelected: "explicit artifact source ref",
           citationRef: { type: "product_brain", refId: artifact.id, label: `${artifact.artifactType} v${artifact.versionNumber}` }
         };
@@ -661,10 +731,12 @@ export class CodingRequirementsService {
     actorUserId: string,
     payload: CodingRequirementsPayload,
     input: GenerateCodingRequirementsInput,
-    evidenceCards: EvidenceCard[]
+    evidenceCards: EvidenceCard[],
+    lineage: Lineage
   ) {
     const changeSummary = createSignature(payload);
     const result = await this.prisma.$transaction(async (tx) => {
+      const __lineage = await sealLineage(tx, project.id, actorUserId, lineage.refs);
       const latestAny = await tx.artifactVersion.findFirst({
         where: { projectId: project.id, artifactType: "engineering_requirements" },
         orderBy: { versionNumber: "desc" }
@@ -677,7 +749,7 @@ export class CodingRequirementsService {
           parentVersionId: latestAny?.id ?? null,
           status: "draft",
           sourceRefsJson: evidenceCards.map((card) => card.citationRef) as object,
-          payloadJson: payload as object,
+          payloadJson: { ...payload, __lineage } as object,
           changeSummary,
           createdBy: actorUserId,
           acceptedAt: null
@@ -694,6 +766,7 @@ export class CodingRequirementsService {
             diagramType: "coding_flow",
             mermaidSource: payload.mermaid,
             source: "socrates_generated",
+            lineageJson: { __lineage },
             status: "draft",
             linkedDocumentSectionIdsJson: [],
             linkedBrainNodeIdsJson: [],
@@ -743,16 +816,31 @@ export class CodingRequirementsService {
     return this.toDto(result, true);
   }
 
-  private async loadCurrent(projectId: string) {
-    return this.prisma.projectCodingRequirements.findFirst({
+  private async visibleRows(projectId: string, actor: string | null, rows: CodingRequirementsRow[], db: Prisma.TransactionClient = this.prisma) {
+    const groups = rows.map(row => inputsFor(projectId, row));
+    const diagrams = rows.map(row => {
+      const diagram = row.mermaidDiagram;
+      if (!diagram || diagram.id !== row.mermaidDiagramId || diagram.projectId !== projectId || diagram.orgId !== row.orgId ||
+          diagram.linkedArtifactVersionId !== row.artifactVersionId || diagram.status !== "active" || diagram.deletedAt) return null;
+      return diagramLineage(diagram);
+    });
+    const visible = actor ? await authorizeLineage(db, projectId, actor, [...groups, ...diagrams])
+      : await authorizeProjectLineage(db, projectId, [...groups, ...diagrams]);
+    return rows.flatMap((row, i) => visible[i] ? [{ ...row, mermaidDiagram: visible[rows.length + i] ? row.mermaidDiagram : null }] : []);
+  }
+
+  private async loadCurrent(projectId: string, actor: string | null, db: Prisma.TransactionClient = this.prisma) {
+    const row = await db.projectCodingRequirements.findFirst({
       where: { projectId, artifactVersion: { artifactType: "engineering_requirements", status: "accepted" } },
       include: { artifactVersion: true, mermaidDiagram: true },
       orderBy: { createdAt: "desc" }
     });
+    if (!row || row.artifactVersion.status !== "accepted") return null;
+    return (await this.visibleRows(projectId, actor, [row], db))[0] ?? null;
   }
 
   private toDto(row: CodingRequirementsRow, includePayload: boolean) {
-    const payload = codingRequirementsPayloadSchema.parse(row.artifactVersion.payloadJson);
+    const payload = codingRequirementsPayloadSchema.parse(withoutLineage(row.artifactVersion.payloadJson));
     return {
       id: row.id,
       projectId: row.projectId,
@@ -771,8 +859,8 @@ export class CodingRequirementsService {
     };
   }
 
-  private async loadProject(projectId: string) {
-    const project = await this.prisma.project.findUnique({ where: { id: projectId }, select: { id: true, orgId: true, name: true } });
+  private async loadProject(db: Prisma.TransactionClient, projectId: string) {
+    const project = await db.project.findUnique({ where: { id: projectId }, select: { id: true, orgId: true, name: true } });
     if (!project) throw new AppError(404, "Project not found", "project_not_found");
     return project;
   }

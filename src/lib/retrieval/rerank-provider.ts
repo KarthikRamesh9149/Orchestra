@@ -1,3 +1,4 @@
+import { withAiDispatch } from "../ai/dispatch.js";
 import type { GenerationProvider } from "../ai/provider.js";
 import { rerank, type RerankInput } from "./rerank.js";
 import { detectHardQuery, type HardQueryResult } from "./hard-query.js";
@@ -19,6 +20,7 @@ export interface RerankProviderConfig {
   llmEnabledForIntents: RetrievalIntent[];
   failOpenToDeterministic: boolean;
   generationProvider?: GenerationProvider;
+  authorizedDispatch?: (rows: RetrievalCandidate[]) => Promise<() => Promise<void>>;
 }
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
@@ -112,15 +114,21 @@ export async function rerankWithProvider(input: {
       };
     }
 
-    const candidates = await withTimeout(llmRerank({
+    // Pin exactly the rows sent to the model. Even rows it discards are
+    // disclosed at dispatch and need a live check after queueing or retry.
+    const cards = providerCandidates.slice(0, input.config.llmMaxCandidates);
+    if (!input.config.authorizedDispatch) throw new Error("missing_rerank_authority");
+    const check = await input.config.authorizedDispatch(cards);
+    const candidates = await withTimeout(withAiDispatch(check, () => llmRerank({
       generationProvider: input.config.generationProvider!,
       query: input.query,
-      candidates: providerCandidates.slice(0, input.config.llmMaxCandidates),
+      candidates: cards,
       topK: input.config.topK,
       model: input.config.llmModel,
       maxOutputTokens: input.config.llmMaxOutputTokens,
       timeoutMs: input.config.timeoutMs
-    }), input.config.timeoutMs ?? 10_000, "reranker_timeout");
+    })), input.config.timeoutMs ?? 10_000, "reranker_timeout");
+    await check();
     return {
       candidates,
       telemetry: {
