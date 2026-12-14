@@ -10,15 +10,20 @@ import OpenAI, { type ClientOptions } from "openai";
  * where native fetch to the same endpoint succeeds). Forcing native fetch makes
  * embeddings, generation, transcription, and web search reliable in production.
  */
-export function createOpenAiClient(options: ClientOptions): OpenAI {
-  // A retry is another disclosure. Recheck on every transport attempt.
+export function createOpenAiClient(options: Omit<ClientOptions, "maxRetries">): OpenAI {
+  // Each application call has one reservation. A retry or a redirect could
+  // disclose data again and incur a second charge without a new reservation.
   const transport = globalThis.fetch;
-  const guarded = async (...args: Parameters<typeof transport>) => {
+  const guarded = async (input: Parameters<typeof transport>[0], init?: RequestInit) => {
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    signal?.throwIfAborted();
     await verifyAiDispatch();
-    return transport(...args);
+    signal?.throwIfAborted();
+    return transport(input, { ...init, redirect: "error" });
   };
   return new OpenAI({
     ...options,
+    maxRetries: 0,
     fetch: guarded as unknown as ClientOptions["fetch"]
   });
 }

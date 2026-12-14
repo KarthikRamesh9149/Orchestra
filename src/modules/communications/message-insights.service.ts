@@ -532,7 +532,9 @@ export class MessageInsightsService {
       model_tier: modelSelection.tier,
       proposal: shouldCreateProposal
     });
-    this.telemetry.setGauge?.("orchestra_ai_message_estimated_cost_usd", cost.totalCostUsd, { project_id: projectId });
+    if (cost.totalCostUsd !== null) {
+      this.telemetry.setGauge?.("orchestra_ai_message_estimated_cost_usd", cost.totalCostUsd, { project_id: projectId });
+    }
     await persistAiTelemetry({
       auditService: this.auditService,
       metrics: this.telemetry,

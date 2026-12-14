@@ -8,7 +8,7 @@ import { AppError } from "../../app/errors.js";
 import type { AppEnv } from "../../config/env.js";
 import type { EmbeddingProvider, GenerationProvider } from "../../lib/ai/provider.js";
 import { hasConfiguredGeneration } from "../../lib/ai/configuration.js";
-import { estimateAiCost, getModelForTask, pricingFromEnv, type AiLimiter } from "../../lib/ai-ops/index.js";
+import { aiCostForReservation, estimateAiCost, getModelForTask, pricingFromEnv, type AiLimiter } from "../../lib/ai-ops/index.js";
 import { classifyIntent } from "../../lib/retrieval/intent.js";
 import { buildRetrievalPlan, domainsFromPlan } from "../../lib/retrieval/planner.js";
 import { hybridRetrieveDetailed } from "../../lib/retrieval/hybrid.js";
@@ -81,14 +81,52 @@ export class DeepResearchService {
     }
   }
 
-  private webReserve() {
-    if (this.searchProvider.kind !== "openai") return 0;
-    const price = this.env.DEEP_RESEARCH_WEB_QUERY_RESERVE_USD;
-    if (price == null || !Number.isFinite(price) || price <= 0) {
-      throw new AppError(409, "Set a web query budget estimate before using public search, or choose internal sources.",
+  private researchModel(intent?: RetrievalIntent) {
+    return getModelForTask("socrates_answer", { intent, hardQuery: true, artifactGeneration: true }, this.env);
+  }
+
+  private hasResearchPricing(webOnly: boolean, focus?: string) {
+    if (this.env.RUNTIME_PROFILE === "desktop-local" || !this.env.OPENAI_API_KEY) return true;
+    // Probe only the selected rates. The actual request is priced and reserved
+    // later, once all prompt lengths are known.
+    const model = this.researchModel(focus ? classifyIntent(focus) : undefined);
+    return estimateAiCost({
+      pricing: pricingFromEnv(this.env), modelTier: model.tier,
+      inputTokens: 1, outputTokens: 1, embeddingTokens: webOnly ? 0 : 1
+    }).totalCostUsd !== null;
+  }
+
+  private webPolicy() {
+    if (!this.env.DEEP_RESEARCH_WEB_SEARCH_ENABLED) return { available: false, reason: "disabled" } as const;
+    if (this.searchProvider.kind !== "openai") return { available: false, reason: "provider_unavailable" } as const;
+    const rate = this.env.DEEP_RESEARCH_WEB_QUERY_RESERVE_USD;
+    // The focus changes the public query text, never the number of planned searches.
+    const count = buildWebQueries("", this.env.DEEP_RESEARCH_MAX_WEB_QUERIES).length;
+    const cap = this.env.DEEP_RESEARCH_MAX_COST_USD;
+    if (rate == null || !Number.isFinite(rate) || rate <= 0 || !count || !Number.isFinite(cap) || count * rate > cap) {
+      return { available: false, reason: "pricing_unconfigured" } as const;
+    }
+    return { available: true, reason: null, rate } as const;
+  }
+
+  private validateResearchPlan(sources: string[], privacyMode: string, requested: boolean, focus: string, admission = false) {
+    const selected = sources.includes("web");
+    if (selected !== requested || (selected && privacyMode !== "internal_plus_web")) {
+      throw new AppError(400, "Public web search requires explicit consent and the web source.", "deep_research_web_consent_required");
+    }
+    const webOnly = selected && sources.every(source => source === "web");
+    const note = admission ? " No research slot was used." : "";
+    if (!this.hasResearchPricing(webOnly, focus)) {
+      throw new AppError(503, "AI pricing is incomplete for the selected research sources." + note, "ai_pricing_unconfigured");
+    }
+    if (!selected) return { webOnly, webRate: 0 };
+    const policy = this.webPolicy();
+    if (policy.available) return { webOnly, webRate: policy.rate };
+    if (policy.reason === "pricing_unconfigured") {
+      throw new AppError(409, "Set a web query budget that covers the planned searches within the daily limit, or choose internal sources." + note,
         "deep_research_web_cost_unconfigured");
     }
-    return price;
+    throw new AppError(409, "Public web search is unavailable here. Choose internal sources." + note, "deep_research_web_unavailable");
   }
 
   async getUsage(projectId: string, actor: Actor) {
@@ -110,8 +148,11 @@ export class DeepResearchService {
         createdAt: { gte: monthStart, lt: nextMonth }
       }
     });
+    const policy = this.webPolicy();
+    const available = policy.available && this.hasResearchPricing(true);
     return {
       used,
+      webSearch: { available, reason: available ? null : policy.reason ?? "pricing_unconfigured" },
       limit: this.env.DEEP_RESEARCH_MONTHLY_LIMIT,
       resetLabel: `${MONTHS[nextMonth.getUTCMonth()]} ${nextMonth.getUTCDate()}`
     };
@@ -121,13 +162,12 @@ export class DeepResearchService {
     this.assertEnabled();
     await this.projectService.ensureProjectAccess(projectId, actor.userId);
 
+    const { webOnly } = this.validateResearchPlan(input.sources, input.privacyMode, input.webSearchEnabled, input.researchFocus, true);
     if (this.env.RUNTIME_PROFILE === 'desktop-local' && !hasConfiguredGeneration(this.env)) throw new AppError(409, 'Configure desktop AI before starting research. No run was created or charged. Offline document reading and search remain available.', 'ai_not_configured');
-    if (this.env.RUNTIME_PROFILE === "desktop-local" && this.embeddingProvider.unavailable) {
+    if (!webOnly && this.env.RUNTIME_PROFILE === "desktop-local" && this.embeddingProvider.unavailable) {
       throw new AppError(409, "Deep Research needs an active embedding index. Check AI and indexing in Settings, then try again. No research slot was used.", "research_embeddings_required");
     }
 
-    if (input.webSearchEnabled && input.privacyMode === "internal_plus_web" && input.sources.includes("web") &&
-        this.env.DEEP_RESEARCH_WEB_SEARCH_ENABLED) this.webReserve();
     const now = new Date();
     const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
     const nextMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
@@ -341,7 +381,28 @@ export class DeepResearchService {
     if (actorUserId && actorUserId !== run.createdByUserId) throw unavailableEvidence();
     const creator = run.createdByUserId;
     const identity = { id: runId, projectId, orgId: run.orgId, createdByUserId: creator };
-    if (this.env.RUNTIME_PROFILE === "desktop-local" && this.embeddingProvider.unavailable) {
+    // Worker configuration can differ from admission or change across a restart.
+    // Reject before claiming the run so an unstarted failure releases its slot.
+    const sources = Array.isArray(run.sourcesJson) ? run.sourcesJson.filter((source): source is string => typeof source === "string") : [];
+    let plan: { webRate: number; webOnly: boolean };
+    try {
+      plan = this.validateResearchPlan(sources, run.privacyMode, run.webSearchRequested, run.researchFocus);
+    } catch (error) {
+      if (!(error instanceof AppError)) throw error;
+      await writer.deepResearchRun.updateMany({
+        where: { ...identity, status: "queued" },
+        data: { status: "failed", progressStage: "failed", completedAt: new Date(),
+          errorMessage: error.message, ...(error.code === "ai_pricing_unconfigured" ? {} : { statsJson: { webSearchStatus: "failed" } }) }
+      });
+      return;
+    }
+    const { webRate, webOnly } = plan;
+    const wantWeb = webRate > 0;
+    const webConsent = wantWeb ? {
+      webSearchRequested: true, privacyMode: "internal_plus_web",
+      researchFocus: run.researchFocus, sourcesJson: { equals: sources }
+    } : {};
+    if (!webOnly && this.env.RUNTIME_PROFILE === "desktop-local" && this.embeddingProvider.unavailable) {
       await writer.deepResearchRun.updateMany({
         where: { ...identity, status: "queued", startedAt: null },
         data: { status: "failed", progressStage: "failed", completedAt: new Date(),
@@ -366,11 +427,10 @@ export class DeepResearchService {
     const assertOwner = async () => {
       await assertResearchDelivery(this.prisma, projectId, runId);
       const owner = await writer.deepResearchRun.findFirst({
-        where: { ...identity, ...this.ownedRun(runId, ownerToken) }, select: { leaseExpiresAt: true }
+        where: { ...identity, ...webConsent, ...this.ownedRun(runId, ownerToken) }, select: { leaseExpiresAt: true }
       });
       if (leaseLost || !owner?.leaseExpiresAt || owner.leaseExpiresAt.getTime() <= Date.now()) throw unavailableEvidence();
     };
-    let reserved = 0;
     const reserve = async (addCostUsd: number) => {
       await assertOwner();
       const decision = await this.aiLimiter.checkDailyCost({
@@ -379,7 +439,13 @@ export class DeepResearchService {
       if (decision?.allowed !== true) {
         throw new AppError(429, "Deep Research cost budget exceeded", "deep_research_cost_exceeded");
       }
-      reserved += addCostUsd;
+    };
+    let estimatedCostUsd = 0;
+    let knownCost = true;
+    const reserveEstimate = async (estimate: ReturnType<typeof estimateAiCost>) => {
+      await reserve(aiCostForReservation(estimate, this.env));
+      if (estimate.totalCostUsd === null) knownCost = false;
+      else estimatedCostUsd += estimate.totalCostUsd;
     };
     const renew = (change: { progressPercent?: number; progressStage?: string }) =>
       updateResearchLease(this.prisma, projectId, runId, async tx => {
@@ -413,8 +479,6 @@ export class DeepResearchService {
       if (project.orgId !== run.orgId || !creator) throw unavailableEvidence();
       const scope = await sealLineage(this.prisma, projectId, creator, [{ kind: "project", id: projectId }]);
       const focus = run.researchFocus;
-      const sources = ((run.sourcesJson as unknown as string[]) ?? []).filter(Boolean);
-      const wantWeb = run.webSearchRequested && run.privacyMode === "internal_plus_web" && sources.includes("web");
 
       // 1-3. internal evidence retrieval (reuse Socrates pipeline)
       const intent = classifyIntent(focus);
@@ -437,20 +501,22 @@ export class DeepResearchService {
         // retry. A stop does not recall requests the provider already received.
         await assertOwner();
       };
-      const model = getModelForTask("socrates_answer", { intent, hardQuery: true, artifactGeneration: true }, this.env);
+      const model = this.researchModel(intent);
       const pricing = pricingFromEnv(this.env);
-      const webRate = wantWeb && this.env.DEEP_RESEARCH_WEB_SEARCH_ENABLED ? this.webReserve() : 0;
-      const embedding = estimateAiCost({ pricing, modelTier: model.tier, inputTokens: 0, outputTokens: 0,
-        embeddingTokens: estimateTokens(focus) });
+      // Web-only research neither sends an embedding request nor reads internal excerpts.
       // A reservation remains consumed if a later stage fails. Each request
       // rechecks authority *after* waiting on the project-wide limiter.
-      await reserve(embedding.totalCostUsd);
-      await recheck(scope);
-      const queryEmbedding = await withAiDispatch(() => recheck(scope), () => this.embeddingProvider.embedText(focus));
+      let queryEmbedding: number[] = [];
+      if (!webOnly) {
+        await reserveEstimate(estimateAiCost({ pricing, modelTier: model.tier, inputTokens: 0, outputTokens: 0,
+          embeddingTokens: estimateTokens(focus) }));
+        await recheck(scope);
+        queryEmbedding = await withAiDispatch(() => recheck(scope), () => this.embeddingProvider.embedText(focus));
+      }
       // Read the selected excerpts and their transitive revisions from one
       // snapshot. No provider request runs in this read transaction.
       const selectedSources = new Set(sources);
-      const { cards, lineage } = await this.prisma.$transaction(async tx => {
+      const { cards, lineage } = webOnly ? { cards: [], lineage: scope } : await this.prisma.$transaction(async tx => {
         const db = tx as PrismaClient;
         const retrieval = await hybridRetrieveDetailed(db, this.embeddingProvider, project.orgId, {
           projectId,
@@ -506,43 +572,69 @@ export class DeepResearchService {
 
       // 5. optional public web search (focus-derived queries only)
       let webResults: SearchResult[] = [];
-      if (wantWeb && this.env.DEEP_RESEARCH_WEB_SEARCH_ENABLED) {
+      if (wantWeb) {
         await progress(50, "searching_public_web");
         const queries = buildWebQueries(focus, this.env.DEEP_RESEARCH_MAX_WEB_QUERIES);
-        if (webRate) await reserve(queries.length * webRate);
-        await recheck(lineage);
-        webResults = await this.searchProvider.search(queries, this.env.DEEP_RESEARCH_MAX_WEB_QUERIES * 3,
-          async () => { await recheck(lineage); });
+        const authorizeSearch = async () => {
+          await recheck(lineage);
+          if (this.validateResearchPlan(sources, run.privacyMode, run.webSearchRequested, focus).webRate !== webRate) {
+            throw new AppError(409, "Web search pricing changed. Start research again.", "deep_research_web_cost_unconfigured");
+          }
+        };
+        // Hold the full budget even on failure. A successful search may fill
+        // the result limit early, so only count attempts for the run estimate.
+        const planned = queries.length;
+        await reserve(planned * webRate);
+        await authorizeSearch();
+        let attempts = 0;
+        const onAttempt = () => {
+          if (attempts >= planned) throw new Error("Web query exceeds its reservation");
+          attempts++;
+        };
+        try {
+          webResults = await this.searchProvider.search(queries, this.env.DEEP_RESEARCH_MAX_WEB_QUERIES * 3, authorizeSearch, onAttempt);
+          if (!attempts) knownCost = false;
+          else estimatedCostUsd += attempts * webRate;
+        } catch (error) {
+          if (error instanceof AppError && error.code === "source_access_changed") throw error;
+          throw new AppError(503, "Public web search failed. Retry or choose internal sources.", "deep_research_web_failed");
+        }
       }
       await progress(65, "preparing_synthesis");
 
-      // 6. cost estimate + guard
-      const prompt = buildDeepResearchUserPrompt({
-        researchFocus: focus,
-        outputFormat: run.outputFormat as StartDeepResearchInput["outputFormat"],
-        sources: sources as StartDeepResearchInput["sources"],
-        evidenceCards: cards,
-        webResults
-      });
-      const inputTokens = estimateTokens(DEEP_RESEARCH_SYSTEM_PROMPT) + estimateTokens(prompt) +
-        estimateTokens("\n\nReturn the result as valid JSON.");
-      const cost = estimateAiCost({ pricing, modelTier: model.tier, inputTokens, outputTokens: RESEARCH_OUTPUT_LIMIT });
-      await reserve(cost.totalCostUsd);
+      let llm: ReturnType<typeof deepResearchLlmSchema.parse>;
+      if (webOnly && !webResults.length) {
+        // There is nothing to synthesize. The grounding step supplies the empty report.
+        llm = { executiveSummary: "", findings: [], marketContext: [], expansionOpportunities: [], recommendedActions: [] };
+      } else {
+        // 6. cost estimate + guard
+        const prompt = buildDeepResearchUserPrompt({
+          researchFocus: focus,
+          outputFormat: run.outputFormat as StartDeepResearchInput["outputFormat"],
+          sources: sources as StartDeepResearchInput["sources"],
+          evidenceCards: cards,
+          webResults
+        });
+        const inputTokens = estimateTokens(DEEP_RESEARCH_SYSTEM_PROMPT) + estimateTokens(prompt) +
+          estimateTokens("\n\nReturn the result as valid JSON.");
+        const cost = estimateAiCost({ pricing, modelTier: model.tier, inputTokens, outputTokens: RESEARCH_OUTPUT_LIMIT });
+        await reserveEstimate(cost);
 
-      // 7. synthesis
-      await progress(75, "synthesizing_report");
-      await recheck(lineage);
-      const llm = await withAiDispatch(() => recheck(lineage), () =>
-        this.generationProvider.generateObject({
-          systemPrompt: DEEP_RESEARCH_SYSTEM_PROMPT,
-          prompt,
-          schema: this.env.RUNTIME_PROFILE === 'desktop-local' ? deepResearchStructuredSchema : deepResearchLlmSchema,
-          model: model.model,
-          maxOutputTokens: RESEARCH_OUTPUT_LIMIT,
-          timeoutMs: 60_000,
-          task: "socrates_answer",
-          fallback: () => { throw new AppError(503, "Research synthesis was unavailable or returned an invalid report. Start research again; this is not evidence that your sources contain no answers.", "deep_research_synthesis_unavailable"); }
-        }));
+        // 7. synthesis
+        await progress(75, "synthesizing_report");
+        await recheck(lineage);
+        llm = await withAiDispatch(() => recheck(lineage), () =>
+          this.generationProvider.generateObject({
+            systemPrompt: DEEP_RESEARCH_SYSTEM_PROMPT,
+            prompt,
+            schema: this.env.RUNTIME_PROFILE === 'desktop-local' ? deepResearchStructuredSchema : deepResearchLlmSchema,
+            model: model.model,
+            maxOutputTokens: RESEARCH_OUTPUT_LIMIT,
+            timeoutMs: 60_000,
+            task: "socrates_answer",
+            fallback: () => { throw new AppError(503, "Research synthesis was unavailable or returned an invalid report. Start research again; this is not evidence that your sources contain no answers.", "deep_research_synthesis_unavailable"); }
+          }));
+      }
 
       const stats = computeStats(cards, webResults, startedAtMs);
       const sourceItems = buildDeepResearchSources(cards, webResults);
@@ -566,17 +658,15 @@ export class DeepResearchService {
         await sealLineage(tx, projectId, creator, lineage.refs);
         if (leaseLost) throw unavailableEvidence();
         const completed = await tx.deepResearchRun.updateMany({
-          where: { ...this.ownedRun(runId, ownerToken), projectId, orgId: project.orgId, createdByUserId: creator },
+          where: { ...this.ownedRun(runId, ownerToken), ...webConsent, projectId, orgId: project.orgId, createdByUserId: creator },
           data: {
             status: "completed",
             progressPercent: 100,
             progressStage: "completed",
             resultsJson: { ...results, __lineage: lineage } as Prisma.InputJsonValue,
-            statsJson: stats as unknown as Prisma.InputJsonValue,
+            statsJson: { ...stats, ...(wantWeb ? { webSearchStatus: webResults.length ? "used" : "no_results" } : {}) },
             webSearchUsed: webResults.length > 0,
-            // Desktop BYOK has no configured price table. Unknown is not zero.
-            estimatedCostUsd: cost.inputCostUsd > 0 && cost.outputCostUsd > 0 && pricing.embeddingPer1M > 0
-              ? reserved : null,
+            estimatedCostUsd: knownCost ? estimatedCostUsd : null,
             completedAt: new Date(),
             leaseOwnerToken: null,
             leaseExpiresAt: null
@@ -595,11 +685,13 @@ export class DeepResearchService {
       // On desktop the enclosing delivery owns rollback. Never swallow an
       // error after staging a result or it could be acknowledged as complete.
       if (publishing && isWorkerFacade(this.prisma)) throw error;
+      const webFailed = error instanceof AppError && ["deep_research_web_failed", "deep_research_web_unavailable",
+        "deep_research_web_cost_unconfigured", "deep_research_web_consent_required"].includes(error.code);
       const message = error instanceof AppError && error.code === "deep_research_named_coverage_incomplete"
         ? incompleteNamedCoverage
         : error instanceof AppError && error.code === "source_access_changed"
         ? "A source or permission changed during research. Refresh and start research again."
-        : error instanceof AppError && ["deep_research_cost_exceeded", "deep_research_web_cost_unconfigured"].includes(error.code)
+        : error instanceof AppError && (error.code === "deep_research_cost_exceeded" || webFailed)
           ? error.message : "Research could not finish. Check your sources and provider settings, then try again.";
       await writer.$transaction(async tx => {
         if (!await this.lockOwnedRun(tx, projectId, runId, ownerToken)) {
@@ -609,6 +701,7 @@ export class DeepResearchService {
         const failed = await tx.deepResearchRun.updateMany({
           where: { ...identity, ...this.ownedRun(runId, ownerToken) },
           data: { status: "failed", progressPercent: 100, progressStage: "failed", errorMessage: message, completedAt: new Date(),
+            ...(webFailed ? { statsJson: { webSearchStatus: "failed" } } : {}),
             leaseOwnerToken: null, leaseExpiresAt: null }
         });
         if (failed.count === 1) await this.audit("deep_research.run_failed", projectId, identity.orgId, actorUserId,
@@ -723,11 +816,18 @@ export class DeepResearchService {
     privacyMode: string;
     webSearchRequested: boolean;
     webSearchUsed: boolean;
+    statsJson: Prisma.JsonValue;
     progressPercent: number;
     progressStage: string;
     createdAt: Date;
     completedAt: Date | null;
   }) {
+    // Older runs could silently skip the search. Never infer a zero-result search from a legacy flag.
+    const stats = run.statsJson;
+    const outcome = stats && typeof stats === "object" && !Array.isArray(stats) ? stats.webSearchStatus : null;
+    const webSearchStatus = !run.webSearchRequested ? "not_requested"
+      : run.status === "failed" && outcome === "failed" ? "failed"
+      : run.status === "completed" && outcome === (run.webSearchUsed ? "used" : "no_results") ? outcome : null;
     return {
       id: run.id,
       projectId: run.projectId,
@@ -738,6 +838,7 @@ export class DeepResearchService {
       privacyMode: run.privacyMode,
       webSearchRequested: run.webSearchRequested,
       webSearchUsed: run.webSearchUsed,
+      webSearchStatus,
       progress: { percent: run.progressPercent, stage: run.progressStage },
       results: run.status === "completed" && run.resultsJson ? deepResearchResultsSchema.parse(withoutLineage(run.resultsJson)) : null,
       error: run.errorMessage ?? null,

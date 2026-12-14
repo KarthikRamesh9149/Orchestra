@@ -88,6 +88,25 @@ describe("rerank provider layer", () => {
     }));
   });
 
+  it.each([false, true])("retains only attempted rerank units after deterministic recovery (admitted=%s)", async admitted => {
+    const generateObject = vi.fn(async () => { throw new Error("provider unavailable"); });
+    const authorize = vi.fn(async () => {
+      if (!admitted) throw new Error("budget denied");
+      return async () => {};
+    });
+    const result = await rerankWithProvider({
+      deterministicInput: { ...deterministicInput, intent: "comparison_or_diff" }, query: "Compare",
+      config: {
+        provider: "llm", maxCandidates: 10, topK: 2, minScore: 0, llmMaxCandidates: 1, llmModel: "fixture",
+        llmEnabledForIntents: ["comparison_or_diff"], failOpenToDeterministic: true, authorizedDispatch: authorize,
+        generationProvider: { generateObject }
+      }
+    });
+    expect(authorize).toHaveBeenCalledTimes(1);
+    expect(generateObject).toHaveBeenCalledTimes(admitted ? 1 : 0);
+    expect(result.telemetry).toMatchObject({ fallbackUsed: true, attemptedUnits: admitted ? 1 : 0 });
+  });
+
   it("does not send client candidates to external rerankers unless explicitly client-safe", async () => {
     const generate = vi.fn((_: unknown) => ({ ranked: [{ id: "unsafe", score: 0.9, reason: "unsafe" }] }));
     const provider: GenerationProvider = { generateObject: async (input) => input.schema.parse(generate(input)) };

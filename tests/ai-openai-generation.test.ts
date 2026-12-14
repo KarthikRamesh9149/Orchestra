@@ -32,6 +32,7 @@ describe("OpenAI generation provider", () => {
 
   it("requests JSON output from the configured cheap OpenAI model", async () => {
     openAiMocks.create.mockResolvedValueOnce({
+      status: "completed",
       output_text: JSON.stringify({ answer: "from openai" })
     });
     const provider = new OpenAiGenerationProvider({
@@ -65,6 +66,7 @@ describe("OpenAI generation provider", () => {
 
   it("uses Responses max_output_tokens for legacy generation models", async () => {
     openAiMocks.create.mockResolvedValueOnce({
+      status: "completed",
       output_text: JSON.stringify({ answer: "from legacy model" })
     });
     const provider = new OpenAiGenerationProvider({
@@ -92,6 +94,7 @@ describe("OpenAI generation provider", () => {
 
   it("falls back when OpenAI returns malformed JSON", async () => {
     openAiMocks.create.mockResolvedValueOnce({
+      status: "completed",
       output_text: "not json"
     });
     const provider = new OpenAiGenerationProvider({
@@ -110,6 +113,7 @@ describe("OpenAI generation provider", () => {
 
   it("accepts a valid JSON object wrapped by incidental text", async () => {
     openAiMocks.create.mockResolvedValueOnce({
+      status: "completed",
       output_text: "Here is the JSON:\n{\"answer\":\"from extracted object\"}"
     });
     const provider = new OpenAiGenerationProvider({
@@ -128,6 +132,7 @@ describe("OpenAI generation provider", () => {
 
   it("keeps the required JSON instruction when callers provide a custom system prompt", async () => {
     openAiMocks.create.mockResolvedValueOnce({
+      status: "completed",
       output_text: JSON.stringify({ answer: "from custom prompt" })
     });
     const provider = new OpenAiGenerationProvider({
@@ -153,7 +158,7 @@ describe("OpenAI generation provider", () => {
       yield { type: "response.created" };
       yield { type: "response.output_text.delta", delta: "Grounded " };
       yield { type: "response.output_text.delta", delta: "answer" };
-      yield { type: "response.completed" };
+      yield { type: "response.completed", response: { status: "completed", output_text: "Grounded answer" } };
     }
     openAiMocks.create.mockResolvedValueOnce(stream());
     const provider = new OpenAiGenerationProvider({
@@ -195,6 +200,7 @@ describe("OpenAI generation provider", () => {
       yield { type: "response.output_text.delta", delta: "grounded " };
       await new Promise((resolve) => setTimeout(resolve, 30));
       yield { type: "response.output_text.delta", delta: "answer." };
+      yield { type: "response.completed", response: { status: "completed", output_text: "Complete grounded answer." } };
     }
     openAiMocks.create.mockResolvedValueOnce(stream());
     const provider = new OpenAiGenerationProvider({
@@ -240,6 +246,7 @@ describe("OpenAI generation provider", () => {
   it("uses supported no-reasoning mode for low-latency v1 mini and nano synthesis", async () => {
     async function* stream() {
       yield { type: "response.output_text.delta", delta: "Fast grounded answer" };
+      yield { type: "response.completed", response: { status: "completed", output_text: "Fast grounded answer" } };
     }
     openAiMocks.create.mockResolvedValueOnce(stream());
     const provider = new OpenAiGenerationProvider({

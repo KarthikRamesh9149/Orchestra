@@ -1,3 +1,4 @@
+import {completedOpenAiText,consumeOpenAiStream} from '../lib/ai/openai-completion.js';
 import {postDesktopAi} from './ai-http.js';
 import {resolveDesktopGenerationEndpoint,type DesktopAi} from './ai-config.js';
 
@@ -15,22 +16,7 @@ export function boundedText(value:unknown):string{
 }
 
 export function openAiResponseText(value:unknown):string{
- const response=object(value);
- if(response.status!=='completed'||response.error||response.incomplete_details)throw new Error('Incomplete generation');
- let text='';
- if(response.output!==undefined){
-  for(const item of list(response.output)){
-   const output=object(item);
-   if(output.type==='reasoning')continue;
-   if(output.type!=='message'||(output.status!==undefined&&output.status!=='completed'))throw new Error('Unsupported generation output');
-   for(const item of list(output.content)){
-    const part=object(item);
-    if(part.type!=='output_text')throw new Error('Refused or unsupported generation output');
-    text+=string(part.text);
-   }
-  }
- }else text=string(response.output_text); // Preserve the existing injected SDK client contract.
- return boundedText(text);
+ return boundedText(completedOpenAiText(value));
 }
 
 function chatChoice(value:unknown):JsonObject{
@@ -133,6 +119,13 @@ export async function generateDesktopText(config:DesktopAi,input:GenerationReque
 /** Native protocols are deliberately explicit. Unknown tool calls, refusals,
  * truncation, or a missing success marker are never treated as an answer. */
 export async function consumeDesktopStream(provider:NonNullable<DesktopAi['preferences']['provider']>,events:AsyncIterable<unknown>,signal:AbortSignal,onDelta:(delta:string)=>void|Promise<void>,progress:()=>void):Promise<string>{
+ if(provider==='openai'){
+  return consumeOpenAiStream(events,signal,(delta,text)=>{
+   if(Buffer.byteLength(text,'utf8')>131072)throw new Error('Output too large');
+   progress();
+   return onDelta(delta);
+  });
+ }
  let text='',completed=false,stopReason:unknown,anthropicStarted=false;
  const emit=async(value:unknown)=>{
   const delta=string(value);
@@ -149,16 +142,6 @@ export async function consumeDesktopStream(provider:NonNullable<DesktopAi['prefe
   const event=object(value);
   if(event.error||event.type==='error')throw new Error('Provider error');
   switch(provider){
-   case 'openai':
-    if(event.type==='response.output_text.delta')await emit(event.delta);
-    if(event.type==='response.completed'){
-     // The terminal response is authoritative. Missing deltas are not silently
-     // repaired: a truncated stream must not be persisted as a complete answer.
-     if(completed||openAiResponseText(event.response)!==text)throw new Error('Stream does not match completed response');
-     completed=true;
-    }
-    if(event.type==='response.incomplete'||event.type==='response.failed'||String(event.type).startsWith('response.refusal.'))throw new Error('Incomplete generation');
-    break;
    case 'openai-compatible':{
     // A providers' optional usage-only frame has no choices.
     if(Array.isArray(event.choices)&&event.choices.length===0){if(!event.usage)throw new Error('Invalid stream frame');break;}

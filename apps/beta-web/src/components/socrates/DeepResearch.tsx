@@ -32,6 +32,7 @@ export const isResearchRunId = (value: unknown): value is string =>
 type DeepOutputFormat = "Executive Summary" | "Full Report" | "Action Items Only";
 type ReportDownloadFormat = "pdf" | "markdown";
 type PrivacyMode = "internal_only" | "internal_plus_web";
+type DisplayedReport = DeepResearchResultsData & { webNotice: string | null };
 type SavedArtifact = Awaited<ReturnType<typeof addDeepResearchToMemory>>;
 type ResearchStart = {
   projectId: string;
@@ -88,6 +89,33 @@ const PROGRESS_LABELS: Record<string, string> = {
 };
 const MAX_POLL_ATTEMPTS = 120;
 const MAX_CONSECUTIVE_POLL_FAILURES = 4;
+
+function webSearchProblem(capability: DeepResearchUsage["webSearch"]) {
+  if (capability?.available === true && capability.reason === null) return null;
+  switch (capability?.reason) {
+    case "disabled": return "Public web search is turned off.";
+    case "provider_unavailable": return "The public web search provider is unavailable.";
+    case "pricing_unconfigured": return "Public web search needs a query budget that covers all planned searches.";
+    default: return capability?.available === false
+      ? "Public web search is unavailable." : "Public web search availability could not be verified.";
+  }
+}
+
+function webSearchOutcome(run: DeepResearchRun) {
+  switch (run.webSearchStatus) {
+    case "not_requested": return "Public web search was off for this run.";
+    case "used": return null; // The report already shows the web source count.
+    case "no_results": return "Public web search returned no usable sources.";
+    case "failed": return "Public web search failed.";
+    default:
+      // Older providers could return placeholder links and set webSearchUsed.
+      // Only a recorded outcome confirms a completed public search.
+      if (!run.webSearchRequested) return null;
+      return run.webSearchUsed === true
+        ? "This older report lists web references. Orchestra can’t verify that a public web search completed."
+        : "Public web search was requested. Its outcome was not recorded.";
+  }
+}
 
 function formatElapsed(totalSeconds: number) {
   const mins = Math.floor(totalSeconds / 60);
@@ -159,7 +187,7 @@ function DeepResearchResults({
   onOpenSaved
 }: {
   access: ReportAccess;
-  results: DeepResearchResultsData;
+  results: DisplayedReport;
   stopRequested: boolean;
   projectId: string;
   runId: string;
@@ -233,6 +261,7 @@ function DeepResearchResults({
           <p className="mt-2 font-mono text-[11px] text-[var(--text-muted)]">
             Analyzed {s.totalSources} source{s.totalSources === 1 ? "" : "s"} · {s.slackMessages} message{s.slackMessages === 1 ? "" : "s"} · {s.commits} GitHub record{s.commits === 1 ? "" : "s"} · {s.docs} doc{s.docs === 1 ? "" : "s"} · {s.webSources} web source{s.webSources === 1 ? "" : "s"}
           </p>
+          {results.webNotice && <p className="mt-2 text-[13px] text-[var(--text-default)]">{results.webNotice}</p>}
           <p className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">Completed in {s.duration}</p>
         </div>
         <div className="flex max-w-full flex-wrap items-center gap-2 lg:mr-8 lg:flex-shrink-0">
@@ -426,8 +455,9 @@ export function DeepResearchModal({
   const [webSearchEnabled, setWebSearchEnabled] = useState(false);
   const [usage, setUsage] = useState<DeepResearchUsage | null>(null);
   const [usageError, setUsageError] = useState<string | null>(null);
+  const [webRefusal, setWebRefusal] = useState<DeepResearchUsage["webSearch"]>();
   const [runId, setRunId] = useState<string | null>(open ? existingRunId ?? null : null);
-  const [results, setResults] = useState<DeepResearchResultsData | null>(null);
+  const [results, setResults] = useState<DisplayedReport | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [addingToMemory, setAddingToMemory] = useState(false);
   const [downloading, setDownloading] = useState(false);
@@ -451,6 +481,9 @@ export function DeepResearchModal({
   const dialogRef = useAccessibleDialog<HTMLElement>(close, false, open && !minimized);
 
   const limitReached = usage ? usage.used >= usage.limit : false;
+  const webProblem = !usage && !usageError && !webRefusal
+    ? "Checking public web search availability…"
+    : webSearchProblem(webRefusal ?? usage?.webSearch);
   const downloadFormat = downloadSelection?.projectId === projectId && downloadSelection.runId === runId ? downloadSelection.format : "pdf";
 
   const clearActions = () => {
@@ -500,7 +533,7 @@ export function DeepResearchModal({
     onRememberRun?.(run.id);
     if (run.status === "completed") {
       if (!run.results) throw new Error("The report could not be retrieved.");
-      if (!minimizedRef.current) setResults(run.results);
+      if (!minimizedRef.current) setResults({ ...run.results, webNotice: webSearchOutcome(run) });
       setProgress(100);
       setProgressStage("completed");
       setPhase("results");
@@ -511,7 +544,7 @@ export function DeepResearchModal({
         setErrorMsg(null);
         setPhase("stopped");
       } else {
-        setErrorMsg(run.error ?? "Deep Research failed.");
+        setErrorMsg(run.error || (run.webSearchStatus === "failed" ? "Public web search failed." : "Deep Research failed."));
         setPhase("failed");
       }
       return true;
@@ -529,6 +562,7 @@ export function DeepResearchModal({
     setSources(RESEARCH_SOURCES.map(source => ({ ...source })));
     setPrivacyMode("internal_only");
     setWebSearchEnabled(false);
+    setWebRefusal(undefined);
     setProgress(0);
     setProgressStage("queued");
     setStartedAt(null);
@@ -657,8 +691,12 @@ export function DeepResearchModal({
       setConfigError("Enter a specific research focus of at least 3 characters.");
       return;
     }
+    if (webSearchEnabled && (webProblem || privacyMode !== "internal_plus_web")) {
+      setConfigError(webProblem ?? "Choose Internal + public web before enabling public web search.");
+      return;
+    }
     if (selected.length === 0 && !webSearchEnabled) {
-      setConfigError("Select at least one internal source or explicitly enable public web search.");
+      setConfigError(webProblem ? "Select at least one internal source." : "Select at least one internal source or explicitly enable public web search.");
       return;
     }
     const requestedSources = webSearchEnabled ? [...selected, "web" as const] : selected;
@@ -667,7 +705,7 @@ export function DeepResearchModal({
       researchFocus: normalizedFocus,
       sources: requestedSources,
       outputFormat: format,
-      privacyMode,
+      privacyMode: webSearchEnabled ? privacyMode : "internal_only",
       webSearchEnabled
     }, controller.signal);
     const start = { projectId, controller, receipt };
@@ -695,10 +733,23 @@ export function DeepResearchModal({
       onRunOpened?.(run.id);
     } catch (error) {
       if (signal.aborted || start.controller.signal.aborted) return;
-      // These two desktop preflight refusals happen before quota allocation.
+      // Only known preflight refusals happen before quota allocation.
       // All access conflicts, including source withdrawals, still fail closed.
-      const setupRequired = error instanceof ApiError && error.status === 409 &&
-        (error.code === "ai_not_configured" || error.code === "research_embeddings_required");
+      if (error instanceof ApiError && error.status === 409 &&
+          (error.code === "deep_research_web_unavailable" || error.code === "deep_research_web_cost_unconfigured")) {
+        // A rejection supersedes earlier usage data, even when a new chat
+        // inherits a pending start and its usage check is still in flight.
+        setWebRefusal({ available: false, reason: error.code === "deep_research_web_cost_unconfigured" ? "pricing_unconfigured" : null });
+        setPrivacyMode("internal_only");
+        setWebSearchEnabled(false);
+        setConfigError(error.message);
+        setPhase("configure");
+        return;
+      }
+      const setupRequired = error instanceof ApiError && (
+        (error.status === 409 && (error.code === "ai_not_configured" || error.code === "research_embeddings_required")) ||
+        (error.status === 503 && error.code === "ai_pricing_unconfigured")
+      );
       if (!setupRequired && handleFailure(scope, error)) return;
       if (error instanceof ApiError && (setupRequired || [400, 422, 429].includes(error.status))) {
         setConfigError(error.message);
@@ -933,11 +984,13 @@ export function DeepResearchModal({
                         key={option.value}
                         type="button"
                         aria-pressed={privacyMode === option.value}
+                        disabled={option.value === "internal_plus_web" && !!webProblem}
+                        aria-describedby={option.value === "internal_plus_web" && webProblem ? webSearchDescription : undefined}
                         onClick={() => {
                           setPrivacyMode(option.value);
                           if (option.value === "internal_only") setWebSearchEnabled(false);
                         }}
-                        className="rounded-xl border p-3 text-left"
+                        className="rounded-xl border p-3 text-left disabled:cursor-not-allowed disabled:opacity-50"
                         style={{ borderColor: privacyMode === option.value ? "var(--teal)" : "var(--border-soft)", background: "var(--bg-card)" }}
                       >
                         <span className="block font-sans text-[13px] font-medium text-[var(--text-default)]">{option.label}</span>
@@ -952,7 +1005,7 @@ export function DeepResearchModal({
                     type="button"
                     aria-pressed={webSearchEnabled}
                     aria-describedby={webSearchDescription}
-                    disabled={privacyMode !== "internal_plus_web"}
+                    disabled={!!webProblem || privacyMode !== "internal_plus_web"}
                     onClick={() => setWebSearchEnabled((value) => !value)}
                     className="flex items-center gap-3 rounded-xl px-3 py-2.5 text-left disabled:cursor-not-allowed disabled:opacity-50"
                   >
@@ -961,7 +1014,8 @@ export function DeepResearchModal({
                     </span>
                     <span className="min-w-0 flex-1"><span className="block font-sans text-[13px] font-medium text-[var(--text-default)]">Use public web search</span><span className="font-sans text-[11px] text-[var(--text-muted)]">Current public context and benchmarks</span></span>
                   </button>
-                  <p id={webSearchDescription} className="mx-3 mb-3 border-t border-[var(--border-soft)] pt-2 text-xs leading-5 text-[var(--text-muted)] sm:mb-0 sm:ml-0 sm:border-l sm:border-t-0 sm:pl-3 sm:pt-0">
+                  <p id={webSearchDescription} aria-live="polite" className="mx-3 mb-3 border-t border-[var(--border-soft)] pt-2 text-xs leading-5 text-[var(--text-muted)] sm:mb-0 sm:ml-0 sm:border-l sm:border-t-0 sm:pl-3 sm:pt-0">
+                    {webProblem && <span className="block font-medium text-[var(--text-default)]">{webProblem}</span>}
                     Only the research focus generates public queries. Internal evidence text is never sent to web search.
                   </p>
                 </div>

@@ -96,6 +96,12 @@ function makeEnv(overrides: Partial<AppEnv> = {}): AppEnv {
     SOCRATES_RATE_LIMIT_WINDOW_MS: 60000,
     SOCRATES_MAX_CONCURRENT_STREAMS_PER_USER: 3,
     SOCRATES_MAX_CONCURRENT_STREAMS_PER_PROJECT: 20,
+    SOCRATES_MODEL_FAST_INPUT_COST_PER_1M: 1,
+    SOCRATES_MODEL_FAST_OUTPUT_COST_PER_1M: 2,
+    SOCRATES_MODEL_HIGH_QUALITY_INPUT_COST_PER_1M: 2,
+    SOCRATES_MODEL_HIGH_QUALITY_OUTPUT_COST_PER_1M: 4,
+    SOCRATES_MODEL_FALLBACK_INPUT_COST_PER_1M: 1,
+    SOCRATES_MODEL_FALLBACK_OUTPUT_COST_PER_1M: 2,
     SOCRATES_MAX_DAILY_COST_PER_PROJECT: 0,
     SOCRATES_MAX_DAILY_COST_PER_USER: 0,
     SOCRATES_RERANK_PROVIDER: "deterministic",
@@ -515,18 +521,19 @@ function makeService(
       return answer;
     })
   };
+  const embeddingProvider = { embedText: vi.fn(async () => new Array(1536).fill(0.1)) };
   const service = new SocratesService(
     hydrated,
     makeEnv(envOverrides),
     generationProvider as any,
-    { embedText: vi.fn(async () => new Array(1536).fill(0.1)) } as any,
+    embeddingProvider,
     projectService,
     auditService,
     undefined,
     undefined,
     aiLimiter
   );
-  return { service, prisma, tx, projectService, auditService, generationProvider, remember, sources };
+  return { service, prisma, tx, projectService, auditService, generationProvider, embeddingProvider, remember, sources };
 }
 
 function configureMultiDocumentEvidence(prisma: any, includeSecondDocument = true) {
@@ -2964,6 +2971,88 @@ describe("SocratesService.askV1ProjectMemory", () => {
     expect(result.citations.length).toBeGreaterThan(0);
     expect(result.retrievalSummary.evidenceCount).toBeGreaterThan(0);
     expect(result.modelMetadata.provider).toBe("deterministic");
+  });
+
+  it.each(["How do teams measure retention?", "What backend API routes are documented?"])(
+    "does not replace an interrupted stream with a completed fallback for %s", async question => {
+      const { service, generationProvider, tx } = makeService({ OPENAI_API_KEY: "fixture" });
+      generationProvider.streamText.mockImplementationOnce(async ({ onDelta }) => {
+        await onDelta("Example partial text.");
+        throw new Error("fixture interrupted");
+      });
+      await expect(service.askV1ProjectMemory({
+        projectId: PROJECT_ID, actorUserId: USER_ID, question, includeArtifacts: false,
+        ...(question.startsWith("What") ? { selectedSources: ["documents" as const] } : {}),
+        onDelta: () => undefined
+      })).rejects.toThrow("fixture interrupted");
+      expect(generationProvider.streamText).toHaveBeenCalledTimes(1);
+      expect(tx.socratesMessage.update).not.toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ responseStatus: "completed" })
+      }));
+    }
+  );
+
+  it.each([true, false])("requires one reservation before an embedding (allowed=%s)", async allowed => {
+    const checkDailyCosts = vi.fn(async (_inputs: { addCostUsd: number }[]) =>
+      ({ allowed, code: "socrates_cost_budget_exceeded" }));
+    const { service, embeddingProvider } = makeService({
+      OPENAI_API_KEY: "fixture", SOCRATES_EMBEDDING_COST_PER_1M: 1, SOCRATES_MAX_DAILY_COST_PER_PROJECT: 1
+    }, undefined, { checkDailyCosts });
+    const usage = { embeddingCalls: 0, estimatedUsd: 0 };
+    const attempt = (service as any).embedSocratesQuery(PROJECT_ID, USER_ID, "test", usage);
+    if (allowed) {
+      await expect(attempt).resolves.toHaveLength(1536);
+      expect(checkDailyCosts.mock.invocationCallOrder[0]).toBeLessThan(embeddingProvider.embedText.mock.invocationCallOrder[0]);
+    } else {
+      await expect(attempt).rejects.toMatchObject({ code: "socrates_cost_budget_exceeded" });
+    }
+    expect(checkDailyCosts).toHaveBeenCalledTimes(1);
+    expect(checkDailyCosts.mock.calls[0][0].map(item => item.addCostUsd)).toEqual([0.000001, 0.000001]);
+    expect(embeddingProvider.embedText).toHaveBeenCalledTimes(allowed ? 1 : 0);
+    expect(usage).toEqual({ embeddingCalls: allowed ? 1 : 0, estimatedUsd: allowed ? 0.000001 : 0 });
+  });
+
+  it("charges the routed fast tier for an interactive high quality request", async () => {
+    const { service, generationProvider } = makeService({
+      OPENAI_API_KEY: "fixture", SOCRATES_MODEL_STRATEGY: "high_quality",
+      SOCRATES_ROUTER_MODEL: "mock", SOCRATES_MODEL_HIGH_QUALITY_INPUT_COST_PER_1M: 0
+    }, { answer_md: routeAnswer, confidence: "high", limitations: [], suggested_prompts: [] });
+    const result = await service.askV1ProjectMemory({
+      projectId: PROJECT_ID, actorUserId: USER_ID,
+      question: "What backend API routes are documented?", selectedSources: ["documents"], includeArtifacts: false,
+      onDelta: () => undefined
+    });
+    expect(generationProvider.streamText).toHaveBeenCalledWith(expect.objectContaining({ model: "mock" }));
+    expect(result.costEstimate.estimatedUsd).toBeGreaterThan(0);
+  });
+
+  it("does not dispatch unpriced hosted generation", async () => {
+    const { service, generationProvider } = makeService({
+      OPENAI_API_KEY: "fixture",
+      SOCRATES_MODEL_FAST_INPUT_COST_PER_1M: 0,
+      SOCRATES_MODEL_HIGH_QUALITY_INPUT_COST_PER_1M: 0,
+      SOCRATES_MAX_DAILY_COST_PER_PROJECT: 1
+    });
+    await expect(service.askV1ProjectMemory({
+      projectId: PROJECT_ID, actorUserId: USER_ID,
+      question: "What backend API routes are documented?", selectedSources: ["documents"], includeArtifacts: false
+    })).rejects.toMatchObject({ code: "ai_pricing_unconfigured" });
+    expect(generationProvider.generateObject).not.toHaveBeenCalled();
+  });
+
+  it.each(["throw", "fallback"])("retains one attempted generation with unknown billing on %s", async mode => {
+    const { service, generationProvider } = makeService({ OPENAI_API_KEY: "fixture" });
+    generationProvider.generateObject.mockImplementationOnce(async ({ fallback }) => {
+      if (mode === "throw") throw new Error("fixture transport failed");
+      return fallback();
+    });
+    const result = await service.askV1ProjectMemory({
+      projectId: PROJECT_ID, actorUserId: USER_ID,
+      question: "What backend API routes are documented?", selectedSources: ["documents"], includeArtifacts: false
+    });
+    expect(generationProvider.generateObject).toHaveBeenCalledTimes(1);
+    expect(result.costEstimate).toMatchObject({ estimatedUsd: null, modelCalls: 1 });
+    expect(result.modelMetadata.degraded).toBe(true);
   });
 
   it("uses AI synthesis for Socrates v1 when OpenAI is configured while keeping deterministic citations", async () => {

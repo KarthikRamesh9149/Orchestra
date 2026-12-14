@@ -1,14 +1,19 @@
+import { AppError } from "../../app/errors.js";
+import { completedOpenAiText } from "../ai/openai-completion.js";
 import { withAiDispatch } from "../ai/dispatch.js";
-import OpenAI from "openai";
+import type OpenAI from "openai";
 import type { AppEnv } from "../../config/env.js";
 import { createOpenAiClient } from "../ai/openai-client.js";
 import type { SearchProvider, SearchResult } from "./provider.js";
 
+// The Responses API accepts this input, but SDK 6.49 only types it on the response.
+type SearchRequest = OpenAI.Responses.ResponseCreateParamsNonStreaming & { max_tool_calls: 1 };
+
 /**
  * Web search via OpenAI's hosted `web_search_preview` tool (Responses API). No new
  * vendor. Only focus-derived PUBLIC queries are sent — never internal evidence text.
- * On any runtime error it degrades to an empty result set (caller treats web as
- * unavailable, and the report's marketContext is simply omitted).
+ * An empty result means a completed search returned no usable citations.
+ * A failed or skipped search cannot be represented as a completed report.
  */
 export class OpenAiSearchProvider implements SearchProvider {
   readonly kind = "openai" as const;
@@ -27,31 +32,51 @@ export class OpenAiSearchProvider implements SearchProvider {
       ?? "gpt-4o";
   }
 
-  async search(queries: string[], maxResults: number, beforeQuery?: () => Promise<void>): Promise<SearchResult[]> {
+  async search(queries: string[], maxResults: number, beforeQuery?: () => Promise<void>, onAttempt?: () => void): Promise<SearchResult[]> {
     const model = this.searchModel();
     const collected: SearchResult[] = [];
     for (const query of queries) {
       const trimmed = query.trim();
       if (!trimmed) continue;
-      // A withdrawal between queries must stop the loop. Keep this outside
-      // the network-error handler so denial cannot degrade to empty results.
+      // Authorization failures must remain distinct from network errors.
       await beforeQuery?.();
       try {
-        const send = () => this.client.responses.create({
+        const request: SearchRequest = {
           model,
           store: false,
           tools: [{ type: "web_search_preview" }],
+          tool_choice: "required",
+          max_tool_calls: 1,
+          max_output_tokens: 2_000,
           input:
             `Search the public web for: ${trimmed}\n` +
             `Summarize the most relevant, recent PUBLIC context (industry benchmarks, ` +
             `competitor signals, best practices) and cite your sources. ` +
             "Use one complete, concise factual sentence per line followed by one inline URL citation. " +
             "Do not include any private or internal information."
-        });
+        };
+        const send = () => {
+          onAttempt?.();
+          return this.client.responses.create(request);
+        };
         const response = await (beforeQuery ? withAiDispatch(beforeQuery, send) : send());
+        const toolIndex = response.output.findIndex(item => item.type === "web_search_call");
+        const call = response.output[toolIndex];
+        if (call?.type !== "web_search_call" || call.status !== "completed" ||
+            response.output.slice(0, toolIndex).some(item => item.type !== "reasoning") ||
+            response.output.some(item => item.type === "message" &&
+              (item.status !== "completed" || item.phase === "commentary"))) {
+          throw new Error("Missing or incomplete web search");
+        }
+        // Validate the entire answer before accepting any individual citation.
+        // Only the single expected tool call is exempt from text validation.
+        completedOpenAiText({ ...response, output: response.output.filter((_, i) => i !== toolIndex) });
         collected.push(...extractResults(response));
-      } catch {
-        // graceful degrade — skip this query, keep any results already gathered
+      } catch (error) {
+        // The SDK wraps a rejected fetch in a connection error.
+        const cause = error instanceof Error && error.cause instanceof AppError ? error.cause : error;
+        if (cause instanceof AppError && cause.code === "source_access_changed") throw cause;
+        throw new AppError(503, "Public web search failed. Retry or choose internal sources.", "deep_research_web_failed");
       }
       if (collected.length >= maxResults) break;
     }

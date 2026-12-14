@@ -1,10 +1,19 @@
-import OpenAI from "openai";
-import { z } from "zod";
+import type OpenAI from "openai";
+import type { z } from "zod";
+import { AppError } from "../../app/errors.js";
 import type { AppEnv } from "../../config/env.js";
+import { completedOpenAiText, consumeOpenAiStream } from "./openai-completion.js";
 import { createOpenAiClient } from "./openai-client.js";
 import type { GenerationInput, GenerationProvider, TextStreamInput } from "./provider.js";
 
 const DEFAULT_OPENAI_GENERATION_MODEL = "gpt-5.4-mini";
+
+// A revoked source cannot be used in an evidence-only fallback either. The
+// SDK wraps fetch failures, including our local dispatch guard, in an Error.
+function rethrowAccessChange(error: unknown) {
+  const cause = error instanceof Error && error.cause instanceof AppError ? error.cause : error;
+  if (cause instanceof AppError && cause.code === "source_access_changed") throw cause;
+}
 
 export class OpenAiGenerationProvider implements GenerationProvider {
   private readonly client: OpenAI;
@@ -14,11 +23,11 @@ export class OpenAiGenerationProvider implements GenerationProvider {
   }
 
   async generateObject<TSchema extends z.ZodTypeAny>(input: GenerationInput<TSchema>) {
+    const abortController = new AbortController();
+    const timeout = input.timeoutMs
+      ? setTimeout(() => abortController.abort(), input.timeoutMs)
+      : null;
     try {
-      const abortController = new AbortController();
-      const timeout = input.timeoutMs
-        ? setTimeout(() => abortController.abort(), input.timeoutMs)
-        : null;
       const resolvedModel = this.resolveModel(input.model);
       const response = await this.client.responses.create(
         {
@@ -31,32 +40,46 @@ export class OpenAiGenerationProvider implements GenerationProvider {
           store: false
         },
         { signal: abortController.signal }
-      ).finally(() => {
-        if (timeout) clearTimeout(timeout);
-      });
-
-      const text = response.output_text.trim();
+      );
+      abortController.signal.throwIfAborted();
+      const text = completedOpenAiText(response);
       return input.schema.parse(this.parseJsonObject(text));
-    } catch {
+    } catch (error) {
+      rethrowAccessChange(error);
       return input.schema.parse(input.fallback());
+    } finally {
+      if (timeout) clearTimeout(timeout);
     }
   }
 
   async streamText(input: TextStreamInput) {
-    const abortController = new AbortController();
-    const abortFromCaller = () => abortController.abort(input.signal?.reason);
+    input.signal?.throwIfAborted();
+    const controller = new AbortController();
+    const { signal } = controller;
+    const abortFromCaller = () => controller.abort(input.signal?.reason);
     input.signal?.addEventListener("abort", abortFromCaller, { once: true });
-    let timeout: ReturnType<typeof setTimeout> | null = null;
-    const armInactivityTimeout = () => {
-      if (timeout) clearTimeout(timeout);
-      timeout = input.timeoutMs
-        ? setTimeout(() => abortController.abort(new Error("generation_inactivity_timeout")), input.timeoutMs)
-        : null;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const progress = () => {
+      if (!input.timeoutMs) return;
+      clearTimeout(timeout);
+      timeout = setTimeout(() => controller.abort(new Error("generation_inactivity_timeout")), input.timeoutMs);
     };
-    armInactivityTimeout();
-    let answer = "";
-    let incompleteReason: string | null = null;
+    progress();
+    // The SDK can close its iterator quietly on abort. A stalled consumer
+    // can also keep awaiting a delta after the caller has already cancelled.
+    const cancelled = new Promise<never>((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+    try {
+      return await Promise.race([this.readStream(input, signal, progress), cancelled]);
+    } finally {
+      clearTimeout(timeout);
+      input.signal?.removeEventListener("abort", abortFromCaller);
+    }
+  }
 
+  private async readStream(input: TextStreamInput, signal: AbortSignal, progress: () => void) {
+    let started = false;
     try {
       const resolvedModel = this.resolveModel(input.model);
       const stream = await this.client.responses.create(
@@ -69,38 +92,23 @@ export class OpenAiGenerationProvider implements GenerationProvider {
           stream: true,
           store: false
         },
-        { signal: abortController.signal }
+        { signal }
       );
-
-      for await (const event of stream) {
-        armInactivityTimeout();
-        if (abortController.signal.aborted) throw abortController.signal.reason ?? new DOMException("Aborted", "AbortError");
-        if (event.type === "response.incomplete") {
-          incompleteReason = event.response.incomplete_details?.reason ?? "unknown";
-          continue;
-        }
-        if (event.type !== "response.output_text.delta") continue;
-        const delta = event.delta;
-        if (!delta) continue;
-        answer += delta;
-        await input.onDelta(delta);
-      }
-
-      if (incompleteReason) throw new Error(`openai_generation_incomplete:${incompleteReason}`);
-      const normalized = answer.trim();
-      if (!normalized) throw new Error("openai_generation_empty_stream");
-      return normalized;
+      const text = await consumeOpenAiStream(stream, signal, delta => {
+        started = true;
+        return input.onDelta(delta);
+      }, progress);
+      return text.trim();
     } catch (error) {
-      if (abortController.signal.aborted || input.signal?.aborted) {
-        throw input.signal?.reason ?? error;
-      }
-      if (answer.length > 0) throw error;
+      signal.throwIfAborted();
+      rethrowAccessChange(error);
+      // Never splice fallback text into a partially delivered answer.
+      if (started) throw error;
       const fallback = input.fallback();
+      signal.throwIfAborted();
       await input.onDelta(fallback);
+      signal.throwIfAborted();
       return fallback;
-    } finally {
-      if (timeout) clearTimeout(timeout);
-      input.signal?.removeEventListener("abort", abortFromCaller);
     }
   }
 
@@ -132,15 +140,10 @@ export class OpenAiGenerationProvider implements GenerationProvider {
     // GPT-5.4 mini and nano reject the older `minimal` value. Use `none` for
     // the latency-sensitive v1 path; the evidence ranking and system policy
     // already provide the required grounding constraints.
-    const effort = interactiveV1 && /^gpt-5\.4-(?:mini|nano)/i.test(model)
+    const effort: "none" | "low" = interactiveV1 && /^gpt-5\.4-(?:mini|nano)/i.test(model)
       ? "none"
       : "low";
-    return {
-      reasoning: {
-        // The pinned SDK's ReasoningEffort union may lag runtime model values.
-        effort: effort as "low"
-      }
-    };
+    return { reasoning: { effort } };
   }
 
   private parseJsonObject(text: string) {

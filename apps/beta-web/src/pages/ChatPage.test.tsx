@@ -112,7 +112,7 @@ describe("server-authoritative Socrates chat", () => {
     mocks.uploadDoc.mockReset();
     mocks.reconcileDocumentUpload.mockReset();
     mocks.startDeepResearch.mockReset();
-    mocks.getDeepResearchUsage.mockReset().mockResolvedValue({used:0,limit:5,resetLabel:"Sunday"});
+    mocks.getDeepResearchUsage.mockReset().mockResolvedValue({used:0,limit:5,resetLabel:"Sunday",webSearch:{available:true,reason:null}});
     mocks.getDeepResearchRun.mockReset();
     mocks.saveSocratesFeedback.mockReset().mockResolvedValue({ id: "feedback-1", reason: "missing_evidence", correctionText: "Cite the signed launch plan.", needsHumanReview: true, productBrainVersionId: "brain-1", updatedAt: "2026-08-24T01:00:00.000Z", acceptedTruthChanged: false });
     mocks.streamSocratesV1.mockReset().mockImplementation(async (_projectId, question, _sessionId, opts) => {
@@ -198,6 +198,27 @@ describe("server-authoritative Socrates chat", () => {
     await act(async () => accept());
     expect(await screen.findByRole("progressbar")).toHaveAttribute("aria-valuenow","42");
     expect(mocks.startDeepResearch).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps web search off after an inherited refusal even if a late usage check says it is available", async () => {
+    const { user, reject } = await pendingResearch(true);
+    let finishUsage!: () => void;
+    mocks.getDeepResearchUsage.mockReturnValueOnce(new Promise(resolve => {
+      finishUsage = () => resolve({ used: 1, limit: 5, resetLabel: "Sunday", webSearch: { available: true, reason: null } });
+    }));
+    await user.click(screen.getByRole("link", { name: "Another conversation" }));
+    await user.click(screen.getByRole("button", { name: "View" }));
+    await act(async () => reject(new ApiError({
+      status: 409, code: "deep_research_web_unavailable", message: "Public search unavailable. No research slot was used.",
+    })));
+    expect(await screen.findByRole("alert")).toHaveTextContent("No research slot was used.");
+    await act(async () => finishUsage());
+    expect(await screen.findByText("1/5 used")).toBeVisible();
+    expect(screen.getByRole("textbox", { name: "Research focus" })).toHaveValue("");
+    expect(screen.getByRole("button", { name: /Internal \+ public web/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Use public web search/ })).toBeDisabled();
+    expect(mocks.startDeepResearch).toHaveBeenCalledOnce();
+    expect(mocks.getDeepResearchRun).not.toHaveBeenCalled();
   });
 
   it("warns about an uncertain research start after changing conversations", async () => {

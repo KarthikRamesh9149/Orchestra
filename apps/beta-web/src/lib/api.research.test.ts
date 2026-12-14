@@ -6,6 +6,7 @@ import {
   clearAuth,
   downloadDeepResearchReport,
   getDeepResearchRun,
+  getDeepResearchUsage,
   getProjectContextEntry,
   startDeepResearch,
 } from "./api";
@@ -26,6 +27,7 @@ const run = {
   privacyMode: "internal_plus_web",
   webSearchRequested: true,
   webSearchUsed: false,
+  webSearchStatus: null,
   progress: { percent: 40, stage: "evidence_ready" },
   results: null,
   error: null,
@@ -35,6 +37,15 @@ const run = {
 
 describe("[FIX-22] Deep Research frontend API contracts", () => {
   beforeEach(() => clearAuth());
+
+  it("requires valid usage data before trusting a public search capability", async () => {
+    const usage = { used: 0, limit: 5, resetLabel: "Sunday", webSearch: { available: true, reason: null } };
+    const replies = [null, { ...usage, used: -1 }, { ...usage, limit: "5" }, { ...usage, resetLabel: "" }, usage];
+    server.use(http.get(`${api}/v1/projects/${projectId}/deep-research/usage`, () =>
+      HttpResponse.json({ data: replies.shift(), meta: null, error: null })));
+    for (let i = 0; i < 4; i++) await expect(getDeepResearchUsage(projectId)).rejects.toMatchObject({ code: "invalid_response" });
+    await expect(getDeepResearchUsage(projectId)).resolves.toEqual(usage);
+  });
 
   it("sends explicit source, privacy, and web choices and preserves real progress", async () => {
     let body: unknown;

@@ -93,7 +93,7 @@ export interface SocratesAiTelemetryInput {
   model: { provider: string; model: string; tier: AiModelTier; strategy: string; rationale?: string[] };
   rerank: { provider: string; count: number; latencyMs: number; fallbackReason?: string | null };
   latency: AiLatencyBreakdown;
-  cost: Partial<AiCostEstimate> & { totalCostUsd: number };
+  cost: Partial<AiCostEstimate> & Pick<AiCostEstimate, "totalCostUsd">;
   degraded: boolean;
   degradationReason?: string | null;
   schemaRepairAttemptCount: number;
@@ -107,13 +107,7 @@ export interface SocratesAiTelemetryInput {
 }
 
 export function buildSocratesAiTelemetry(input: SocratesAiTelemetryInput) {
-  const cost = aiCostEstimateSchema.parse({
-    inputCostUsd: input.cost.inputCostUsd ?? 0,
-    outputCostUsd: input.cost.outputCostUsd ?? 0,
-    embeddingCostUsd: input.cost.embeddingCostUsd ?? 0,
-    rerankCostUsd: input.cost.rerankCostUsd ?? 0,
-    totalCostUsd: input.cost.totalCostUsd
-  });
+  const cost = aiCostEstimateSchema.parse(input.cost);
   return {
     telemetrySchemaVersion: 1,
     kind: "socrates_answer",
@@ -150,7 +144,7 @@ export function buildMessageIntelligenceTelemetry(input: {
   proposalGenerated: boolean;
   decisionGenerated: boolean;
   latencyMs: number;
-  estimatedCostUsd: number;
+  estimatedCostUsd: number | null;
   schemaRepairAttempts: number;
   classifierFallbackUsed: boolean;
   duplicateOutcome: string;

@@ -1,6 +1,6 @@
 {
   "sourceSha": "8561d41980e97924db33e0c8f748b7cf576aac83",
-  "unchangedImportedFiles": 500,
+  "unchangedImportedFiles": 484,
   "changes": [
     {
       "path": ".gitattributes",
@@ -17,8 +17,8 @@
     {
       "path": "apps/beta-web/e2e/frontend-foundation.spec.ts",
       "sourceSha256": "aa8c613d81a4b44cf4ba3ca9dfc7317269399b8306b566614298598fbfea21a8",
-      "importedSha256": "8b21020ec2c553fa025d6c3ba969004253b82a8c387f2f740daa5df5e082047d",
-      "reason": "Exercise the authenticated browser bootstrap, current workspace routes, selected evidence and persisted review state against synthetic responses. 13 December 2026. Exercise loaded application states, withdrawn access and mobile workflows against deterministic browser references with the original pixel tolerance."
+      "importedSha256": "0fc900608477f7a1e297a12d4994ff0f229305a5623710380a9f52d8e0026921",
+      "reason": "Exercise the authenticated browser bootstrap, current workspace routes, selected evidence and persisted review state against synthetic responses. 13 December 2026. Exercise loaded application states, withdrawn access and mobile workflows against deterministic browser references with the original pixel tolerance. Expose confirmed web capability before consent, preserve private drafts and show distinct empty, historical and failed research outcomes."
     },
     {
       "path": "apps/beta-web/e2e/reaudit-stream.spec.ts",
@@ -107,14 +107,14 @@
     {
       "path": "apps/beta-web/src/components/socrates/DeepResearch.test.tsx",
       "sourceSha256": "142cb4169d9a8500a9b9e4f7bbffaf3c4b70fc6965e52a77cef79b09df86d9e4",
-      "importedSha256": "50d957f771678403155fcfd1d187788730841e7542e75e358e8bd7510c172021",
-      "reason": "Step 5 regression verifies configured desktop research reaches the backend while inherited research behavior remains covered. September 20: bounded multi-document coverage, strict citation validation and identity-safe bibliography aliases; provider-aware AI readiness and neutral unsupported readiness fallback. Historical reports remain unchanged. Readiness follow-up: expose existing PDF/Markdown export contracts, preserve download failures and guard duplicate submissions. November Tier 2: verify research capabilities before quota use, resolve precise project evidence, and persist viewer-scoped recommendations. November Tier 3: deduplicate GitHub record identities and use reader-facing labels in reports and exports without changing source or saved action identity. Pre-launch: add an explicit project-scoped recorded decisions source and exact authorized previews; distinguish human acceptance from source claims. Withdraw denied reports, cancel stale exports, retain source jumps and recover keyboard focus after phase changes. Retain distinct paragraph destinations, preserve the selected source and report accurate evidence counts. Reopen older citations safely and preserve scoped evidence navigation. Resolve bracketed research citations in executive, market and opportunity text using the same validated source mapping and unavailable states. Keep the public query and internal evidence explanation available for keyboard, touch and disabled states. Respect live reduced-motion changes in the research dialog and verify visibility after the entrance transition. Add a server-backed stop and same-run recovery, distinguish lost receipts from terminal failures and improve contrast on the minimized control."
+      "importedSha256": "bd8391c3a8acefa63a1687bed4a8ca65188e073a5f60ef409c6cf36c13815475",
+      "reason": "Step 5 regression verifies configured desktop research reaches the backend while inherited research behavior remains covered. September 20: bounded multi-document coverage, strict citation validation and identity-safe bibliography aliases; provider-aware AI readiness and neutral unsupported readiness fallback. Historical reports remain unchanged. Readiness follow-up: expose existing PDF/Markdown export contracts, preserve download failures and guard duplicate submissions. November Tier 2: verify research capabilities before quota use, resolve precise project evidence, and persist viewer-scoped recommendations. November Tier 3: deduplicate GitHub record identities and use reader-facing labels in reports and exports without changing source or saved action identity. Pre-launch: add an explicit project-scoped recorded decisions source and exact authorized previews; distinguish human acceptance from source claims. Withdraw denied reports, cancel stale exports, retain source jumps and recover keyboard focus after phase changes. Retain distinct paragraph destinations, preserve the selected source and report accurate evidence counts. Reopen older citations safely and preserve scoped evidence navigation. Resolve bracketed research citations in executive, market and opportunity text using the same validated source mapping and unavailable states. Keep the public query and internal evidence explanation available for keyboard, touch and disabled states. Respect live reduced-motion changes in the research dialog and verify visibility after the entrance transition. Add a server-backed stop and same-run recovery, distinguish lost receipts from terminal failures and improve contrast on the minimized control. Expose confirmed web capability before consent, preserve private drafts and show distinct empty, historical and failed research outcomes."
     },
     {
       "path": "apps/beta-web/src/components/socrates/DeepResearch.tsx",
       "sourceSha256": "181843e04e4a62fa645869e1eb37aec540aed75ce711b7df6de19b318dc21b87",
-      "importedSha256": "e6d44aa1fe0de42b72f655fc6e244cc201718377bcbfcf67db4c45cf4d2c2e97",
-      "reason": "Step 5 removes the temporary unconditional desktop guard; the authorized backend owns AI readiness validation and returns honest errors without quota allocation. September 20: bounded multi-document coverage, strict citation validation and identity-safe bibliography aliases; provider-aware AI readiness and neutral unsupported readiness fallback. Historical reports remain unchanged. Readiness follow-up: expose existing PDF/Markdown export contracts, preserve download failures and guard duplicate submissions. November Tier 2: verify research capabilities before quota use, resolve precise project evidence, and persist viewer-scoped recommendations. November Tier 3: deduplicate GitHub record identities and use reader-facing labels in reports and exports without changing source or saved action identity. Pre-launch: add an explicit project-scoped recorded decisions source and exact authorized previews; distinguish human acceptance from source claims. Withdraw denied reports, cancel stale exports, retain source jumps and recover keyboard focus after phase changes. Retain distinct paragraph destinations, preserve the selected source and report accurate evidence counts. Reopen older citations safely and preserve scoped evidence navigation. Resolve bracketed research citations in executive, market and opportunity text using the same validated source mapping and unavailable states. Keep the public query and internal evidence explanation available for keyboard, touch and disabled states. Respect live reduced-motion changes in the research dialog and verify visibility after the entrance transition. Add a server-backed stop and same-run recovery, distinguish lost receipts from terminal failures and improve contrast on the minimized control. Reserve space for minimized research status so attachments and sending remain reachable by pointer and keyboard. Retain a pending research start across chat navigation within the same authorized workspace. Discard it on identity changes and verify the delayed first reply. Show only a pending receipt when switching chats during a research start. Do not infer or copy the original privacy choices. Remove the minimized research control immediately when its dialog opens. Restore keyboard focus on a quick Escape while preserving the pending receipt."
+      "importedSha256": "d7d3f6db8802da168e8cba1edf74ba988b4f3f8f40fcd2c684df60a03b4cd73a",
+      "reason": "Step 5 removes the temporary unconditional desktop guard; the authorized backend owns AI readiness validation and returns honest errors without quota allocation. September 20: bounded multi-document coverage, strict citation validation and identity-safe bibliography aliases; provider-aware AI readiness and neutral unsupported readiness fallback. Historical reports remain unchanged. Readiness follow-up: expose existing PDF/Markdown export contracts, preserve download failures and guard duplicate submissions. November Tier 2: verify research capabilities before quota use, resolve precise project evidence, and persist viewer-scoped recommendations. November Tier 3: deduplicate GitHub record identities and use reader-facing labels in reports and exports without changing source or saved action identity. Pre-launch: add an explicit project-scoped recorded decisions source and exact authorized previews; distinguish human acceptance from source claims. Withdraw denied reports, cancel stale exports, retain source jumps and recover keyboard focus after phase changes. Retain distinct paragraph destinations, preserve the selected source and report accurate evidence counts. Reopen older citations safely and preserve scoped evidence navigation. Resolve bracketed research citations in executive, market and opportunity text using the same validated source mapping and unavailable states. Keep the public query and internal evidence explanation available for keyboard, touch and disabled states. Respect live reduced-motion changes in the research dialog and verify visibility after the entrance transition. Add a server-backed stop and same-run recovery, distinguish lost receipts from terminal failures and improve contrast on the minimized control. Reserve space for minimized research status so attachments and sending remain reachable by pointer and keyboard. Retain a pending research start across chat navigation within the same authorized workspace. Discard it on identity changes and verify the delayed first reply. Show only a pending receipt when switching chats during a research start. Do not infer or copy the original privacy choices. Remove the minimized research control immediately when its dialog opens. Restore keyboard focus on a quick Escape while preserving the pending receipt. Expose confirmed web capability before consent, preserve private drafts and show distinct empty, historical and failed research outcomes."
     },
     {
       "path": "apps/beta-web/src/components/ui/OperationalStateNotice.tsx",
@@ -269,8 +269,8 @@
     {
       "path": "apps/beta-web/src/lib/api.research.test.ts",
       "sourceSha256": "3aa597398d695580d60a3e8c053eadd6efafe7de1c970777188cbeafb5a7f2a7",
-      "importedSha256": "a96c17d5c7bad8b11b24e1ffba6527ea78766a4b13cbdf353566d83eea17a276",
-      "reason": "September 20 readiness follow-up: discover saved generated research through the existing authorized context endpoint, retain envelope pagination and shared timeout/auth/error behavior, isolate workspace state and keep original evidence counts separate."
+      "importedSha256": "50f01fe99356e33168f7c09c9d76df8abf49db38f55425f8b3bf0b6fb961bb9d",
+      "reason": "September 20 readiness follow-up: discover saved generated research through the existing authorized context endpoint, retain envelope pagination and shared timeout/auth/error behavior, isolate workspace state and keep original evidence counts separate. Expose confirmed web capability before consent, preserve private drafts and show distinct empty, historical and failed research outcomes."
     },
     {
       "path": "apps/beta-web/src/lib/api.socrates.test.ts",
@@ -287,8 +287,8 @@
     {
       "path": "apps/beta-web/src/lib/api.ts",
       "sourceSha256": "fe138c23af9b5dd9d95a1f4d85d6b378135151dc21ccdf1ec307238713f59dc9",
-      "importedSha256": "3f4939f58ed1e686238055ca90a721d304dad31604e04b02a910305f48fcd5f4",
-      "reason": "Steps 4/6 honest partial processing, shared logout and provider provenance; Step 7 uncached per-document processing status with cancellation. September 20: bounded multi-document coverage, strict citation validation and identity-safe bibliography aliases; provider-aware AI readiness and neutral unsupported readiness fallback. Historical reports remain unchanged. September 22: stable explicit evidence ordinals, complete bounded cited-source projection and safe exact-target links; legacy references are not guessed. Red regressions and independent review recorded. November Tier 2: verify research capabilities before quota use, resolve precise project evidence, and persist viewer-scoped recommendations. Pre-launch: add an explicit project-scoped recorded decisions source and exact authorized previews; distinguish human acceptance from source claims. Decision desk: real linked records in Project Memory, original document revisions and exact passage targets, with the full source list still available. 13 December 2026. Protect private conversation state, source links, selection handoff, cancellation and draft recovery across project, route and permission changes. 13 December review. Retain the source of edited quotes and suggestions, handle denial across both transports, preserve newer typing, and support keyboard quotation and completion announcements. Require the complete review text and revision receipt for decisions. Open the exact packet from Timeline and exercise stale and missing receipts in the client, routes and synthetic journeys. Discard superseded workspace responses and refresh sensitive membership and grant metadata without reusing a cache. Lock failed sign-outs, retain scoped workspace roles and distinguish interrupted opens from an unknown creation result. Use current effective approval flags and preserve question provenance across an explicit new chat. Bind a reviewed question to the selected text and message, preserve the direct citation and group related Live Doc links. Use current authorized pages, exact upload recovery and separate status results. Restore dialog focus and remove stale records on denial. Require revision-specific saves across web and native routes. Separate provenance or permission failure from a local save error. Distinguish unavailable evidence and partial document processing. Retain download and retry authority and present document identity, page counts and status at smaller widths. Match live identity and workspace before displaying the shell or prefetching. Keep grant changes and expired research data out of browser caches."
+      "importedSha256": "28116010ed79d1ba0ec962a8fb2c9c90072836b65dbaa865be1d1bfb6cd88e1d",
+      "reason": "Steps 4/6 honest partial processing, shared logout and provider provenance; Step 7 uncached per-document processing status with cancellation. September 20: bounded multi-document coverage, strict citation validation and identity-safe bibliography aliases; provider-aware AI readiness and neutral unsupported readiness fallback. Historical reports remain unchanged. September 22: stable explicit evidence ordinals, complete bounded cited-source projection and safe exact-target links; legacy references are not guessed. Red regressions and independent review recorded. November Tier 2: verify research capabilities before quota use, resolve precise project evidence, and persist viewer-scoped recommendations. Pre-launch: add an explicit project-scoped recorded decisions source and exact authorized previews; distinguish human acceptance from source claims. Decision desk: real linked records in Project Memory, original document revisions and exact passage targets, with the full source list still available. 13 December 2026. Protect private conversation state, source links, selection handoff, cancellation and draft recovery across project, route and permission changes. 13 December review. Retain the source of edited quotes and suggestions, handle denial across both transports, preserve newer typing, and support keyboard quotation and completion announcements. Require the complete review text and revision receipt for decisions. Open the exact packet from Timeline and exercise stale and missing receipts in the client, routes and synthetic journeys. Discard superseded workspace responses and refresh sensitive membership and grant metadata without reusing a cache. Lock failed sign-outs, retain scoped workspace roles and distinguish interrupted opens from an unknown creation result. Use current effective approval flags and preserve question provenance across an explicit new chat. Bind a reviewed question to the selected text and message, preserve the direct citation and group related Live Doc links. Use current authorized pages, exact upload recovery and separate status results. Restore dialog focus and remove stale records on denial. Require revision-specific saves across web and native routes. Separate provenance or permission failure from a local save error. Distinguish unavailable evidence and partial document processing. Retain download and retry authority and present document identity, page counts and status at smaller widths. Match live identity and workspace before displaying the shell or prefetching. Keep grant changes and expired research data out of browser caches. Expose confirmed web capability before consent, preserve private drafts and show distinct empty, historical and failed research outcomes."
     },
     {
       "path": "apps/beta-web/src/lib/performance/prefetch.ts",
@@ -329,8 +329,8 @@
     {
       "path": "apps/beta-web/src/pages/ChatPage.test.tsx",
       "sourceSha256": "dc3dd456336450e4661b2b4c15bbbc6ccc7288633880b29b1e99bd297cc1c5c6",
-      "importedSha256": "8b4a83e6ca84f0dd7f1ec4d906b06ff7adfc66197b4e82256a253b263f01e4fc",
-      "reason": "Step 4 regression coverage for delayed first-session acceptance across navigation and explicit new-chat selection. Step 8 user-requested concise UI copy; preserve evidence warnings, cancellation uncertainty, authorization and visual classes. September 22: stable explicit evidence ordinals, complete bounded cited-source projection and safe exact-target links; legacy references are not guessed. Red regressions and independent review recorded. October 8 packaged qualification: preserve immediate New chat typing across pending router navigation and prohibit submission into the previous session; blank/existing new draft and directly opened conversation regressions. No styling changes. November Tier 3: make one source actionable without duplicating it; retain evidence excerpts and immediately visible material limitations. 13 December 2026. Protect private conversation state, source links, selection handoff, cancellation and draft recovery across project, route and permission changes. 13 December review. Retain the source of edited quotes and suggestions, handle denial across both transports, preserve newer typing, and support keyboard quotation and completion announcements. Clear inaccessible drafts, streams and confirmations, recover sign-out failure, handle extended input and keep all navigation reachable in short viewports. Preserve keyboard navigation and editor input during cold startup. Invalidate denied chat actions and reconcile only a confirmed missing upload. Exercise real viewer routes and concurrent reads with distinct message identities and cancellation-aware fixtures. Offer a temporary review draft for an independently typed question while keeping unverifiable answers unavailable. Bind a reviewed question to the selected text and message, preserve the direct citation and group related Live Doc links. Withhold unverified prompts and warnings on legacy generated messages. Preserve answer text, citations and server diagnostics. Keep quoted answers and their citations reachable with the keyboard in short windows. Explain recovery for unverified history and retain only an authorized fresh draft. Check every history row before rendering, retain the research run ID for the current scope and restore focus to the next authorized action. Retain a pending research start across chat navigation within the same authorized workspace. Discard it on identity changes and verify the delayed first reply. Show only a pending receipt when switching chats during a research start. Do not infer or copy the original privacy choices. Remove the minimized research control immediately when its dialog opens. Restore keyboard focus on a quick Escape while preserving the pending receipt."
+      "importedSha256": "e6da6e0875ffe1914c7896f27edf170207a1f1a0a6734c55f71dc8ff91a7a4c2",
+      "reason": "Step 4 regression coverage for delayed first-session acceptance across navigation and explicit new-chat selection. Step 8 user-requested concise UI copy; preserve evidence warnings, cancellation uncertainty, authorization and visual classes. September 22: stable explicit evidence ordinals, complete bounded cited-source projection and safe exact-target links; legacy references are not guessed. Red regressions and independent review recorded. October 8 packaged qualification: preserve immediate New chat typing across pending router navigation and prohibit submission into the previous session; blank/existing new draft and directly opened conversation regressions. No styling changes. November Tier 3: make one source actionable without duplicating it; retain evidence excerpts and immediately visible material limitations. 13 December 2026. Protect private conversation state, source links, selection handoff, cancellation and draft recovery across project, route and permission changes. 13 December review. Retain the source of edited quotes and suggestions, handle denial across both transports, preserve newer typing, and support keyboard quotation and completion announcements. Clear inaccessible drafts, streams and confirmations, recover sign-out failure, handle extended input and keep all navigation reachable in short viewports. Preserve keyboard navigation and editor input during cold startup. Invalidate denied chat actions and reconcile only a confirmed missing upload. Exercise real viewer routes and concurrent reads with distinct message identities and cancellation-aware fixtures. Offer a temporary review draft for an independently typed question while keeping unverifiable answers unavailable. Bind a reviewed question to the selected text and message, preserve the direct citation and group related Live Doc links. Withhold unverified prompts and warnings on legacy generated messages. Preserve answer text, citations and server diagnostics. Keep quoted answers and their citations reachable with the keyboard in short windows. Explain recovery for unverified history and retain only an authorized fresh draft. Check every history row before rendering, retain the research run ID for the current scope and restore focus to the next authorized action. Retain a pending research start across chat navigation within the same authorized workspace. Discard it on identity changes and verify the delayed first reply. Show only a pending receipt when switching chats during a research start. Do not infer or copy the original privacy choices. Remove the minimized research control immediately when its dialog opens. Restore keyboard focus on a quick Escape while preserving the pending receipt. Expose confirmed web capability before consent, preserve private drafts and show distinct empty, historical and failed research outcomes."
     },
     {
       "path": "apps/beta-web/src/pages/ChatPage.tsx",
@@ -537,6 +537,12 @@
       "reason": "Explicit Node/VS Code ambient types prevent accidental parent-workspace type loading."
     },
     {
+      "path": "evals/helpers/report.ts",
+      "sourceSha256": "1f7dca068f3d57e5538ce8d5f93b33bd5e42dfb44e82a34f6e95909b8f8079ba",
+      "importedSha256": "2839851cc1bdc9f6a3e369886a4a275e080873ac3a1dfcf4b6515abbe21f27ce",
+      "reason": "Preserve unknown AI prices across cost reservations, telemetry and evaluation reports. Keep deterministic operations distinct from paid use."
+    },
+    {
       "path": "package-lock.json",
       "sourceSha256": "33714f0d9de659613f0d5112a9bd1f41b4e2ce1a71981e645eb2e5f829225782",
       "importedSha256": "a38821a1300f1f7fdef6d197a2bc043f4c832a788bea06f6f88564ab20c44848",
@@ -571,6 +577,12 @@
       "sourceSha256": "24053d609dbde094d8ab5d13333c4c9687b91e9a9deffdd5accb867fce125842",
       "importedSha256": "24999152b4d18a8c4c72845e1f6805bdc7678490cf555013fbe0ed17daa78351",
       "reason": "Require the complete review text and revision receipt for decisions. Open the exact packet from Timeline and exercise stale and missing receipts in the client, routes and synthetic journeys."
+    },
+    {
+      "path": "scripts/run-message-intelligence-evals.ts",
+      "sourceSha256": "aa89cf95a3e1fa18724625c29751ef1339985e5acd1ba8ea97c5596a3eaa7a56",
+      "importedSha256": "492630d91be4253a44c3bf313e45b607aed7d7d4f992cf0771dd7812099aaa2b",
+      "reason": "Preserve unknown AI prices across cost reservations, telemetry and evaluation reports. Keep deterministic operations distinct from paid use."
     },
     {
       "path": "scripts/smoke/backend-launch-loop.ts",
@@ -641,8 +653,8 @@
     {
       "path": "src/lib/ai/openai-client.ts",
       "sourceSha256": "6bd30f55cc61e968e026651acca44ca43d3ea852d8d97142218d644309c530f6",
-      "importedSha256": "958a535a806eb26e9f12a07f06306c3d24c022f985194ac92f23837e1c238c07",
-      "reason": "Check live source access at provider dispatch and on retries, and preserve evidence identity through ranked and bounded document reads."
+      "importedSha256": "ff33fb24dddc0673a4506c07e686fac6d13d63f5826e998fc333bc26f955b6eb",
+      "reason": "Check live source access at provider dispatch and on retries, and preserve evidence identity through ranked and bounded document reads. Reject incomplete Responses output and prevent implicit retries, redirects and dispatch after cancellation."
     },
     {
       "path": "src/lib/ai/openai-embeddings.ts",
@@ -651,16 +663,40 @@
       "reason": "Keep arbitrary provider diagnostics out of logs and error payloads."
     },
     {
+      "path": "src/lib/ai/openai-generation.ts",
+      "sourceSha256": "164d144c0855592a85610e9c2225051862a547ff34c39314d046a462a22ab4b7",
+      "importedSha256": "2ba7061517e4fc47f507a2d7fbd05acbbabaf91653b54cd26261ba62909af26e",
+      "reason": "Reject incomplete Responses output and prevent implicit retries, redirects and dispatch after cancellation."
+    },
+    {
       "path": "src/lib/ai/provider.ts",
       "sourceSha256": "29e0e70c39cbc4182b637ea8cf282dd24a01a023d723ab3c1d642871c2b301e6",
       "importedSha256": "775cc1fd11619c61b75ce544448934ec17238b0cb5fcbd8a1f52d0b39c10cbc7",
       "reason": "Step 2 explicit unavailable embedding capability; no mock vectors in offline mode."
     },
     {
+      "path": "src/lib/ai-ops/ai-cost.ts",
+      "sourceSha256": "d0e2beb83e4c84f8f25ee8dcb8c921914948922352bde9c5557c5bdfd14e4eeb",
+      "importedSha256": "864652ed61d7cacf6934b75b1c064d8c32d898c3dcbd8124562cffd679424ed0",
+      "reason": "Preserve unknown AI prices across cost reservations, telemetry and evaluation reports. Keep deterministic operations distinct from paid use."
+    },
+    {
       "path": "src/lib/ai-ops/ai-model-strategy.ts",
       "sourceSha256": "33f887bafb7e445f554248db5aac80a84ae1be8b829f5fac36a1df008546e097",
       "importedSha256": "11110126f4510e46b4c3aab3ed93e90ebf7b855eef157773da9f37b7c5956e1a",
       "reason": "Provider-neutral desktop generation readiness and honest vendor metadata; hosted configuration remains separate."
+    },
+    {
+      "path": "src/lib/ai-ops/ai-ops-schemas.ts",
+      "sourceSha256": "20d492463f6cc7015f23e7d1fe19e4ba63d35f28eea3a8613f64aecb2ccfb51d",
+      "importedSha256": "c02f83b1e2d351855e37c5b5a4d0636970ce6d268d7d8f20bd2caed20e71da3c",
+      "reason": "Preserve unknown AI prices across cost reservations, telemetry and evaluation reports. Keep deterministic operations distinct from paid use."
+    },
+    {
+      "path": "src/lib/ai-ops/ai-telemetry.ts",
+      "sourceSha256": "655db46fed26667e79075ea481d695b4dc19a96785b6b0a8e15f14d7aca66522",
+      "importedSha256": "c91393ed630b420dfe131e1babfeda7f93c683422454ff7b9f861e77b0c2fcfa",
+      "reason": "Preserve unknown AI prices across cost reservations, telemetry and evaluation reports. Keep deterministic operations distinct from paid use."
     },
     {
       "path": "src/lib/auth/authorization.ts",
@@ -779,8 +815,8 @@
     {
       "path": "src/lib/retrieval/rerank-provider.ts",
       "sourceSha256": "7872b9fb8e994c29c73495aac52985522c8f592333dca42d230017ff17c85a7e",
-      "importedSha256": "b5cf32336dbe03d41aee895b1c1d89e7e7a7f2ffc002358ac7b4da3ad3933210",
-      "reason": "Check live source access at provider dispatch and on retries, and preserve evidence identity through ranked and bounded document reads."
+      "importedSha256": "fe7c6330d853022531d4af49068711bf3c9d9df71bbca6752877049f70642a62",
+      "reason": "Check live source access at provider dispatch and on retries, and preserve evidence identity through ranked and bounded document reads. Keep trusted policy in one role, check reservations before generation and retrieval, and retain incomplete or unknown provider usage without reporting success."
     },
     {
       "path": "src/lib/retrieval/types.ts",
@@ -789,16 +825,28 @@
       "reason": "13 December review. Bind search output to the indexed revision. Verify committed grants before subsequent embedding requests and before publishing chunks or compiling a source package."
     },
     {
+      "path": "src/lib/search/index.ts",
+      "sourceSha256": "7814bbbe75f8f6021df88a6af19d24f7d5a45f4f2f2fda74c7daeb9de24e4bfa",
+      "importedSha256": "f0c9dd2408628d4ef2ced2f835e2c68c7798ce09eea9e1b8b17f81897d5f414e",
+      "reason": "Reject unavailable or unaffordable web research before quota, preserve consent and authorization, and account for actual hosted search attempts."
+    },
+    {
+      "path": "src/lib/search/mock-search.ts",
+      "sourceSha256": "658cafabdc755a78cc327e56358d6511593adbc17c9515601a800ce73c9ed16d",
+      "importedSha256": "caaee9fc1276b8aa951a6eb6ca36514a3851ea92e80320a935bd634b521fb0f6",
+      "reason": "Reject unavailable or unaffordable web research before quota, preserve consent and authorization, and account for actual hosted search attempts."
+    },
+    {
       "path": "src/lib/search/openai-search.ts",
       "sourceSha256": "9c5261575dcec281a8cd310952494d83e8eff173ffaa0a2e2cd93d28522acd9c",
-      "importedSha256": "36fda561cd09cbcc1bea97e1c330c26003489929e4013dea95dad1e6bbdfaae9",
-      "reason": "Reserve each research stage, include system instructions and output limits and stop on source withdrawal between public search queries. Bind evidence to one unambiguous URL annotation and revalidate prompt sources for each queued web or synthesis request."
+      "importedSha256": "3b3b483e02d3027e991d194c6d570f9c9d34a6452a4079ba80f109d143ccb933",
+      "reason": "Reserve each research stage, include system instructions and output limits and stop on source withdrawal between public search queries. Bind evidence to one unambiguous URL annotation and revalidate prompt sources for each queued web or synthesis request. Reject unavailable or unaffordable web research before quota, preserve consent and authorization, and account for actual hosted search attempts."
     },
     {
       "path": "src/lib/search/provider.ts",
       "sourceSha256": "995dff7135f2a49cdd315e0307cc19d25eed2579de5cdecb281b25fbbc239a57",
-      "importedSha256": "5772632c28ecf879c9f7799b759843a83dc73e4c20545c533ff5bb0bf7aca895",
-      "reason": "Reserve each research stage, include system instructions and output limits and stop on source withdrawal between public search queries."
+      "importedSha256": "4c6637e7c5460756ae6e0a829a6160189647534b058b69ca43a36180f307180d",
+      "reason": "Reserve each research stage, include system instructions and output limits and stop on source withdrawal between public search queries. Reject unavailable or unaffordable web research before quota, preserve consent and authorization, and account for actual hosted search attempts."
     },
     {
       "path": "src/lib/storage/index.ts",
@@ -1043,8 +1091,8 @@
     {
       "path": "src/modules/communications/message-insights.service.ts",
       "sourceSha256": "638b66865da0aed569c81f6256498fa82193338768b135a8ef9ec2b2b9c0449d",
-      "importedSha256": "3410f36f02d4fceead0eb33cdc5b1d9b6fe45ff7c21054f92e3c2e7653a142c7",
-      "reason": "13 December 2026. Bind messages, insights, review proposals, suggestions, impact maps and follow-up questions to exact authorized inputs. Preserve recorded approval state. 13 December review. Re-read the entire reviewed decision and proposal under lock, prevent unrelated pending decisions from sharing evidence and withhold unverified legacy inputs. Check live source access at provider dispatch and on retries, and preserve evidence identity through ranked and bounded document reads. Keep private worker details out of persistent diagnostics. Check dispatch with a real pending receipt shape."
+      "importedSha256": "d9f1dc46249d6d404ced7e737b03a56c355e3876a8f4d14f32ee40c6e998192e",
+      "reason": "13 December 2026. Bind messages, insights, review proposals, suggestions, impact maps and follow-up questions to exact authorized inputs. Preserve recorded approval state. 13 December review. Re-read the entire reviewed decision and proposal under lock, prevent unrelated pending decisions from sharing evidence and withhold unverified legacy inputs. Check live source access at provider dispatch and on retries, and preserve evidence identity through ranked and bounded document reads. Keep private worker details out of persistent diagnostics. Check dispatch with a real pending receipt shape. Preserve unknown AI prices across cost reservations, telemetry and evaluation reports. Keep deterministic operations distinct from paid use."
     },
     {
       "path": "src/modules/communications/provider-readiness.ts",
@@ -1127,8 +1175,8 @@
     {
       "path": "src/modules/deep-research/service.ts",
       "sourceSha256": "5dd65cfba3739efc14567f5366e7cbdcdee31dfbd3e1edb203b3cc998c8df98e",
-      "importedSha256": "8569d9d8072789110b8c73bbdda466c37b4b00fbe20cdf988f2d0cf1c56703ff",
-      "reason": "Steps 4/5 reject unconfigured local generation before quota allocation; configured native AI uses the existing authorized research and durable worker contracts. September 20: bounded multi-document coverage, strict citation validation and identity-safe bibliography aliases; provider-aware AI readiness and neutral unsupported readiness fallback. Historical reports remain unchanged. Packaged natural-question regression: index-backed original-document recall, current-version provenance, source-domain coverage and explicit failure when selected uploaded documents were not retrieved; derived notes cannot establish document absence. November approval review: generated Brain summaries are not approval authority, and recorded approval claims require a traceable decision or proposal. November Tier 2: verify research capabilities before quota use, resolve precise project evidence, and persist viewer-scoped recommendations. November Tier 3: deduplicate GitHub record identities and use reader-facing labels in reports and exports without changing source or saved action identity. Pre-launch: add an explicit project-scoped recorded decisions source and exact authorized previews; distinguish human acceptance from source claims. Pre-launch citation recheck: active project link, repository and installation are required for GitHub previews. 13 December 2026. Require exact input ancestry and identity for saved reports, notes, assignments, Brain rebuilds and shared dashboard snapshots. Keep lexical context searchable offline. Check grants and linked evidence before each provider stage and publication. Verify replay of suggestions and restrict linked answer actions. Reserve each research stage, include system instructions and output limits and stop on source withdrawal between public search queries. Bind evidence to one unambiguous URL annotation and revalidate prompt sources for each queued web or synthesis request. Retain distinct paragraph destinations, preserve the selected source and report accurate evidence counts. Keep requested documents distinct from topical results. Check authority, complete quantities and supplied prompt text before accepting claims. Require the explicitly named files independently of retrieval. Check supplied claim evidence and withhold sensitive stream diagnostics. Require distinct named evidence, validate individual claim support and keep unsupported generated prompts and warnings out of delivery and history. Require contributing citations, preserve amounts and decision scope, and verify coverage of each named source before a comparison is released. Check current ownership and grant at creation, progress, cancellation, publication and delivery. Preserve a terminal report on a lost cancellation race."
+      "importedSha256": "6970ad3e08135bc7a58e2dd88255df3546fc4b0ed7d508fb64b152d8a62bf1cf",
+      "reason": "Steps 4/5 reject unconfigured local generation before quota allocation; configured native AI uses the existing authorized research and durable worker contracts. September 20: bounded multi-document coverage, strict citation validation and identity-safe bibliography aliases; provider-aware AI readiness and neutral unsupported readiness fallback. Historical reports remain unchanged. Packaged natural-question regression: index-backed original-document recall, current-version provenance, source-domain coverage and explicit failure when selected uploaded documents were not retrieved; derived notes cannot establish document absence. November approval review: generated Brain summaries are not approval authority, and recorded approval claims require a traceable decision or proposal. November Tier 2: verify research capabilities before quota use, resolve precise project evidence, and persist viewer-scoped recommendations. November Tier 3: deduplicate GitHub record identities and use reader-facing labels in reports and exports without changing source or saved action identity. Pre-launch: add an explicit project-scoped recorded decisions source and exact authorized previews; distinguish human acceptance from source claims. Pre-launch citation recheck: active project link, repository and installation are required for GitHub previews. 13 December 2026. Require exact input ancestry and identity for saved reports, notes, assignments, Brain rebuilds and shared dashboard snapshots. Keep lexical context searchable offline. Check grants and linked evidence before each provider stage and publication. Verify replay of suggestions and restrict linked answer actions. Reserve each research stage, include system instructions and output limits and stop on source withdrawal between public search queries. Bind evidence to one unambiguous URL annotation and revalidate prompt sources for each queued web or synthesis request. Retain distinct paragraph destinations, preserve the selected source and report accurate evidence counts. Keep requested documents distinct from topical results. Check authority, complete quantities and supplied prompt text before accepting claims. Require the explicitly named files independently of retrieval. Check supplied claim evidence and withhold sensitive stream diagnostics. Require distinct named evidence, validate individual claim support and keep unsupported generated prompts and warnings out of delivery and history. Require contributing citations, preserve amounts and decision scope, and verify coverage of each named source before a comparison is released. Check current ownership and grant at creation, progress, cancellation, publication and delivery. Preserve a terminal report on a lost cancellation race. Reject unavailable or unaffordable web research before quota, preserve consent and authorization, and account for actual hosted search attempts."
     },
     {
       "path": "src/modules/delivery/evidence-policy.ts",
@@ -1401,6 +1449,12 @@
       "reason": "13 December 2026. Authorize the whole evidence set before generation, display, replay and follow-up. Verify current citations and hold unsupported claims out of the stream. Bind feedback to the original answer, citations, membership and live session inside the audited transaction. Use supported approval wording in retrieval, Preflight, saved answers and feedback. Require requested connector coverage before synthesis."
     },
     {
+      "path": "src/modules/socrates/prompts.ts",
+      "sourceSha256": "d4532018f5be34bf35230c8f5ba8e1c5fe88c73bf1fdc5c686e112e0e8451b0c",
+      "importedSha256": "e216a7e4a3fb114e63a16dbee6777c1e24c1b9926cae6365dd8d07422ede1bc1",
+      "reason": "Keep trusted policy in one role, check reservations before generation and retrieval, and retain incomplete or unknown provider usage without reporting success."
+    },
+    {
       "path": "src/modules/socrates/routes.ts",
       "sourceSha256": "e60a6a77e3516f214100469e767a8b5a8bf8e016ae8c4b379439675aebdb0d76",
       "importedSha256": "d23cd0c02bfd3828b8341ef72c63f191a54e4bf6e72ab218ca70d3530c401155",
@@ -1415,8 +1469,8 @@
     {
       "path": "src/modules/socrates/service.ts",
       "sourceSha256": "43fcddf864919d70cd93079b61af349c66c090a9a49072ab099ecdc2f4dfbe33",
-      "importedSha256": "47183e914416f3edb8705f40c71f214b41ec0da53696f70091bc651dc1e7fbb2",
-      "reason": "Owner-authorized real OpenAI verification: preserve complete relevant source sentences within the existing excerpt budget and prohibit invented list members; production unchanged. September 20: bounded multi-document coverage, strict citation validation and identity-safe bibliography aliases; provider-aware AI readiness and neutral unsupported readiness fallback. Historical reports remain unchanged. Readiness follow-up: preserve upstream document relevance in non-temporal score ties and measure stored-vector document ranking without changing project/current-version filters or evidence caps; clarify source identity, source-claim versus accepted-truth status, relevant temporal caveats and uncertainty of offline excerpt matches. Approval/coverage follow-up: compute accepted reference authority from the final prompt evidence, distinguish documentary approval claims from recorded decisions, and prohibit unsupported source-exclusivity wording. September 22: stable explicit evidence ordinals, complete bounded cited-source projection and safe exact-target links; legacy references are not guessed. Red regressions and independent review recorded. September 23: retain cached document content but revalidate project-scoped archive, current-version and parse eligibility from authoritative metadata before reuse; recheck provider selection and titles instead of caching authority. November retrieval review: bounded semantic recall under All, plus live eligibility for withdrawable communication evidence. November Tier 2: distinguish operational advice from elapsed-time assertions without misclassifying cited quantities. Pre-launch: preserve expressly requested companion sources without broadening named-document scope. Rank the authorized corpus with length normalization and bounded proximity work. Preserve identifiers, current authority, passage focus and revision identity. 13 December 2026. Authorize the whole evidence set before generation, display, replay and follow-up. Verify current citations and hold unsupported claims out of the stream. 13 December review. Resolve prompt origins server-side, recheck exact passages and current communication or context rows, and pass safe denial status through streams. Check grants and linked evidence before each provider stage and publication. Verify replay of suggestions and restrict linked answer actions. Preserve keyboard navigation and the entire composer in short windows. Fence V1 evidence after limiter waits and keep pending turns separate from withdrawn answers. Check live source access at provider dispatch and on retries, and preserve evidence identity through ranked and bounded document reads. Keep editor selections transient, check the original grant at dispatch, and pin the approved body used by Socrates. Resolve current team authority, bound streamed failures, preserve complete passages and keep directory boilerplate out of a matched document preview. Require the explicitly named files independently of retrieval. Check supplied claim evidence and withhold sensitive stream diagnostics. Require distinct named evidence, validate individual claim support and keep unsupported generated prompts and warnings out of delivery and history. Use supported approval wording in retrieval, Preflight, saved answers and feedback. Require requested connector coverage before synthesis. Require contributing citations, preserve amounts and decision scope, and verify coverage of each named source before a comparison is released. Preserve named document representation through both retrieval limits and recheck claim wording, authority and citations before delivery."
+      "importedSha256": "3aa6c1c2147d5e1f05502abf44181f3d56edb28cc9db736acbf3ee95012820f5",
+      "reason": "Owner-authorized real OpenAI verification: preserve complete relevant source sentences within the existing excerpt budget and prohibit invented list members; production unchanged. September 20: bounded multi-document coverage, strict citation validation and identity-safe bibliography aliases; provider-aware AI readiness and neutral unsupported readiness fallback. Historical reports remain unchanged. Readiness follow-up: preserve upstream document relevance in non-temporal score ties and measure stored-vector document ranking without changing project/current-version filters or evidence caps; clarify source identity, source-claim versus accepted-truth status, relevant temporal caveats and uncertainty of offline excerpt matches. Approval/coverage follow-up: compute accepted reference authority from the final prompt evidence, distinguish documentary approval claims from recorded decisions, and prohibit unsupported source-exclusivity wording. September 22: stable explicit evidence ordinals, complete bounded cited-source projection and safe exact-target links; legacy references are not guessed. Red regressions and independent review recorded. September 23: retain cached document content but revalidate project-scoped archive, current-version and parse eligibility from authoritative metadata before reuse; recheck provider selection and titles instead of caching authority. November retrieval review: bounded semantic recall under All, plus live eligibility for withdrawable communication evidence. November Tier 2: distinguish operational advice from elapsed-time assertions without misclassifying cited quantities. Pre-launch: preserve expressly requested companion sources without broadening named-document scope. Rank the authorized corpus with length normalization and bounded proximity work. Preserve identifiers, current authority, passage focus and revision identity. 13 December 2026. Authorize the whole evidence set before generation, display, replay and follow-up. Verify current citations and hold unsupported claims out of the stream. 13 December review. Resolve prompt origins server-side, recheck exact passages and current communication or context rows, and pass safe denial status through streams. Check grants and linked evidence before each provider stage and publication. Verify replay of suggestions and restrict linked answer actions. Preserve keyboard navigation and the entire composer in short windows. Fence V1 evidence after limiter waits and keep pending turns separate from withdrawn answers. Check live source access at provider dispatch and on retries, and preserve evidence identity through ranked and bounded document reads. Keep editor selections transient, check the original grant at dispatch, and pin the approved body used by Socrates. Resolve current team authority, bound streamed failures, preserve complete passages and keep directory boilerplate out of a matched document preview. Require the explicitly named files independently of retrieval. Check supplied claim evidence and withhold sensitive stream diagnostics. Require distinct named evidence, validate individual claim support and keep unsupported generated prompts and warnings out of delivery and history. Use supported approval wording in retrieval, Preflight, saved answers and feedback. Require requested connector coverage before synthesis. Require contributing citations, preserve amounts and decision scope, and verify coverage of each named source before a comparison is released. Preserve named document representation through both retrieval limits and recheck claim wording, authority and citations before delivery. Keep trusted policy in one role, check reservations before generation and retrieval, and retain incomplete or unknown provider usage without reporting success."
     },
     {
       "path": "src/modules/socrates/turn-store.ts",
@@ -1539,6 +1593,24 @@
       "reason": "Revalidate direct evidence, domains, source rights, historical approval and export redaction across Preflight, Live Doc and MCP. 13 December 2026. Verify authorized context and file lineage before each export, editor grant, revocation, replay and Preflight or Postflight operation. Bind pack content, citations, diagnostic lineage, report lifecycle and MCP pagination to the current authorized revision. Apply the enabled message provider set to indirect evidence. Bind review history to the pack and run content actually reviewed. Require full run bindings for historical reviews. Recheck derived agent evidence against enabled providers independently of message access."
     },
     {
+      "path": "tests/ai-cost.test.ts",
+      "sourceSha256": "9b57e0cc17f0aeed4748ec1959d4b8c262c6e729bbc43e880c6329f0ff4cc17b",
+      "importedSha256": "4bd684e721c183cfe2d16414cc1395cfb4de67e40e96bf9c8659b25ad16f25fc",
+      "reason": "Preserve unknown AI prices across cost reservations, telemetry and evaluation reports. Keep deterministic operations distinct from paid use."
+    },
+    {
+      "path": "tests/ai-openai-generation.test.ts",
+      "sourceSha256": "98fd34f00180e677ff97eaff8297c241b9118adb242b9a86f147220e5abbd634",
+      "importedSha256": "168c8e71f64f9a5b4efc72c221096882c979c7dcc09b08ae4b6c9001552cf08a",
+      "reason": "Reject incomplete Responses output and prevent implicit retries, redirects and dispatch after cancellation."
+    },
+    {
+      "path": "tests/ai-ops-telemetry.test.ts",
+      "sourceSha256": "02b6d90e482f0a00b660f88aecbc9d3ae3a6240da266c8ae9731a8f59e22abed",
+      "importedSha256": "8465b91ab3f642daae4c12c6e6c78640be273bd548cc3f695670d247749f9e07",
+      "reason": "Preserve unknown AI prices across cost reservations, telemetry and evaluation reports. Keep deterministic operations distinct from paid use."
+    },
+    {
       "path": "tests/audit-service.test.ts",
       "sourceSha256": "60878fa957b95bc1a1465e5371f689df2220037633858d01d69151b0d2296d96",
       "importedSha256": "d2ad4b754218b4dd6377a982361948d9610485fff74010f1a80fe2dd5c312bcc",
@@ -1629,6 +1701,12 @@
       "reason": "Regression proving a short contextual summary cannot replace complete retrieved source facts. September 20: bounded multi-document coverage, strict citation validation and identity-safe bibliography aliases; provider-aware AI readiness and neutral unsupported readiness fallback. Historical reports remain unchanged. Keep requested documents distinct from topical results. Check authority, complete quantities and supplied prompt text before accepting claims. Require the explicitly named files independently of retrieval. Check supplied claim evidence and withhold sensitive stream diagnostics. Require distinct named evidence, validate individual claim support and keep unsupported generated prompts and warnings out of delivery and history."
     },
     {
+      "path": "tests/deep-research-report.test.ts",
+      "sourceSha256": "62dfe3b96b0ca4bd9c1301b963c928139a2717666ef32bf197cc9abc734da8df",
+      "importedSha256": "c940c6c7949dbabb19221e28c552cc2f099371212a632176c9bbf4c841f4a969",
+      "reason": "Reject unavailable or unaffordable web research before quota, preserve consent and authorization, and account for actual hosted search attempts."
+    },
+    {
       "path": "tests/delivery-intelligence-service.test.ts",
       "sourceSha256": "08b8a58fcf9b38a8f0e9b74e6830f543f93d140c1ef498bc9fb9430d704713c6",
       "importedSha256": "99b6da29d138148e54e5034252938b475fd05c1cc6032f53fdea0f413df21b16",
@@ -1665,6 +1743,12 @@
       "reason": "13 December 2026. Resolve current calendar, code, diagram, timeline and delivery source records before using derived data. Distinguish withdrawn dependencies from independent approvals. Validate the actor and projection at handoff. Require the exact two-party review receipt before crediting an agent run."
     },
     {
+      "path": "tests/eval-scoring-gates.test.ts",
+      "sourceSha256": "cc5ff4a2970a374e22f0f6891eef9ffbccf53c15d4afb44b889eb85c11f133ea",
+      "importedSha256": "3c5b66222c9db91f9e585095b5361666bbef3b3378d6e2c64cab74c81c3b3806",
+      "reason": "Preserve unknown AI prices across cost reservations, telemetry and evaluation reports. Keep deterministic operations distinct from paid use."
+    },
+    {
       "path": "tests/fde-readiness.test.ts",
       "sourceSha256": "a21d41cafcada19a832fcb53d462ecf73e4bc6c16449b6428ae5f5387b95833b",
       "importedSha256": "938d16edfbda047a0ed4f8c34f528b09bfdcdbaddc47f315e46920768f59fb60",
@@ -1685,8 +1769,8 @@
     {
       "path": "tests/fix22-deep-research.test.ts",
       "sourceSha256": "fb96bdeb8d8cf407378d98a90ee920e679b1916eb814c4b3599a5aa79abef357",
-      "importedSha256": "fb1a1f686133c17d56cb28351dbd453b57b88b039a9671e2a8ce2c19cb5133ab",
-      "reason": "Provider-neutral desktop generation readiness and expanded bibliography capacity regression coverage. November Tier 2: verify research capabilities before quota use, resolve precise project evidence, and persist viewer-scoped recommendations. November Tier 3: deduplicate GitHub record identities and use reader-facing labels in reports and exports without changing source or saved action identity. Pre-launch: add an explicit project-scoped recorded decisions source and exact authorized previews; distinguish human acceptance from source claims. Pre-launch citation recheck: active project link, repository and installation are required for GitHub previews. 13 December 2026. Require exact input ancestry and identity for saved reports, notes, assignments, Brain rebuilds and shared dashboard snapshots. Keep lexical context searchable offline. 13 December review. Use revision-bearing communication and context fixtures. Verify live and withdrawn inputs, indexed text, interrupted embedding and authorized fallback retrieval. Require the explicitly named files independently of retrieval. Check supplied claim evidence and withhold sensitive stream diagnostics. Check current ownership and grant at creation, progress, cancellation, publication and delivery. Preserve a terminal report on a lost cancellation race."
+      "importedSha256": "9c171e2170b03597d09b411a1087378f3addb971e3e0ace04291373d80155590",
+      "reason": "Provider-neutral desktop generation readiness and expanded bibliography capacity regression coverage. November Tier 2: verify research capabilities before quota use, resolve precise project evidence, and persist viewer-scoped recommendations. November Tier 3: deduplicate GitHub record identities and use reader-facing labels in reports and exports without changing source or saved action identity. Pre-launch: add an explicit project-scoped recorded decisions source and exact authorized previews; distinguish human acceptance from source claims. Pre-launch citation recheck: active project link, repository and installation are required for GitHub previews. 13 December 2026. Require exact input ancestry and identity for saved reports, notes, assignments, Brain rebuilds and shared dashboard snapshots. Keep lexical context searchable offline. 13 December review. Use revision-bearing communication and context fixtures. Verify live and withdrawn inputs, indexed text, interrupted embedding and authorized fallback retrieval. Require the explicitly named files independently of retrieval. Check supplied claim evidence and withhold sensitive stream diagnostics. Check current ownership and grant at creation, progress, cancellation, publication and delivery. Preserve a terminal report on a lost cancellation race. Reject unavailable or unaffordable web research before quota, preserve consent and authorization, and account for actual hosted search attempts."
     },
     {
       "path": "tests/github-integration.test.ts",
@@ -1811,8 +1895,8 @@
     {
       "path": "tests/retrieval-rerank-provider.test.ts",
       "sourceSha256": "2766faa665d208eda8e3601c76a27bd283f9651c80b2c8d1c9850b61656eafef",
-      "importedSha256": "4e4927957d6677b290443ecbbf6863c28a074d823b3bfde5c3ebfd7fd25bf604",
-      "reason": " November Zod 4 migration: preserve PostgreSQL UUID spelling, omitted patch fields, validation defaults, and strict provider wire constraints on the patched validator. Check live source access at provider dispatch and on retries, and preserve evidence identity through ranked and bounded document reads."
+      "importedSha256": "185a73b0ca791556f22a3279a05075adc209557a325930b5ee12e64b8b4f0903",
+      "reason": " November Zod 4 migration: preserve PostgreSQL UUID spelling, omitted patch fields, validation defaults, and strict provider wire constraints on the patched validator. Check live source access at provider dispatch and on retries, and preserve evidence identity through ranked and bounded document reads. Keep trusted policy in one role, check reservations before generation and retrieval, and retain incomplete or unknown provider usage without reporting success."
     },
     {
       "path": "tests/routes.test.ts",
@@ -1829,8 +1913,8 @@
     {
       "path": "tests/socrates-beta-retrieval.test.ts",
       "sourceSha256": "52f86f22bdc3c1aab8ff4cc6dae8268974dc28a3b095323aed8f2dffc984befa",
-      "importedSha256": "7c36b2a86f1c88c9a8a102ddd4e76a52f5b05a345fc18a29358c3ea18f7dc0fb",
-      "reason": "13 December 2026. Maintain permission-aware sparse indexing, parse revision checks, direct document retrieval and evidence-backed dashboard ranking. Check live source access at provider dispatch and on retries, and preserve evidence identity through ranked and bounded document reads. Require the explicitly named files independently of retrieval. Check supplied claim evidence and withhold sensitive stream diagnostics."
+      "importedSha256": "1884c2d1d925493aa2c430a89fa618869f371640c6b61d3c152b4e900ba2bead",
+      "reason": "13 December 2026. Maintain permission-aware sparse indexing, parse revision checks, direct document retrieval and evidence-backed dashboard ranking. Check live source access at provider dispatch and on retries, and preserve evidence identity through ranked and bounded document reads. Require the explicitly named files independently of retrieval. Check supplied claim evidence and withhold sensitive stream diagnostics. Keep trusted policy in one role, check reservations before generation and retrieval, and retain incomplete or unknown provider usage without reporting success."
     },
     {
       "path": "tests/socrates-brain-centric-retrieval.test.ts",
@@ -1851,6 +1935,18 @@
       "reason": "13 December 2026. Maintain permission-aware sparse indexing, parse revision checks, direct document retrieval and evidence-backed dashboard ranking. 13 December review. Use revision-bearing communication and context fixtures. Verify live and withdrawn inputs, indexed text, interrupted embedding and authorized fallback retrieval."
     },
     {
+      "path": "tests/socrates-prompt-layout.test.ts",
+      "sourceSha256": "0ee7bf2e666f012d57f51285cdae3f8ea89167cbf059bd29c71b6642f41ad9a9",
+      "importedSha256": "968248f850c89971256f2d76be1ee9014084c8104f6662314e25614f75acdfcb",
+      "reason": "Keep trusted policy in one role, check reservations before generation and retrieval, and retain incomplete or unknown provider usage without reporting success."
+    },
+    {
+      "path": "tests/socrates-prompts.test.ts",
+      "sourceSha256": "7478298df614668016657f245f322028040da3f7b0f470e3c9f1807ef4d6ee13",
+      "importedSha256": "1949c6c9390a294d95c96926cac92f6eb560ce727b403bc886e267c4b3f3d0aa",
+      "reason": "Keep trusted policy in one role, check reservations before generation and retrieval, and retain incomplete or unknown provider usage without reporting success."
+    },
+    {
       "path": "tests/socrates-service.test.ts",
       "sourceSha256": "4dbaa7ca9dfa9cd7e2cbb8265d2f73654a4de067143a989a00d8b6491f981167",
       "importedSha256": "381bd7cd7cfd6ba2f987697345c9bd54499027b2d8144d5d59784a0011843df7",
@@ -1859,8 +1955,8 @@
     {
       "path": "tests/socrates-v1-service.test.ts",
       "sourceSha256": "759f8e89b70fc6b9a1f9ff1f6c99650f450de247459cd486da588b41c3b282a1",
-      "importedSha256": "72e305305fb7ce947473127171411a5c79a85f74df5ecc9e6bdd4ceb7c4dc4e5",
-      "reason": "Regression for exact source field lists and acceptance sentences within the existing 800-character prompt budget. September 20: bounded multi-document coverage, strict citation validation and identity-safe bibliography aliases; provider-aware AI readiness and neutral unsupported readiness fallback. Historical reports remain unchanged. Verify the same approval and coverage contracts for streaming and object generation with unaccepted document evidence. September 22: stable explicit evidence ordinals, complete bounded cited-source projection and safe exact-target links; legacy references are not guessed. Red regressions and independent review recorded. September 23: red-to-green archive, replacement, reparse, in-flight load, database-failure and unchanged-cache regressions; fixtures now model repeatable database reads. November retrieval review: bounded semantic recall under All, plus live eligibility for withdrawable communication evidence. November Tier 2: distinguish operational advice from elapsed-time assertions without misclassifying cited quantities. Pre-launch: preserve expressly requested companion sources without broadening named-document scope. Rank the authorized corpus with length normalization and bounded proximity work. Preserve identifiers, current authority, passage focus and revision identity. 13 December 2026. Authorize the whole evidence set before generation, display, replay and follow-up. Verify current citations and hold unsupported claims out of the stream. 13 December review. Use revision-bearing communication and context fixtures. Verify live and withdrawn inputs, indexed text, interrupted embedding and authorized fallback retrieval. Resolve current team authority, bound streamed failures, preserve complete passages and keep directory boilerplate out of a matched document preview. Require the explicitly named files independently of retrieval. Check supplied claim evidence and withhold sensitive stream diagnostics. Require distinct named evidence, validate individual claim support and keep unsupported generated prompts and warnings out of delivery and history. Use supported approval wording in retrieval, Preflight, saved answers and feedback. Require requested connector coverage before synthesis. Require contributing citations, preserve amounts and decision scope, and verify coverage of each named source before a comparison is released. Preserve named document representation through both retrieval limits and recheck claim wording, authority and citations before delivery."
+      "importedSha256": "46f039fb3cfa4eee50e6d7ae7c0657dfa6c20a2b2d503e18ac250d6c563968b1",
+      "reason": "Regression for exact source field lists and acceptance sentences within the existing 800-character prompt budget. September 20: bounded multi-document coverage, strict citation validation and identity-safe bibliography aliases; provider-aware AI readiness and neutral unsupported readiness fallback. Historical reports remain unchanged. Verify the same approval and coverage contracts for streaming and object generation with unaccepted document evidence. September 22: stable explicit evidence ordinals, complete bounded cited-source projection and safe exact-target links; legacy references are not guessed. Red regressions and independent review recorded. September 23: red-to-green archive, replacement, reparse, in-flight load, database-failure and unchanged-cache regressions; fixtures now model repeatable database reads. November retrieval review: bounded semantic recall under All, plus live eligibility for withdrawable communication evidence. November Tier 2: distinguish operational advice from elapsed-time assertions without misclassifying cited quantities. Pre-launch: preserve expressly requested companion sources without broadening named-document scope. Rank the authorized corpus with length normalization and bounded proximity work. Preserve identifiers, current authority, passage focus and revision identity. 13 December 2026. Authorize the whole evidence set before generation, display, replay and follow-up. Verify current citations and hold unsupported claims out of the stream. 13 December review. Use revision-bearing communication and context fixtures. Verify live and withdrawn inputs, indexed text, interrupted embedding and authorized fallback retrieval. Resolve current team authority, bound streamed failures, preserve complete passages and keep directory boilerplate out of a matched document preview. Require the explicitly named files independently of retrieval. Check supplied claim evidence and withhold sensitive stream diagnostics. Require distinct named evidence, validate individual claim support and keep unsupported generated prompts and warnings out of delivery and history. Use supported approval wording in retrieval, Preflight, saved answers and feedback. Require requested connector coverage before synthesis. Require contributing citations, preserve amounts and decision scope, and verify coverage of each named source before a comparison is released. Preserve named document representation through both retrieval limits and recheck claim wording, authority and citations before delivery. Keep trusted policy in one role, check reservations before generation and retrieval, and retain incomplete or unknown provider usage without reporting success."
     },
     {
       "path": "tests/socrates-validation-services.test.ts",

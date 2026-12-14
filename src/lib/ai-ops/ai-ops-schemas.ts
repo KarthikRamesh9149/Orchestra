@@ -35,11 +35,11 @@ export const degradationReasonSchema = z.enum([
 export type AiDegradationReason = z.infer<typeof degradationReasonSchema>;
 
 export const aiCostEstimateSchema = z.object({
-  inputCostUsd: z.number().min(0).default(0),
-  outputCostUsd: z.number().min(0).default(0),
-  embeddingCostUsd: z.number().min(0).default(0),
-  rerankCostUsd: z.number().min(0).default(0),
-  totalCostUsd: z.number().min(0)
+  inputCostUsd: z.number().min(0).nullable().default(0),
+  outputCostUsd: z.number().min(0).nullable().default(0),
+  embeddingCostUsd: z.number().min(0).nullable().default(0),
+  rerankCostUsd: z.number().min(0).nullable().default(0),
+  totalCostUsd: z.number().min(0).nullable()
 });
 export type AiCostEstimate = z.infer<typeof aiCostEstimateSchema>;
 

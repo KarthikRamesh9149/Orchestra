@@ -134,34 +134,34 @@ UI	UI-0132 div: onClick	apps/beta-web/src/components/shell/NavRail.tsx	543	bindi
 UI	UI-0133 Cancel	apps/beta-web/src/components/shell/NavRail.tsx	562	binding	shell
 UI	UI-0134 button: onClick	apps/beta-web/src/components/shell/NavRail.tsx	563	binding	shell
 UI	UI-0135 Return to local	apps/beta-web/src/components/shell/SharedServerBanner.tsx	10	binding	sharing
-UI	UI-0136 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	128	binding	research
-UI	UI-0137 Link: to	apps/beta-web/src/components/socrates/DeepResearch.tsx	134	binding	research
-UI	UI-0138 a: href	apps/beta-web/src/components/socrates/DeepResearch.tsx	135	binding	research
-UI	UI-0139 {"Go to source " + ref}	apps/beta-web/src/components/socrates/DeepResearch.tsx	189	binding	research
-UI	UI-0140 select: onChange	apps/beta-web/src/components/socrates/DeepResearch.tsx	240	binding	research
-UI	UI-0141 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	245	binding	research
-UI	UI-0142 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	248	binding	research
-UI	UI-0143 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	335	binding	research
-UI	UI-0144 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	361	binding	research
-UI	UI-0145 Close	apps/beta-web/src/components/socrates/DeepResearch.tsx	362	binding	research
-UI	UI-0146 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	827	binding	research
-UI	UI-0147 {minimizeOnClose ? "Minimize Deep Research" : "Close Deep Research"}	apps/beta-web/src/components/socrates/DeepResearch.tsx	862	binding	research
-UI	UI-0148 Reopen last run	apps/beta-web/src/components/socrates/DeepResearch.tsx	880	binding	research
-UI	UI-0149 "e.g. auth flow reliability, onboarding drop-off, API latency issues"	apps/beta-web/src/components/socrates/DeepResearch.tsx	889	binding	research
-UI	UI-0150 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	902	binding	research
-UI	UI-0151 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	932	binding	research
-UI	UI-0152 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	951	binding	research
-UI	UI-0153 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	973	binding	research
-UI	UI-0154 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	992	binding	research
-UI	UI-0155 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1001	binding	research
-UI	UI-0156 Minimize	apps/beta-web/src/components/socrates/DeepResearch.tsx	1045	binding	research
-UI	UI-0157 Close	apps/beta-web/src/components/socrates/DeepResearch.tsx	1055	binding	research
-UI	UI-0158 Set up a new run	apps/beta-web/src/components/socrates/DeepResearch.tsx	1056	binding	research
-UI	UI-0159 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1074	binding	research
-UI	UI-0160 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1083	binding	research
-UI	UI-0161 DeepResearchResults: onToggleAction, onClose, onAddToMemory, onDownload, onDownloadFormatChange, onOpenSaved	apps/beta-web/src/components/socrates/DeepResearch.tsx	1090	binding	research
-UI	UI-0162 View	apps/beta-web/src/components/socrates/DeepResearch.tsx	1172	binding	research
-UI	UI-0163 "Run Deep Research"	apps/beta-web/src/components/socrates/DeepResearch.tsx	1189	binding	research
+UI	UI-0136 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	156	binding	research
+UI	UI-0137 Link: to	apps/beta-web/src/components/socrates/DeepResearch.tsx	162	binding	research
+UI	UI-0138 a: href	apps/beta-web/src/components/socrates/DeepResearch.tsx	163	binding	research
+UI	UI-0139 {"Go to source " + ref}	apps/beta-web/src/components/socrates/DeepResearch.tsx	217	binding	research
+UI	UI-0140 select: onChange	apps/beta-web/src/components/socrates/DeepResearch.tsx	269	binding	research
+UI	UI-0141 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	274	binding	research
+UI	UI-0142 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	277	binding	research
+UI	UI-0143 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	364	binding	research
+UI	UI-0144 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	390	binding	research
+UI	UI-0145 Close	apps/beta-web/src/components/socrates/DeepResearch.tsx	391	binding	research
+UI	UI-0146 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	878	binding	research
+UI	UI-0147 {minimizeOnClose ? "Minimize Deep Research" : "Close Deep Research"}	apps/beta-web/src/components/socrates/DeepResearch.tsx	913	binding	research
+UI	UI-0148 Reopen last run	apps/beta-web/src/components/socrates/DeepResearch.tsx	931	binding	research
+UI	UI-0149 "e.g. auth flow reliability, onboarding drop-off, API latency issues"	apps/beta-web/src/components/socrates/DeepResearch.tsx	940	binding	research
+UI	UI-0150 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	953	binding	research
+UI	UI-0151 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	983	binding	research
+UI	UI-0152 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1004	binding	research
+UI	UI-0153 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1027	binding	research
+UI	UI-0154 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1046	binding	research
+UI	UI-0155 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1055	binding	research
+UI	UI-0156 Minimize	apps/beta-web/src/components/socrates/DeepResearch.tsx	1099	binding	research
+UI	UI-0157 Close	apps/beta-web/src/components/socrates/DeepResearch.tsx	1109	binding	research
+UI	UI-0158 Set up a new run	apps/beta-web/src/components/socrates/DeepResearch.tsx	1110	binding	research
+UI	UI-0159 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1128	binding	research
+UI	UI-0160 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1137	binding	research
+UI	UI-0161 DeepResearchResults: onToggleAction, onClose, onAddToMemory, onDownload, onDownloadFormatChange, onOpenSaved	apps/beta-web/src/components/socrates/DeepResearch.tsx	1144	binding	research
+UI	UI-0162 View	apps/beta-web/src/components/socrates/DeepResearch.tsx	1226	binding	research
+UI	UI-0163 "Run Deep Research"	apps/beta-web/src/components/socrates/DeepResearch.tsx	1243	binding	research
 UI	UI-0164 Retry	apps/beta-web/src/components/ui/OperationalStateNotice.tsx	41	binding	shell
 UI	UI-0165 {label}	apps/beta-web/src/components/ui/SocratesMarkdown.tsx	145	binding	chat
 UI	UI-0166 {label}	apps/beta-web/src/components/ui/SocratesMarkdown.tsx	146	binding	chat

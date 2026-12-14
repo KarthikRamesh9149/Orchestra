@@ -6,7 +6,7 @@ import type { SearchProvider } from "./provider.js";
 export type { SearchProvider, SearchResult } from "./provider.js";
 
 export function createSearchProvider(env: AppEnv): SearchProvider {
-  if (env.DEEP_RESEARCH_WEB_SEARCH_ENABLED && env.OPENAI_API_KEY) {
+  if (env.DEEP_RESEARCH_WEB_SEARCH_ENABLED && env.OPENAI_API_KEY?.trim()) {
     return new OpenAiSearchProvider(env);
   }
   return new MockSearchProvider();

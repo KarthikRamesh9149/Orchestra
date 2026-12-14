@@ -82,6 +82,25 @@ the exact-head audit and affected package tests. npm advisories do not cover
 the bundled standalone PostgreSQL, OpenSSL or Node binaries: check their
 upstream security notices against the native source pins at candidate review.
 
+## Runtime and signing checks
+
+Run these checks against the exact packager output on the build Mac.
+Supply the approved team and bundle IDs independently. Keep the packager
+version file alongside the single application bundle.
+
+```sh
+package_dir="$(cat .desktop/latest-package.txt)"
+node scripts/desktop/electron-security.mjs "$package_dir"
+node scripts/desktop/release-preflight.mjs "$package_dir/Orchestra Desktop Internal.app" "$TEAM_ID" "$BUNDLE_ID"
+```
+
+A failed runtime check blocks distribution even with valid signing. The
+preflight checks Electron's embedded Node separately from the backend
+executable and requires the signing, Gatekeeper and stapled ticket checks.
+A successful preflight still requires installer qualification and explicit
+publication approval. Internal builds can run the source and smoke checks
+while distribution remains blocked.
+
 ## Ownership and recovery
 
 The current reviewer and recovery owner is **@KarthikRamesh9149**. The

@@ -26,7 +26,9 @@ export function buildReport(suite: EvalSuiteReport["suite"], results: EvalCaseRe
   const latencies = results.map((result) => result.durationMs ?? Number(result.observed.latency_ms ?? 0)).filter((value) => value > 0).sort((a, b) => a - b);
   const estimatedInputTokens = results.map((result) => Number(result.observed.estimated_input_tokens ?? 0)).filter((value) => value > 0);
   const estimatedOutputTokens = results.map((result) => Number(result.observed.estimated_output_tokens ?? 0)).filter((value) => value > 0);
-  const estimatedCosts = results.map((result) => Number(result.observed.estimated_cost_usd ?? 0)).filter((value) => value >= 0);
+  const estimatedCosts = results.map(result => result.observed.estimated_cost_usd)
+    .filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0);
+  const costsComplete = estimatedCosts.length === results.length;
   const schemaRepairs = results.reduce((sum, result) => sum + Number(result.observed.schema_repair_attempts ?? 0), 0);
   return {
     suite,
@@ -46,8 +48,8 @@ export function buildReport(suite: EvalSuiteReport["suite"], results: EvalCaseRe
       p95LatencyMs: percentile(latencies, 0.95),
       averageEstimatedInputTokens: average(estimatedInputTokens),
       averageEstimatedOutputTokens: average(estimatedOutputTokens),
-      totalEstimatedCostUsd: estimatedCosts.reduce((sum, value) => sum + value, 0),
-      averageEstimatedCostUsd: average(estimatedCosts),
+      totalEstimatedCostUsd: costsComplete ? estimatedCosts.reduce((sum, value) => sum + value, 0) : undefined,
+      averageEstimatedCostUsd: costsComplete ? average(estimatedCosts) : undefined,
       degradedCount: results.filter((result) => result.observed.degraded_mode === true || result.observed.classifier_fallback_used === true).length,
       schemaRepairCount: schemaRepairs,
       lowEvidenceCount: results.filter((result) => result.observed.low_evidence === true).length,

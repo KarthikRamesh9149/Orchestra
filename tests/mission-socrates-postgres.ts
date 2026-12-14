@@ -144,7 +144,9 @@ async function checkResearchWorker(db: PrismaClient, engine: Awaited<ReturnType<
         if (boundary === "embedding") await withdrawRole();
         const desktop = guardedTestProvider(boundary === "adapter-synthesis" ? withdraw : withdrawRole,
           () => { calls.push("prohibited dispatch"); });
-        const service = new DeepResearchService(tx, { ...env, DEEP_RESEARCH_WEB_SEARCH_ENABLED: true },
+        const service = new DeepResearchService(tx, {
+          ...env, DEEP_RESEARCH_WEB_SEARCH_ENABLED: true, DEEP_RESEARCH_WEB_QUERY_RESERVE_USD: 0.01
+        },
           boundary === "adapter-synthesis" ? desktop : {
           generateObject: async ({ prompt, schema }) => {
             calls.push("synthesis");
@@ -161,7 +163,7 @@ async function checkResearchWorker(db: PrismaClient, engine: Awaited<ReturnType<
             return Array<number>(1536).fill(0.001);
           }
         }, {
-          kind: "mock", search: async queries => {
+          kind: "openai", search: async queries => {
             calls.push("web");
             assert.ok(queries.length && queries.every(q => !q.includes("Quartz2")));
             if (boundary === "synthesis") await withdraw();
