@@ -319,26 +319,26 @@ UI	UI-0317 button: onClick	apps/beta-web/src/pages/MemoryPage.tsx	646	binding	me
 UI	UI-0318 "Slack unavailable"	apps/beta-web/src/pages/MemoryPage.tsx	656	binding	memory
 UI	UI-0319 {`Open ${thread.subject ?? "untitled thread"} from ${providerLabel(thread.provider)}`}	apps/beta-web/src/pages/MemoryPage.tsx	740	binding	memory
 UI	UI-0320 Open Integrations →	apps/beta-web/src/pages/MemoryPage.tsx	764	binding	memory
-UI	UI-0321 Check access again	apps/beta-web/src/pages/MemoryPage.tsx	1222	binding	memory
-UI	UI-0322 Reload documents	apps/beta-web/src/pages/MemoryPage.tsx	1226	binding	memory
-UI	UI-0323 Retry document status	apps/beta-web/src/pages/MemoryPage.tsx	1230	binding	memory
-UI	UI-0324 Branches	apps/beta-web/src/pages/MemoryPage.tsx	1256	binding	memory
-UI	UI-0325 Source list	apps/beta-web/src/pages/MemoryPage.tsx	1257	binding	memory
-UI	UI-0326 "Choose project"	apps/beta-web/src/pages/MemoryPage.tsx	1261	binding	memory
-UI	UI-0327 OperationalStateNotice: onRetry	apps/beta-web/src/pages/MemoryPage.tsx	1271	binding	memory
-UI	UI-0328 MemoryBranches: onSources	apps/beta-web/src/pages/MemoryPage.tsx	1274	binding	memory
-UI	UI-0329 Add documents	apps/beta-web/src/pages/MemoryPage.tsx	1278	binding	memory
-UI	UI-0330 LiveDocSection: onClose	apps/beta-web/src/pages/MemoryPage.tsx	1281	binding	memory
-UI	UI-0331 Open document	apps/beta-web/src/pages/MemoryPage.tsx	1294	binding	memory
-UI	UI-0332 DropZone: onReadDenied, onUploaded	apps/beta-web/src/pages/MemoryPage.tsx	1314	binding	memory
-UI	UI-0333 "Search sources or ask Socrates"	apps/beta-web/src/pages/MemoryPage.tsx	1324	binding	memory
-UI	UI-0334 button: onClick, onKeyDown	apps/beta-web/src/pages/MemoryPage.tsx	1355	binding	memory
-UI	UI-0335 OperationalStateNotice: onRetry	apps/beta-web/src/pages/MemoryPage.tsx	1401	binding	memory
-UI	UI-0336 DocCard: onRemove, onDownload, onRetry	apps/beta-web/src/pages/MemoryPage.tsx	1411	binding	memory
-UI	UI-0337 Show loaded docs →	apps/beta-web/src/pages/MemoryPage.tsx	1422	binding	memory
-UI	UI-0338 button: onClick	apps/beta-web/src/pages/MemoryPage.tsx	1426	binding	memory
-UI	UI-0339 CommunicationsPanel: onConnect	apps/beta-web/src/pages/MemoryPage.tsx	1438	binding	memory
-UI	UI-0340 Toast: onClose	apps/beta-web/src/pages/MemoryPage.tsx	1454	binding	memory
+UI	UI-0321 Check access again	apps/beta-web/src/pages/MemoryPage.tsx	1223	binding	memory
+UI	UI-0322 Reload documents	apps/beta-web/src/pages/MemoryPage.tsx	1227	binding	memory
+UI	UI-0323 Retry document status	apps/beta-web/src/pages/MemoryPage.tsx	1231	binding	memory
+UI	UI-0324 Branches	apps/beta-web/src/pages/MemoryPage.tsx	1257	binding	memory
+UI	UI-0325 Source list	apps/beta-web/src/pages/MemoryPage.tsx	1258	binding	memory
+UI	UI-0326 "Choose project"	apps/beta-web/src/pages/MemoryPage.tsx	1262	binding	memory
+UI	UI-0327 OperationalStateNotice: onRetry	apps/beta-web/src/pages/MemoryPage.tsx	1272	binding	memory
+UI	UI-0328 MemoryBranches: onSources	apps/beta-web/src/pages/MemoryPage.tsx	1275	binding	memory
+UI	UI-0329 Add documents	apps/beta-web/src/pages/MemoryPage.tsx	1279	binding	memory
+UI	UI-0330 LiveDocSection: onClose	apps/beta-web/src/pages/MemoryPage.tsx	1282	binding	memory
+UI	UI-0331 Open document	apps/beta-web/src/pages/MemoryPage.tsx	1295	binding	memory
+UI	UI-0332 DropZone: onReadDenied, onUploaded	apps/beta-web/src/pages/MemoryPage.tsx	1315	binding	memory
+UI	UI-0333 "Search sources or ask Socrates"	apps/beta-web/src/pages/MemoryPage.tsx	1325	binding	memory
+UI	UI-0334 button: onClick, onKeyDown	apps/beta-web/src/pages/MemoryPage.tsx	1356	binding	memory
+UI	UI-0335 OperationalStateNotice: onRetry	apps/beta-web/src/pages/MemoryPage.tsx	1402	binding	memory
+UI	UI-0336 DocCard: onRemove, onDownload, onRetry	apps/beta-web/src/pages/MemoryPage.tsx	1412	binding	memory
+UI	UI-0337 Show loaded docs →	apps/beta-web/src/pages/MemoryPage.tsx	1423	binding	memory
+UI	UI-0338 button: onClick	apps/beta-web/src/pages/MemoryPage.tsx	1427	binding	memory
+UI	UI-0339 CommunicationsPanel: onConnect	apps/beta-web/src/pages/MemoryPage.tsx	1439	binding	memory
+UI	UI-0340 Toast: onClose	apps/beta-web/src/pages/MemoryPage.tsx	1455	binding	memory
 UI	UI-0341 button: onClick, onKeyDown	apps/beta-web/src/pages/MemoryTimelinePage.tsx	42	binding	timeline
 UI	UI-0342 Navigate: to	apps/beta-web/src/pages/OnboardingPage.tsx	4	binding	shell
 UI	UI-0343 OperationalStateNotice: onRetry	apps/beta-web/src/pages/SettingsPage.tsx	217	binding	settings

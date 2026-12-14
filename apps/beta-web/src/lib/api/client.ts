@@ -417,6 +417,14 @@ export async function refreshAccessToken() {
 async function executeApiEnvelope<T, Meta = unknown>(path: string, init?: RequestInit, retry = true, deadlineAtMs = Date.now() + DEFAULT_REQUEST_TIMEOUT_MS): Promise<ApiEnvelope<T, Meta>> {
   const headers = requestHeaders(init);
   const method = (init?.method ?? "GET").toUpperCase();
+  if (method === "GET" && init?.signal && needsFreshAuthorization(path)) {
+    // Let a route discarded in this commit cancel its reads before transport.
+    // Every surviving reader still gets its own fresh permission check.
+    const epoch = sessionEpoch;
+    await Promise.resolve();
+    if (init.signal.aborted) throw requestFailure(undefined, { signal: init.signal });
+    if (epoch !== sessionEpoch) throw new ApiError({ status: 401, code: "session_changed", message: "Session changed. Please sign in again." });
+  }
   if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
     headers["X-CSRF-Token"] = await ensureCsrfToken();
   }

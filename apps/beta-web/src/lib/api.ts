@@ -933,12 +933,12 @@ export const revokeVsCodeConnector = async (projectId: string) => {
   });
 };
 
-export const getCommunicationReadiness = async (projectId: string): Promise<CommunicationConnectorReadiness[]> => {
-  return apiJson<CommunicationConnectorReadiness[]>(`/v1/projects/${projectId}/connectors/readiness`);
+export const getCommunicationReadiness = async (projectId: string, signal?: AbortSignal): Promise<CommunicationConnectorReadiness[]> => {
+  return apiJson<CommunicationConnectorReadiness[]>(`/v1/projects/${projectId}/connectors/readiness`, { signal });
 };
 
-export const listCommunicationConnectors = async (projectId: string): Promise<CommunicationConnector[]> => {
-  return apiJson<CommunicationConnector[]>(`/v1/projects/${projectId}/connectors`);
+export const listCommunicationConnectors = async (projectId: string, signal?: AbortSignal): Promise<CommunicationConnector[]> => {
+  return apiJson<CommunicationConnector[]>(`/v1/projects/${projectId}/connectors`, { signal });
 };
 
 export const connectSlack = async (projectId: string) => {
@@ -999,12 +999,12 @@ function communicationProjectionKey(thread: CommunicationThreadSummary) {
   ].join(":semantic:");
 }
 
-export const getCommunicationThreads = async (projectId: string, search?: string): Promise<CommunicationThreadSummary[]> => {
+export const getCommunicationThreads = async (projectId: string, search?: string, signal?: AbortSignal): Promise<CommunicationThreadSummary[]> => {
   const params = new URLSearchParams({ limit: "25" });
   if (search?.trim()) params.set("search", search.trim());
   // The endpoint returns `data` as a bare array; tolerate an `{ items }` envelope too.
   const result = await apiJson<CommunicationThreadSummary[] | { items?: CommunicationThreadSummary[] }>(
-    `/v1/projects/${projectId}/threads?${params.toString()}`
+    `/v1/projects/${projectId}/threads?${params.toString()}`, { signal }
   );
   const rows = Array.isArray(result) ? result : result?.items ?? [];
   const seen = new Set<string>();

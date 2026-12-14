@@ -1018,7 +1018,8 @@ function MemoryWorkspace() {
       setCommsLoading(false);
       return;
     }
-    let cancelled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
     setConnectors([]);
     setSlackReadiness(null);
     setThreads([]);
@@ -1027,16 +1028,16 @@ function MemoryWorkspace() {
     loadOperationalState(
       async () => {
         const [connectorRows, threadRows, readiness] = await Promise.all([
-          listCommunicationConnectors(projectId),
-          getCommunicationThreads(projectId),
-          getCommunicationReadiness(projectId),
+          listCommunicationConnectors(projectId, signal),
+          getCommunicationThreads(projectId, undefined, signal),
+          getCommunicationReadiness(projectId, signal),
         ]);
         return { connectors: connectorRows.filter(isEvidenceConnector), threads: threadRows, readiness };
       },
       (result) => result.connectors.length === 0 && result.threads.length === 0
     )
       .then((state) => {
-        if (cancelled) return;
+        if (signal.aborted) return;
         setCommsState(state);
         if (state.state === "ready" || state.state === "empty") {
           setConnectors(state.data.connectors.filter((connector, index, rows) => rows.findIndex((candidate) => candidate.id === connector.id) === index));
@@ -1044,8 +1045,8 @@ function MemoryWorkspace() {
           setSlackReadiness(state.data.readiness.find((item) => item.provider === "slack") ?? null);
         }
       })
-      .finally(() => { if (!cancelled) setCommsLoading(false); });
-    return () => { cancelled = true; };
+      .finally(() => { if (!signal.aborted) setCommsLoading(false); });
+    return () => controller.abort();
   }, [projectId]);
 
   // CMD+K focus
