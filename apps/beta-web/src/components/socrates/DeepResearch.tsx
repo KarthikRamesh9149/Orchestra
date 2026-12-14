@@ -746,8 +746,10 @@ export function DeepResearchModal({
         setPhase("configure");
         return;
       }
-      const setupRequired = error instanceof ApiError && error.status === 409 &&
-        (error.code === "ai_not_configured" || error.code === "research_embeddings_required");
+      const setupRequired = error instanceof ApiError && (
+        (error.status === 409 && (error.code === "ai_not_configured" || error.code === "research_embeddings_required")) ||
+        (error.status === 503 && error.code === "ai_pricing_unconfigured")
+      );
       if (!setupRequired && handleFailure(scope, error)) return;
       if (error instanceof ApiError && (setupRequired || [400, 422, 429].includes(error.status))) {
         setConfigError(error.message);

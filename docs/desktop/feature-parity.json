@@ -3129,11 +3129,11 @@
     {
       "id": "UI-0146",
       "source": "apps/beta-web/src/components/socrates/DeepResearch.tsx",
-      "line": 876,
+      "line": 878,
       "component": "button",
       "label": "button: onClick",
       "existingTestFile": "apps/beta-web/src/components/socrates/DeepResearch.test.tsx",
-      "desktopTestId": "desktop-DeepResearch-876",
+      "desktopTestId": "desktop-DeepResearch-878",
       "bindings": [
         {
           "property": "onClick",
@@ -3144,16 +3144,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:876: exercise button: onClick in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:878: exercise button: onClick in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0147",
       "source": "apps/beta-web/src/components/socrates/DeepResearch.tsx",
-      "line": 911,
+      "line": 913,
       "component": "button",
       "label": "{minimizeOnClose ? \"Minimize Deep Research\" : \"Close Deep Research\"}",
       "existingTestFile": "apps/beta-web/src/components/socrates/DeepResearch.test.tsx",
-      "desktopTestId": "desktop-DeepResearch-911",
+      "desktopTestId": "desktop-DeepResearch-913",
       "bindings": [
         {
           "property": "onClick",
@@ -3164,16 +3164,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:911: exercise {minimizeOnClose ? \"Minimize Deep Research\" : \"Close Deep Research\"} in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:913: exercise {minimizeOnClose ? \"Minimize Deep Research\" : \"Close Deep Research\"} in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0148",
       "source": "apps/beta-web/src/components/socrates/DeepResearch.tsx",
-      "line": 929,
+      "line": 931,
       "component": "button",
       "label": "Reopen last run",
       "existingTestFile": "apps/beta-web/src/components/socrates/DeepResearch.test.tsx",
-      "desktopTestId": "desktop-DeepResearch-929",
+      "desktopTestId": "desktop-DeepResearch-931",
       "bindings": [
         {
           "property": "onClick",
@@ -3184,16 +3184,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:929: exercise Reopen last run in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:931: exercise Reopen last run in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0149",
       "source": "apps/beta-web/src/components/socrates/DeepResearch.tsx",
-      "line": 938,
+      "line": 940,
       "component": "input",
       "label": "\"e.g. auth flow reliability, onboarding drop-off, API latency issues\"",
       "existingTestFile": "apps/beta-web/src/components/socrates/DeepResearch.test.tsx",
-      "desktopTestId": "desktop-DeepResearch-938",
+      "desktopTestId": "desktop-DeepResearch-940",
       "bindings": [
         {
           "property": "onChange",
@@ -3204,16 +3204,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:938: exercise \"e.g. auth flow reliability, onboarding drop-off, API latency issues\" in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:940: exercise \"e.g. auth flow reliability, onboarding drop-off, API latency issues\" in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0150",
       "source": "apps/beta-web/src/components/socrates/DeepResearch.tsx",
-      "line": 951,
+      "line": 953,
       "component": "button",
       "label": "button: onClick",
       "existingTestFile": "apps/beta-web/src/components/socrates/DeepResearch.test.tsx",
-      "desktopTestId": "desktop-DeepResearch-951",
+      "desktopTestId": "desktop-DeepResearch-953",
       "bindings": [
         {
           "property": "onClick",
@@ -3224,16 +3224,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:951: exercise button: onClick in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:953: exercise button: onClick in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0151",
       "source": "apps/beta-web/src/components/socrates/DeepResearch.tsx",
-      "line": 981,
+      "line": 983,
       "component": "button",
       "label": "button: onClick",
       "existingTestFile": "apps/beta-web/src/components/socrates/DeepResearch.test.tsx",
-      "desktopTestId": "desktop-DeepResearch-981",
+      "desktopTestId": "desktop-DeepResearch-983",
       "bindings": [
         {
           "property": "onClick",
@@ -3244,16 +3244,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:981: exercise button: onClick in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:983: exercise button: onClick in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0152",
       "source": "apps/beta-web/src/components/socrates/DeepResearch.tsx",
-      "line": 1002,
+      "line": 1004,
       "component": "button",
       "label": "button: onClick",
       "existingTestFile": "apps/beta-web/src/components/socrates/DeepResearch.test.tsx",
-      "desktopTestId": "desktop-DeepResearch-1002",
+      "desktopTestId": "desktop-DeepResearch-1004",
       "bindings": [
         {
           "property": "onClick",
@@ -3264,16 +3264,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1002: exercise button: onClick in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1004: exercise button: onClick in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0153",
       "source": "apps/beta-web/src/components/socrates/DeepResearch.tsx",
-      "line": 1025,
+      "line": 1027,
       "component": "button",
       "label": "button: onClick",
       "existingTestFile": "apps/beta-web/src/components/socrates/DeepResearch.test.tsx",
-      "desktopTestId": "desktop-DeepResearch-1025",
+      "desktopTestId": "desktop-DeepResearch-1027",
       "bindings": [
         {
           "property": "onClick",
@@ -3284,16 +3284,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1025: exercise button: onClick in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1027: exercise button: onClick in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0154",
       "source": "apps/beta-web/src/components/socrates/DeepResearch.tsx",
-      "line": 1044,
+      "line": 1046,
       "component": "button",
       "label": "button: onClick",
       "existingTestFile": "apps/beta-web/src/components/socrates/DeepResearch.test.tsx",
-      "desktopTestId": "desktop-DeepResearch-1044",
+      "desktopTestId": "desktop-DeepResearch-1046",
       "bindings": [
         {
           "property": "onClick",
@@ -3304,16 +3304,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1044: exercise button: onClick in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1046: exercise button: onClick in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0155",
       "source": "apps/beta-web/src/components/socrates/DeepResearch.tsx",
-      "line": 1053,
+      "line": 1055,
       "component": "button",
       "label": "button: onClick",
       "existingTestFile": "apps/beta-web/src/components/socrates/DeepResearch.test.tsx",
-      "desktopTestId": "desktop-DeepResearch-1053",
+      "desktopTestId": "desktop-DeepResearch-1055",
       "bindings": [
         {
           "property": "onClick",
@@ -3324,16 +3324,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1053: exercise button: onClick in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1055: exercise button: onClick in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0156",
       "source": "apps/beta-web/src/components/socrates/DeepResearch.tsx",
-      "line": 1097,
+      "line": 1099,
       "component": "button",
       "label": "Minimize",
       "existingTestFile": "apps/beta-web/src/components/socrates/DeepResearch.test.tsx",
-      "desktopTestId": "desktop-DeepResearch-1097",
+      "desktopTestId": "desktop-DeepResearch-1099",
       "bindings": [
         {
           "property": "onClick",
@@ -3344,16 +3344,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1097: exercise Minimize in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1099: exercise Minimize in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0157",
       "source": "apps/beta-web/src/components/socrates/DeepResearch.tsx",
-      "line": 1107,
+      "line": 1109,
       "component": "button",
       "label": "Close",
       "existingTestFile": "apps/beta-web/src/components/socrates/DeepResearch.test.tsx",
-      "desktopTestId": "desktop-DeepResearch-1107",
+      "desktopTestId": "desktop-DeepResearch-1109",
       "bindings": [
         {
           "property": "onClick",
@@ -3364,16 +3364,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1107: exercise Close in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1109: exercise Close in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0158",
       "source": "apps/beta-web/src/components/socrates/DeepResearch.tsx",
-      "line": 1108,
+      "line": 1110,
       "component": "button",
       "label": "Set up a new run",
       "existingTestFile": "apps/beta-web/src/components/socrates/DeepResearch.test.tsx",
-      "desktopTestId": "desktop-DeepResearch-1108",
+      "desktopTestId": "desktop-DeepResearch-1110",
       "bindings": [
         {
           "property": "onClick",
@@ -3384,16 +3384,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1108: exercise Set up a new run in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1110: exercise Set up a new run in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0159",
       "source": "apps/beta-web/src/components/socrates/DeepResearch.tsx",
-      "line": 1126,
+      "line": 1128,
       "component": "button",
       "label": "button: onClick",
       "existingTestFile": "apps/beta-web/src/components/socrates/DeepResearch.test.tsx",
-      "desktopTestId": "desktop-DeepResearch-1126",
+      "desktopTestId": "desktop-DeepResearch-1128",
       "bindings": [
         {
           "property": "onClick",
@@ -3404,16 +3404,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1126: exercise button: onClick in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1128: exercise button: onClick in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0160",
       "source": "apps/beta-web/src/components/socrates/DeepResearch.tsx",
-      "line": 1135,
+      "line": 1137,
       "component": "button",
       "label": "button: onClick",
       "existingTestFile": "apps/beta-web/src/components/socrates/DeepResearch.test.tsx",
-      "desktopTestId": "desktop-DeepResearch-1135",
+      "desktopTestId": "desktop-DeepResearch-1137",
       "bindings": [
         {
           "property": "onClick",
@@ -3424,16 +3424,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1135: exercise button: onClick in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1137: exercise button: onClick in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0161",
       "source": "apps/beta-web/src/components/socrates/DeepResearch.tsx",
-      "line": 1142,
+      "line": 1144,
       "component": "DeepResearchResults",
       "label": "DeepResearchResults: onToggleAction, onClose, onAddToMemory, onDownload, onDownloadFormatChange, onOpenSaved",
       "existingTestFile": "apps/beta-web/src/components/socrates/DeepResearch.test.tsx",
-      "desktopTestId": "desktop-DeepResearch-1142",
+      "desktopTestId": "desktop-DeepResearch-1144",
       "bindings": [
         {
           "property": "onToggleAction",
@@ -3464,16 +3464,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1142: exercise DeepResearchResults: onToggleAction, onClose, onAddToMemory, onDownload, onDownloadFormatChange, onOpenSaved in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1144: exercise DeepResearchResults: onToggleAction, onClose, onAddToMemory, onDownload, onDownloadFormatChange, onOpenSaved in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0162",
       "source": "apps/beta-web/src/components/socrates/DeepResearch.tsx",
-      "line": 1224,
+      "line": 1226,
       "component": "button",
       "label": "View",
       "existingTestFile": "apps/beta-web/src/components/socrates/DeepResearch.test.tsx",
-      "desktopTestId": "desktop-DeepResearch-1224",
+      "desktopTestId": "desktop-DeepResearch-1226",
       "bindings": [
         {
           "property": "onClick",
@@ -3484,16 +3484,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1224: exercise View in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1226: exercise View in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0163",
       "source": "apps/beta-web/src/components/socrates/DeepResearch.tsx",
-      "line": 1241,
+      "line": 1243,
       "component": "button",
       "label": "\"Run Deep Research\"",
       "existingTestFile": "apps/beta-web/src/components/socrates/DeepResearch.test.tsx",
-      "desktopTestId": "desktop-DeepResearch-1241",
+      "desktopTestId": "desktop-DeepResearch-1243",
       "bindings": [
         {
           "property": "onClick",
@@ -3512,7 +3512,7 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1241: exercise \"Run Deep Research\" in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/components/socrates/DeepResearch.tsx:1243: exercise \"Run Deep Research\" in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0164",

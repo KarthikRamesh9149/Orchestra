@@ -828,9 +828,11 @@ describe("[FIX-22] Deep Research truthful UI", () => {
     expect(mocks.startDeepResearch).not.toHaveBeenCalled();
   });
 
-  it("warns that a lost start receipt may already have used a run and never automatically resubmits", async () => {
+  it.each([
+    [0, "timeout"], [503, "service_unavailable"]
+  ] as const)("warns about a lost start receipt (%s) and never automatically resubmits", async (status, code) => {
     const user = userEvent.setup();
-    mocks.startDeepResearch.mockRejectedValueOnce(new ApiError({status:0,code:"timeout",message:"Please try again."}));
+    mocks.startDeepResearch.mockRejectedValueOnce(new ApiError({status,code,message:"Please try again."}));
     renderModal();
     await user.type(screen.getByRole("textbox"), "Review the pilot");
     await user.click(screen.getByRole("button", {name:"Run Research"}));
@@ -842,9 +844,11 @@ describe("[FIX-22] Deep Research truthful UI", () => {
     expect(mocks.getDeepResearchRun).not.toHaveBeenCalled();
   });
 
-  it.each(["ai_not_configured","research_embeddings_required"])("shows the server's %s preflight refusal without suggesting a report exists", async code => {
+  it.each([
+    ["ai_not_configured", 409], ["research_embeddings_required", 409], ["ai_pricing_unconfigured", 503]
+  ] as const)("shows the server's %s preflight refusal without suggesting a report exists", async (code, status) => {
     const user = userEvent.setup();
-    mocks.startDeepResearch.mockRejectedValueOnce(new ApiError({status:409,code,message:"Check AI settings. No run was created."}));
+    mocks.startDeepResearch.mockRejectedValueOnce(new ApiError({status,code,message:"Check AI settings. No run was created."}));
     renderModal();
     await user.type(screen.getByRole("textbox"), "Review the pilot");
     await user.click(screen.getByRole("button", {name:"Run Research"}));
