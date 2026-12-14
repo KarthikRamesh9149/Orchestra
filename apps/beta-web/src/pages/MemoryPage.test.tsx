@@ -93,8 +93,11 @@ describe("[FIX-20] Memory document persistence", () => {
     mocks.listCommunicationConnectors.mockReturnValueOnce(pending);
     mocks.getCommunicationReadiness.mockReturnValueOnce(pending);
     const view = renderSection("/memory?view=sources");
-    const signals = [mocks.getCommunicationThreads, mocks.listCommunicationConnectors, mocks.getCommunicationReadiness]
-      .map(read => read.mock.calls.at(-1)?.at(-1));
+    const signals = [
+      mocks.getCommunicationThreads.mock.calls[0]?.[2],
+      mocks.listCommunicationConnectors.mock.calls[0]?.[1],
+      mocks.getCommunicationReadiness.mock.calls[0]?.[1],
+    ];
     view.unmount();
     for (const signal of signals) expect(signal).toMatchObject({ aborted: true });
   });
