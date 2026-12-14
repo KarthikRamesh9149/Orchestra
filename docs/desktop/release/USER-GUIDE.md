@@ -40,6 +40,18 @@ when saved. Pending imports and successful tests expire after 15 minutes. Saved
 keys are never reused for a different provider or API endpoint. **Remove AI
 access** removes the saved configuration, not the provider account or its key.
 
+The desktop allowance limits requests. It cannot guarantee a dollar amount.
+A failed or interrupted request may still incur provider charges. When pricing
+is unavailable, the estimated cost is unknown. Check your provider account
+for actual charges.
+
+Deep Research checks which sources are available before creating a run.
+A desktop AI key alone does not enable public web search. When search is
+unavailable, choose internal sources. Where public search is enabled,
+you must explicitly allow the focus-derived search queries to leave the
+workspace. A report from an older version may contain web links without
+a verified search outcome.
+
 Provider support is protocol-specific, not a promise that every API key works.
 Compatible generation requires Chat Completions, SSE streaming and strict
 JSON-schema output; compatible embeddings must return exactly 1536 dimensions.

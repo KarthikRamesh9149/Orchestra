@@ -75,7 +75,7 @@ test.beforeEach(async ({ page }) => {
     if (pathname === "/v1/me/sessions") return fulfillData(route, []);
     if (pathname === "/v1/me/appearance-preference") return fulfillData(route, { theme: "light", updatedAt: "2026-08-20T00:00:00.000Z" });
     if (pathname === "/v1/me/linked-accounts") return fulfillData(route, []);
-    if (pathname.endsWith("/deep-research/usage")) return fulfillData(route, { used: 0, limit: 5, resetLabel: "tomorrow" });
+    if (pathname.endsWith("/deep-research/usage")) return fulfillData(route, { used: 0, limit: 5, resetLabel: "tomorrow", webSearch: { available: true, reason: null } });
     return route.fulfill({ status: 404, json: { error: { code: "unmocked_e2e_route", message: pathname } } });
   });
   const user = {
@@ -196,6 +196,7 @@ test("major beta surfaces remain usable and visually stable without horizontal o
   await page.getByRole("button", { name: /Deep Research/i }).click();
   const dialog = page.locator("section").filter({ hasText: "Configure your Deep Research" });
   await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("button", { name: /Internal \+ public web/ })).toBeEnabled();
   await expect(dialog).toHaveJSProperty("scrollWidth", await dialog.evaluate((element) => element.clientWidth));
   await expect(page).toHaveScreenshot("deep-research-responsive.png", { fullPage: true });
 });

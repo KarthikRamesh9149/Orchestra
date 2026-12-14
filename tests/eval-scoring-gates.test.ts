@@ -177,6 +177,16 @@ describe("Part 4 eval scoring and gates", () => {
     expect(report.gate?.reasons.join(" ")).toContain("duplicate materiality");
   });
 
+  it("withholds aggregate costs if any case has unknown pricing", () => {
+    const result = { id: "cost", category: "test", title: "cost", passed: true, checks: {}, reasons: [],
+      observed: { estimated_cost_usd: 0.01 } };
+    const unknown = { ...result, id: "unknown", observed: { estimated_cost_usd: null } };
+    expect(buildReport("socrates", [result]).summary.totalEstimatedCostUsd).toBe(0.01);
+    const totals = buildReport("socrates", [result, unknown]).summary;
+    expect(totals.totalEstimatedCostUsd).toBeUndefined();
+    expect(totals.averageEstimatedCostUsd).toBeUndefined();
+  });
+
   it("fails Socrates source precedence violations", () => {
     const testCase: SocratesEvalCase = {
       id: "precedence",

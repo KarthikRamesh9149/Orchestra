@@ -6,7 +6,7 @@ test.describe("public search", () => {
   test("the privacy explanation remains readable without hover or turning on search", async ({ page }) => {
     const width = page.viewportSize()!.width;
     await projectFixture(page, width === 768 ? "dark" : "light", true);
-    await page.route("**/deep-research/usage", route => route.fulfill({ json: { data: { used: 0, limit: 5, resetLabel: "Sunday" } } }));
+    await page.route("**/deep-research/usage", route => route.fulfill({ json: { data: { used: 0, limit: 5, resetLabel: "Sunday", webSearch: { available: true, reason: null } } } }));
     await page.goto("/chat");
     await page.getByRole("button", { name: /Deep Research/i }).click();
     const dialog = page.getByRole("dialog", { name: "Configure your Deep Research" });
@@ -14,6 +14,7 @@ test.describe("public search", () => {
     const toggle = dialog.getByRole("button", { name: /Use public web search/ });
     if (width === 390) await page.setViewportSize({ width: 320, height: 256 });
     await expect(toggle).toBeDisabled();
+    await expect(dialog.getByRole("button", { name: /Internal \+ public web/ })).toBeEnabled();
     await explanation.scrollIntoViewIfNeeded();
     await expect(explanation).toBeInViewport({ ratio: .95 });
     await expect(toggle).toHaveAccessibleDescription(/research focus.*Internal evidence text is never sent to web search/);
@@ -35,6 +36,44 @@ test.describe("public search", () => {
       [...el.querySelectorAll("div, p")].every(node => node.scrollWidth <= node.clientWidth + 1))).toBe(true);
     expect(await page.pageErrors()).toEqual([]);
   });
+
+  test("disabled public search explains the restriction and keeps internal research keyboard accessible", async ({ page }) => {
+    const width = page.viewportSize()!.width;
+    await projectFixture(page, width === 768 ? "dark" : "light", true);
+    await page.route("**/deep-research/usage", route => route.fulfill({ json: { data: {
+      used: 0, limit: 5, resetLabel: "Sunday", webSearch: { available: false, reason: "disabled" },
+    } } }));
+    const starts: unknown[] = [];
+    await page.route("**/deep-research", route => {
+      starts.push(route.request().postDataJSON());
+      return route.fulfill({ status: 409, json: { data: null, error: {
+        code: "ai_not_configured", message: "Configure desktop AI before starting research.",
+      } } });
+    });
+    await page.goto("/chat");
+    await page.getByRole("button", { name: /Deep Research/i }).press("Enter");
+    const dialog = page.getByRole("dialog", { name: "Configure your Deep Research" });
+    const reason = dialog.getByText("Public web search is turned off.");
+    if (width === 390) await page.setViewportSize({ width: 320, height: 256 });
+    await reason.scrollIntoViewIfNeeded();
+    await expect(reason).toBeInViewport({ ratio: .95 });
+    for (const name of [/Internal \+ public web/, /Use public web search/]) {
+      const control = dialog.getByRole("button", { name });
+      await expect(control).toBeDisabled();
+      await expect(control).toHaveAccessibleDescription(/Public web search is turned off/);
+    }
+    await reason.tap();
+    await dialog.getByRole("button", { name: /Internal only/ }).press("Enter");
+    await page.keyboard.press("Tab");
+    await expect(dialog.getByRole("button", { name: "Executive Summary" })).toBeFocused();
+    await dialog.getByRole("textbox", { name: "Research focus" }).fill("Check pilot records");
+    await dialog.getByRole("button", { name: "Run Research" }).press("Enter");
+    await expect(dialog.getByRole("alert")).toHaveText("Configure desktop AI before starting research.");
+    expect(starts).toEqual([expect.objectContaining({ sources: ["docs"], privacyMode: "internal_only", webSearchEnabled: false })]);
+    expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth &&
+      [...el.querySelectorAll("div, p")].every(node => node.scrollWidth <= node.clientWidth + 1))).toBe(true);
+    expect(await page.pageErrors()).toEqual([]);
+  });
 });
 
 test("a short research report keeps the summary and citation jumps reachable and withdraws on denial", async ({page},info)=>{
@@ -46,6 +85,7 @@ test("a short research report keeps the summary and citation jumps reachable and
   await page.route("**/deep-research/usage",route=>route.fulfill({json:{data:{used:1,limit:5,resetLabel:"Sunday"}}}));
   await page.route("**/deep-research/"+runId,route=>route.fulfill({json:{data:{
     id:runId,projectId:"cedar",status:"completed",progress:{percent:100,stage:"completed"},
+    webSearchRequested:true,webSearchUsed:true,webSearchStatus:"used",
     results:{executiveSummary:"The pilot requires one final review [E1].",
       findings:[{title:"Confirm the supplier date",category:"Schedule",severity:"HIGH",description:"Ask the logistics lead to confirm Friday.",sources:"E1 · E2"},
         {title:"Check handoff",category:"Schedule",severity:"MEDIUM",description:"Check the pilot handoff.",sources:"E1"}],

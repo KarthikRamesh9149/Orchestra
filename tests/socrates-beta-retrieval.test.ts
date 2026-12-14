@@ -262,7 +262,11 @@ describe("Socrates beta document retrieval", () => {
       title: "External Beta PRD",
       heading: "Delivery Plan"
     });
-    const { service, generationProvider } = serviceForBetaAnswer([evidence]);
+    const { service, generationProvider } = serviceForBetaAnswer([evidence], {
+      RUNTIME_PROFILE: "managed", OPENAI_API_KEY: "fixture", SOCRATES_RERANK_PROVIDER: "deterministic",
+      SOCRATES_MODEL_FAST_INPUT_COST_PER_1M: 1, SOCRATES_MODEL_FAST_OUTPUT_COST_PER_1M: 1,
+      SOCRATES_EMBEDDING_COST_PER_1M: 1, SOCRATES_RERANK_COST_PER_1K: 0
+    });
 
     await service.finishBetaDocumentMemoryAnswer({
       projectId: "project-1",

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   deepResearchLlmSchema,
   deepResearchResultsSchema,
@@ -137,24 +137,51 @@ describe("startDeepResearch request schema", () => {
 });
 
 describe("search provider", () => {
-  it("MockSearchProvider is deterministic and respects maxResults", async () => {
-    const provider = new MockSearchProvider();
-    const a = await provider.search(["auth best practices", "onboarding drop-off", "extra"], 2);
-    const b = await provider.search(["auth best practices", "onboarding drop-off", "extra"], 2);
-    expect(a).toHaveLength(2);
-    expect(a).toEqual(b); // deterministic
-    expect(a[0].url).toContain("example.com");
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each(["completed", "outage", "revoked"])("bounds real SDK requests and rechecks permission at transport on %s", async state => {
+    const transport = vi.fn(async (_url: unknown, _init: RequestInit) => {
+      if (state === "outage") return new Response("{}", { status: 503, headers: { "retry-after-ms": "1" } });
+      return Response.json({ id: "resp_synthetic", object: "response", status: "completed", error: null, incomplete_details: null,
+        output: [
+          { type: "web_search_call", status: "completed", action: { type: "search", query: "public context" } },
+          { type: "message", status: "completed", role: "assistant",
+            content: [{ type: "output_text", text: "No sources matched.", annotations: [] }] }
+        ] });
+    });
+    vi.stubGlobal("fetch", transport);
+    const provider = createSearchProvider({
+      OPENAI_API_KEY: "synthetic-test", SOCRATES_MODEL: "test-model", DEEP_RESEARCH_WEB_SEARCH_ENABLED: true
+    } as AppEnv);
+    const check = vi.fn().mockResolvedValueOnce(undefined);
+    if (state === "revoked") check.mockRejectedValueOnce(new Error("private withdrawal detail"));
+    const onAttempt = vi.fn();
+    const attempt = provider.search(["public context"], 3, check, onAttempt);
+    if (state === "revoked") {
+      await expect(attempt).rejects.toMatchObject({ code: "source_access_changed" });
+      expect(transport).not.toHaveBeenCalled();
+      return;
+    }
+    if (state === "completed") await expect(attempt).resolves.toEqual([]);
+    else await expect(attempt).rejects.toMatchObject({ code: "deep_research_web_failed" });
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(onAttempt).toHaveBeenCalledOnce();
+    expect(transport).toHaveBeenCalledOnce();
+    expect(JSON.parse(String(transport.mock.calls[0][1].body))).toMatchObject({
+      model: "test-model", input: expect.stringContaining("public context"), store: false, max_tool_calls: 1,
+      tool_choice: "required", max_output_tokens: 2_000, tools: [{ type: "web_search_preview" }]
+    });
   });
 
-  it("MockSearchProvider skips blank queries", async () => {
+  it("never fabricates evidence when the provider is unavailable", async () => {
     const provider = new MockSearchProvider();
-    const results = await provider.search(["   ", "real query"], 5);
-    expect(results).toHaveLength(1);
+    await expect(provider.search(["market research"], 2)).rejects.toMatchObject({ code: "deep_research_web_unavailable" });
   });
 
   it("createSearchProvider falls back to mock without a key / when web disabled", () => {
     const base = { DEEP_RESEARCH_WEB_SEARCH_ENABLED: true, OPENAI_API_KEY: undefined } as unknown as AppEnv;
     expect(createSearchProvider(base).kind).toBe("mock");
+    expect(createSearchProvider({ ...base, OPENAI_API_KEY: "  " }).kind).toBe("mock");
     const disabled = { DEEP_RESEARCH_WEB_SEARCH_ENABLED: false, OPENAI_API_KEY: "sk-test" } as unknown as AppEnv;
     expect(createSearchProvider(disabled).kind).toBe("mock");
   });

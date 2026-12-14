@@ -37,7 +37,8 @@ export async function verifyResearchGuard(db: PrismaClient, options: { databaseU
     const queue = new PostgresJobDispatcher(prisma);
     const dispatches: Promise<void>[] = [];
     services.deepResearchService = new DeepResearchService(prisma, {
-      ...env, DESKTOP_AI_PROVIDER: "openai-compatible", DEEP_RESEARCH_MONTHLY_LIMIT: 1
+      ...env, DESKTOP_AI_PROVIDER: "openai-compatible", DEEP_RESEARCH_MONTHLY_LIMIT: 1,
+      DEEP_RESEARCH_WEB_SEARCH_ENABLED: false
     }, { generateObject: forbidden }, { embedText: forbidden }, { kind: "mock", search: forbidden },
     services.projectService, services.auditService, new InMemoryAiLimiter(), {
       enqueue(name, payload, key) {
@@ -226,9 +227,19 @@ export async function verifyResearchGuard(db: PrismaClient, options: { databaseU
         send(owner.jwt, base(quotaId) + "/usage")
       ]);
       assert.equal(usage.statusCode, 200);
+      assert.deepEqual(usage.json().data.webSearch, { available: false, reason: "disabled" });
       return { runs, receipts, jobs: queueState.jobs, dispatches: dispatches.length, usage: usage.json().data.used, providerCalls };
     };
     const empty = { runs: 0, receipts: 0, jobs: 0, dispatches: 0, usage: 0, providerCalls: 0 };
+    for (const sources of [["web"], ["docs", "web"]]) {
+      const unavailable = await send(owner.jwt, base(quotaId), {
+        researchFocus: "Synthetic admission", sources, privacyMode: "internal_plus_web", webSearchEnabled: true
+      });
+      assert.equal(unavailable.statusCode, 409);
+      assert.equal(unavailable.json().error.code, "deep_research_web_unavailable");
+      assert.deepEqual(await admission(), empty);
+    }
+    console.log("PASS disabled web-only and mixed requests left no run, slot, receipt, dispatch, job or provider call");
     for (const phase of ["quota", "audit"] as const) {
       const session = await reader.login();
       denied(await blocked(phase, () => start(session.jwt), session.logout), "logout during " + phase);
@@ -341,7 +352,9 @@ export async function verifyResearchGuard(db: PrismaClient, options: { databaseU
           stopped = await cancel(viewer.jwt, id, run.id);
         };
         const execute = async (client: PrismaClient) => {
-          const service = new DeepResearchService(client, { ...env, DEEP_RESEARCH_WEB_SEARCH_ENABLED: true }, {
+          const service = new DeepResearchService(client, {
+            ...env, DEEP_RESEARCH_WEB_SEARCH_ENABLED: true, DEEP_RESEARCH_WEB_QUERY_RESERVE_USD: 0.01
+          }, {
             generateObject: async ({ schema }) => {
               calls.push("synthesis");
               if (phase === "synthesis") await stop();
@@ -356,7 +369,7 @@ export async function verifyResearchGuard(db: PrismaClient, options: { databaseU
             calls.push("embedding");
             if (phase === "embedding") await stop();
             return Array<number>(1536).fill(0.001);
-          } }, { kind: "mock", search: async (_queries, _limit, beforeQuery) => {
+          } }, { kind: "openai", search: async (_queries, _limit, beforeQuery) => {
             await beforeQuery?.();
             calls.push("web");
             if (phase === "web") { await stop(); await beforeQuery?.(); calls.push("prohibited retry"); }

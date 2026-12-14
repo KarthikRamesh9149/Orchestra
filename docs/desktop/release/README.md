@@ -20,6 +20,15 @@ publication remain pending. The internal signing exception does
 not waive public-release signing/notarization. Provider testing registrations
 are not proof of public customer enrollment.
 
+## Installer distribution is blocked
+
+The reviewed Electron 44.12.2 build embeds Node 24.23.0. The desktop
+security baseline requires a stable Node 24 release at or above 24.24.0.
+The backend runs a separate Node binary. Updating it leaves the Electron
+runtime unchanged. Keep distribution blocked until a reviewed Electron
+upgrade passes [package verification](VERIFICATION.md#runtime-and-signing-checks)
+and the remaining release gates.
+
 ## Release packet still required
 
 - Exact source commit and tag; reviewed source/history and bundled notices.

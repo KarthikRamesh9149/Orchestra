@@ -9,7 +9,7 @@ import type { EvidenceCard } from "../../lib/retrieval/evidence-pack.js";
 import type { PageContext } from "./schemas.js";
 import type { QueryIntent } from "../../lib/retrieval/intent.js";
 
-export const SOCRATES_PROMPT_VERSION = "socrates-chr-rag-v2";
+export const SOCRATES_PROMPT_VERSION = "socrates-chr-rag-v3";
 
 export const SOCRATES_SYSTEM_PROMPT = `You are Socrates, the AI copilot of Orchestra.
 You answer questions about a software product in progress.
@@ -60,9 +60,25 @@ Output schema (required, no extra keys, no markdown):
   ],
   "confidence": "high",
   "limitations": []
-}`;
+}
 
-export const SOCRATES_STATIC_SYSTEM_PROMPT = SOCRATES_SYSTEM_PROMPT;
+## Static answer schema
+Return exactly one JSON object with answer_md, citations, open_targets, suggested_prompts, suggested_actions, confidence, and limitations.
+
+## Static citation rules
+Citations must use citationRef values from the final evidence cards only. Do not cite removed evidence.
+
+## Static open-target rules
+Every open target must be backed by a citation in the final evidence cards.
+
+## Static few-shot examples
+If evidence is weak, answer with uncertainty and cite the limited evidence. If current truth differs from source history, explain both.
+
+## Static safety/client rules
+Client-safe mode must not expose internal messages, proposals, decisions, connector metadata, provider refs, or raw internal IDs.
+
+## Prompt version
+${SOCRATES_PROMPT_VERSION}`;
 
 export interface PromptContext {
   projectId: string;
@@ -95,26 +111,7 @@ function sanitizeUserText(text: string): string {
     .replace(/^#{1,6}\s/gm, (match) => match.replace(/#/g, "＃"));
 }
 
-export function buildStaticPromptPrefix(): string {
-  const parts: string[] = [];
-  parts.push(`## Static system instructions`);
-  parts.push(SOCRATES_SYSTEM_PROMPT);
-  parts.push(`\n## Static answer schema`);
-  parts.push(`Return exactly one JSON object with answer_md, citations, open_targets, suggested_prompts, suggested_actions, confidence, and limitations.`);
-  parts.push(`\n## Static citation rules`);
-  parts.push(`Citations must use citationRef values from the final evidence cards only. Do not cite removed evidence.`);
-  parts.push(`\n## Static open-target rules`);
-  parts.push(`Every open target must be backed by a citation in the final evidence cards.`);
-  parts.push(`\n## Static few-shot examples`);
-  parts.push(`If evidence is weak, answer with uncertainty and cite the limited evidence. If current truth differs from source history, explain both.`);
-  parts.push(`\n## Static safety/client rules`);
-  parts.push(`Client-safe mode must not expose internal messages, proposals, decisions, connector metadata, provider refs, or raw internal IDs.`);
-  parts.push(`\n## Prompt version`);
-  parts.push(SOCRATES_PROMPT_VERSION);
-  return parts.join("\n");
-}
-
-export function buildVariablePromptSuffix(userQuery: string, ctx: PromptContext): string {
+export function buildUserPrompt(userQuery: string, ctx: PromptContext): string {
   const safeQuery = sanitizeUserText(userQuery);
   const parts: string[] = [];
   parts.push(`## Session context`);
@@ -122,11 +119,11 @@ export function buildVariablePromptSuffix(userQuery: string, ctx: PromptContext)
   parts.push(`- Page: ${ctx.pageContext}`);
   parts.push(`- Query intent (pre-classified): ${ctx.intent}`);
   if (ctx.selectedRefType) {
-    parts.push(`- Selected object: ${ctx.selectedRefType} / ${ctx.selectedRefId ?? "unknown"}`);
+    parts.push(`- Selected object: ${ctx.selectedRefType} / ${sanitizeUserText(ctx.selectedRefId ?? "unknown")}`);
   }
   if (ctx.viewerState?.anchorId) {
     parts.push(
-      `- Doc viewer anchor: ${ctx.viewerState.anchorId} (page ${ctx.viewerState.pageNumber ?? "?"})`
+      `- Doc viewer anchor: ${sanitizeUserText(ctx.viewerState.anchorId)} (page ${ctx.viewerState.pageNumber ?? "?"})`
     );
   }
   if (ctx.isClientContext) {
@@ -159,10 +156,10 @@ export function buildVariablePromptSuffix(userQuery: string, ctx: PromptContext)
         `\n### Evidence [${index + 1}]\n` +
           `- refId: ${candidate.citationRef?.id ?? candidate.id}\n` +
           `- type: ${candidate.sourceType}\n` +
-          `- label: ${candidate.label}\n` +
+          `- label: ${sanitizeUserText(candidate.label)}\n` +
           (candidate.pageNumber ? `- page: ${candidate.pageNumber}\n` : "") +
-          (candidate.anchorId ? `- anchorId: ${candidate.anchorId}\n` : "") +
-          `- content: ${contextText}`
+          (candidate.anchorId ? `- anchorId: ${sanitizeUserText(candidate.anchorId)}\n` : "") +
+          `- content: ${sanitizeUserText(contextText)}`
       );
     }
   } else {
@@ -185,12 +182,9 @@ export function buildVariablePromptSuffix(userQuery: string, ctx: PromptContext)
   return parts.join("\n");
 }
 
-export function buildSocratesPrompt(userQuery: string, ctx: PromptContext): string {
-  return `${buildStaticPromptPrefix()}\n\n${buildVariablePromptSuffix(userQuery, ctx)}`;
-}
-
-export function buildUserPrompt(userQuery: string, ctx: PromptContext): string {
-  return buildSocratesPrompt(userQuery, ctx);
+/** Keep policy in the trusted role and all request-specific text in the user role. */
+export function buildSocratesRequest(userQuery: string, ctx: PromptContext) {
+  return { systemPrompt: SOCRATES_SYSTEM_PROMPT, prompt: buildUserPrompt(userQuery, ctx) };
 }
 
 // ---------------------------------------------------------------------------

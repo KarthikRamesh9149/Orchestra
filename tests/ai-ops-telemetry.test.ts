@@ -40,6 +40,8 @@ describe("AI ops telemetry", () => {
       selectedEvidencePreserved: true
     });
 
+    const unknown = buildSocratesAiTelemetry({ ...telemetry, cost: { inputCostUsd: null, totalCostUsd: null } });
+    expect(unknown.cost).toMatchObject({ inputCostUsd: null, totalCostUsd: null });
     expect(telemetry.telemetrySchemaVersion).toBe(1);
     expect(JSON.stringify(telemetry)).not.toContain("raw prompt");
     expect(telemetry.droppedCitationCount).toBe(1);

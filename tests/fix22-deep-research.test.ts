@@ -25,7 +25,7 @@ const results = {
   sources: [{ provider: "Documents", label: "Product brief", kind: "internal", href: "/memory" }]
 };
 
-function createService(envOverrides: Record<string, unknown> = {}, embeddingUnavailable = false) {
+function createService(envOverrides: Record<string, unknown> = {}, embeddingUnavailable = false, searchKind: "mock" | "openai" = "mock") {
   const run = {
     id: "11111111-1111-4111-8111-111111111111",
     orgId: "22222222-2222-4222-8222-222222222222",
@@ -83,10 +83,11 @@ function createService(envOverrides: Record<string, unknown> = {}, embeddingUnav
   const audit = { record: vi.fn().mockResolvedValue(undefined), recordWithClient: vi.fn().mockResolvedValue(undefined) } as any;
   const service = new DeepResearchService(
     prisma,
-    { BETA_DEEP_RESEARCH_ENABLED: true, DEEP_RESEARCH_MONTHLY_LIMIT: 20, ...envOverrides } as any,
+    { BETA_DEEP_RESEARCH_ENABLED: true, DEEP_RESEARCH_MONTHLY_LIMIT: 20, DEEP_RESEARCH_MAX_WEB_QUERIES: 4,
+      DEEP_RESEARCH_MAX_COST_USD: 2, ...envOverrides } as any,
     {} as any,
     { unavailable: embeddingUnavailable } as any,
-    {} as any,
+    { kind: searchKind, search: vi.fn() },
     projectService,
     audit,
     {} as any,
@@ -301,8 +302,131 @@ describe("[FIX-22] Deep Research authoritative contracts", () => {
     }));
   });
 
+  it.each([
+    ["disabled", false, "openai", 0.1],
+    ["provider_unavailable", true, "mock", 0.1],
+    ["pricing_unconfigured", true, "openai", undefined],
+    ["pricing_unconfigured", true, "openai", Number.POSITIVE_INFINITY],
+    ["pricing_unconfigured", true, "openai", 1],
+    ["pricing_unconfigured", true, "openai", 0]
+  ] as const)("reports %s and rejects web-only and mixed requests before quota or dispatch", async (reason, enabled, kind, price) => {
+    const { service, run, prisma, jobs, audit } = createService({
+      RUNTIME_PROFILE: "desktop-local", DESKTOP_AI_PROVIDER: "openai", DEEP_RESEARCH_WEB_SEARCH_ENABLED: enabled,
+      DEEP_RESEARCH_WEB_QUERY_RESERVE_USD: price
+    }, false, kind);
+    const actor = { userId: run.createdByUserId, orgId: run.orgId };
+    expect((await service.getUsage(run.projectId, actor)).webSearch).toEqual({ available: false, reason });
+    prisma.deepResearchRun.count.mockClear();
+    for (const sources of [["web"], ["docs", "web"]] as const) {
+      await expect(service.startRun(run.projectId, actor, {
+        researchFocus: "Public benchmarks", sources: [...sources], outputFormat: "full_report",
+        privacyMode: "internal_plus_web", webSearchEnabled: true
+      })).rejects.toMatchObject({ statusCode: 409, message: expect.stringContaining("No research slot was used."), code: reason === "pricing_unconfigured"
+        ? "deep_research_web_cost_unconfigured" : "deep_research_web_unavailable" });
+    }
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(prisma.deepResearchRun.count).not.toHaveBeenCalled();
+    expect(prisma.deepResearchRun.create).not.toHaveBeenCalled();
+    expect(audit.recordWithClient).not.toHaveBeenCalled();
+    expect(jobs.enqueue).not.toHaveBeenCalled();
+  });
+
+  it("checks the actual bounded web plan when the configured maximum exceeds the available queries", async () => {
+    const { service, run } = createService({
+      DEEP_RESEARCH_WEB_SEARCH_ENABLED: true, DEEP_RESEARCH_WEB_QUERY_RESERVE_USD: 0.5,
+      DEEP_RESEARCH_MAX_WEB_QUERIES: 8, DEEP_RESEARCH_MAX_COST_USD: 2
+    }, false, "openai");
+    expect((await service.getUsage(run.projectId, { userId: run.createdByUserId, orgId: run.orgId })).webSearch)
+      .toEqual({ available: true, reason: null });
+  });
+
+  const hostedResearch = {
+    RUNTIME_PROFILE: "managed", OPENAI_API_KEY: "synthetic-test",
+    DEEP_RESEARCH_WEB_SEARCH_ENABLED: true, DEEP_RESEARCH_WEB_QUERY_RESERVE_USD: 0.1,
+    SOCRATES_MODEL_HIGH_QUALITY_INPUT_COST_PER_1M: 1, SOCRATES_MODEL_HIGH_QUALITY_OUTPUT_COST_PER_1M: 2,
+    SOCRATES_EMBEDDING_COST_PER_1M: 0.1
+  };
+
+  it.each([
+    ["web", { SOCRATES_MODEL_HIGH_QUALITY_INPUT_COST_PER_1M: undefined }],
+    ["web", { SOCRATES_MODEL_HIGH_QUALITY_OUTPUT_COST_PER_1M: 0 }],
+    ["docs", { SOCRATES_EMBEDDING_COST_PER_1M: 0 }],
+    ["mixed", { SOCRATES_EMBEDDING_COST_PER_1M: undefined }],
+    ["mixed", { SOCRATES_MODEL_STRATEGY: "fast" }]
+  ] as const)("rejects missing hosted prices before admission and on queued %s runs", async (selection, overrides) => {
+    const { service, run, prisma, jobs, audit } = createService({ ...hostedResearch, ...overrides }, false, "openai");
+    const actor = { userId: run.createdByUserId, orgId: run.orgId };
+    const sources: ("docs" | "web")[] = selection === "mixed" ? ["docs", "web"] : [selection];
+    const webSearchEnabled = selection !== "docs";
+    const privacyMode = webSearchEnabled ? "internal_plus_web" : "internal_only";
+    if (selection === "web") {
+      expect((await service.getUsage(run.projectId, actor)).webSearch).toEqual({ available: false, reason: "pricing_unconfigured" });
+    }
+    await expect(service.startRun(run.projectId, actor, {
+      researchFocus: run.researchFocus, sources, privacyMode, webSearchEnabled, outputFormat: "full_report"
+    })).rejects.toMatchObject({ code: "ai_pricing_unconfigured" });
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(jobs.enqueue).not.toHaveBeenCalled();
+    expect(audit.recordWithClient).not.toHaveBeenCalled();
+
+    prisma.deepResearchRun.findUnique.mockResolvedValue({
+      ...run, status: "queued", startedAt: null, privacyMode, webSearchRequested: webSearchEnabled, sourcesJson: sources
+    });
+    await service.runResearchJob(run.projectId, run.id, actor.userId);
+    expect(prisma.deepResearchRun.updateMany).toHaveBeenCalledOnce();
+    expect(prisma.deepResearchRun.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ status: "queued" }),
+      data: expect.objectContaining({ status: "failed", errorMessage: expect.stringMatching(/pricing/i) })
+    }));
+    expect(prisma.deepResearchRun.updateMany.mock.calls[0][0].data.startedAt).toBeUndefined();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("does not require unused embedding or model-tier prices for hosted web-only research", async () => {
+    const { service, run, prisma } = createService({ ...hostedResearch, SOCRATES_EMBEDDING_COST_PER_1M: 0 }, true, "openai");
+    const actor = { userId: run.createdByUserId, orgId: run.orgId };
+    expect((await service.getUsage(run.projectId, actor)).webSearch).toEqual({ available: true, reason: null });
+    await service.startRun(run.projectId, actor, {
+      researchFocus: run.researchFocus, sources: ["web"], privacyMode: "internal_plus_web",
+      webSearchEnabled: true, outputFormat: "full_report"
+    });
+    expect(prisma.deepResearchRun.create).toHaveBeenCalledOnce();
+  });
+
+  it("requires positive web consent at the service boundary even for a configured provider", async () => {
+    const { service, run, prisma } = createService({
+      DEEP_RESEARCH_WEB_SEARCH_ENABLED: true, DEEP_RESEARCH_WEB_QUERY_RESERVE_USD: 0.1
+    }, false, "openai");
+    const actor = { userId: run.createdByUserId, orgId: run.orgId };
+    for (const [source, privacyMode, webSearchEnabled] of [
+      ["web", "internal_only", true], ["web", "internal_plus_web", false], ["docs", "internal_plus_web", true]
+    ] as const) {
+      await expect(service.startRun(run.projectId, actor, {
+        researchFocus: "Market readiness", sources: [source], outputFormat: "full_report", privacyMode, webSearchEnabled
+      })).rejects.toMatchObject({ statusCode: 400 });
+    }
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("does not infer web search outcomes from legacy completion flags", async () => {
+    const { service, run, prisma } = createService();
+    const actor = { userId: run.createdByUserId, orgId: run.orgId };
+    const web = { ...run, sourcesJson: ["docs", "web"], privacyMode: "internal_plus_web", webSearchRequested: true };
+    prisma.deepResearchRun.findUnique.mockResolvedValue(web);
+    expect((await service.getRun(run.projectId, run.id, actor)).webSearchStatus).toBeNull();
+    for (const status of ["used", "no_results"] as const) {
+      prisma.deepResearchRun.findUnique.mockResolvedValue({ ...web, webSearchUsed: status === "used",
+        statsJson: { ...run.statsJson, webSearchStatus: status } });
+      expect((await service.getRun(run.projectId, run.id, actor)).webSearchStatus).toBe(status);
+    }
+  });
+
   it("persists explicit privacy, web choice, and initial real progress", async () => {
-    const { service, prisma } = createService();
+    const { service, prisma, run } = createService({
+      DEEP_RESEARCH_WEB_SEARCH_ENABLED: true, DEEP_RESEARCH_WEB_QUERY_RESERVE_USD: 0.1
+    }, false, "openai");
+    expect((await service.getUsage(run.projectId, { userId: run.createdByUserId, orgId: run.orgId })).webSearch)
+      .toEqual({ available: true, reason: null });
     const created = await service.startRun(
       "33333333-3333-4333-8333-333333333333",
       { userId: "44444444-4444-4444-8444-444444444444", orgId: "22222222-2222-4222-8222-222222222222" },

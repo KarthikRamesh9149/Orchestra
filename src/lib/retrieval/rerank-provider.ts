@@ -40,6 +40,7 @@ export interface RerankProviderTelemetry {
   rerankProvider: RerankProviderName;
   providerUsed: RerankProviderName;
   rerankCandidateCount: number;
+  attemptedUnits?: number;
   rerankLatencyMs: number;
   fallbackUsed: boolean;
   hardQuery: HardQueryResult;
@@ -89,6 +90,7 @@ export async function rerankWithProvider(input: {
     };
   }
 
+  let attemptedUnits = 0;
   try {
     const providerCandidates = externalSafeCandidates(
       deterministic.slice(0, input.config.maxCandidates),
@@ -119,6 +121,7 @@ export async function rerankWithProvider(input: {
     const cards = providerCandidates.slice(0, input.config.llmMaxCandidates);
     if (!input.config.authorizedDispatch) throw new Error("missing_rerank_authority");
     const check = await input.config.authorizedDispatch(cards);
+    attemptedUnits = cards.length;
     const candidates = await withTimeout(withAiDispatch(check, () => llmRerank({
       generationProvider: input.config.generationProvider!,
       query: input.query,
@@ -133,6 +136,7 @@ export async function rerankWithProvider(input: {
       candidates,
       telemetry: {
         ...baseTelemetry,
+        attemptedUnits,
         providerUsed: input.config.provider,
         fallbackUsed: false,
         rerankLatencyMs: Date.now() - started
@@ -146,6 +150,7 @@ export async function rerankWithProvider(input: {
       candidates: deterministic.slice(0, input.config.topK),
       telemetry: {
         ...baseTelemetry,
+        attemptedUnits,
         providerUsed: "none",
         fallbackUsed: true,
         rerankLatencyMs: Date.now() - started,

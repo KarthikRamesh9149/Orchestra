@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { assessSignature, inspectMacSigning } from '../scripts/desktop/release-preflight.mjs';
+import { assessSignature, inspectMacSigning, releasePreflight } from '../scripts/desktop/release-preflight.mjs';
 
 const expected = { teamId: 'ABCDEFGHIJ', bundleId: 'dev.orchestra.desktop' };
 const valid = 'Identifier=dev.orchestra.desktop\nCodeDirectory v=20500 size=100 flags=0x10000(runtime) hashes=10\nAuthority=Developer ID Application: Example (ABCDEFGHIJ)\nTeamIdentifier=ABCDEFGHIJ\nCDHash=0123456789012345678901234567890123456789\n';
@@ -45,4 +45,19 @@ test('successful signing alone never certifies the product release', async () =>
 });
 test('rejects malformed identity configuration before running programs', async () => {
   await assert.rejects(inspectMacSigning('/tmp/Orchestra.app', { ...expected, teamId: '' }, () => assert.fail('must not execute')));
+});
+
+test('a valid signature cannot clear missing or out-of-policy embedded Node evidence', async () => {
+  const signed = await inspectMacSigning('/tmp/Orchestra.app', expected, async () => ({ stdout: '', stderr: valid }));
+  const safe = { electron: { embeddedNode: '24.24.0' }, failures: [] };
+  for (const runtime of [undefined, {}, { failures: [] }, { ...safe, failures: ['invalid package'] },
+    { ...safe, electron: { embeddedNode: '24.23.0' }, standalone: { node: '24.24.0' } }]) {
+    const result = releasePreflight(signed, runtime);
+    assert.equal(result.runtimeVerified, false);
+    assert.equal(result.preflightPassed, false);
+    assert.equal(result.releaseReady, false);
+  }
+  assert.equal(releasePreflight({ ...signed, signingVerified: false }, safe).preflightPassed, false);
+  assert.equal(releasePreflight(signed, safe).preflightPassed, true);
+  assert.equal(releasePreflight(signed, safe).releaseReady, false);
 });

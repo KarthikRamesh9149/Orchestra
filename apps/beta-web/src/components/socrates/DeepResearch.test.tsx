@@ -34,6 +34,7 @@ const completedRun = {
   privacyMode: "internal_plus_web",
   webSearchRequested: true,
   webSearchUsed: true,
+  webSearchStatus: "used",
   progress: { percent: 100, stage: "completed" },
   results: {
     executiveSummary: "Release evidence is incomplete.",
@@ -51,9 +52,9 @@ const completedRun = {
   createdAt: "2026-08-20T00:00:00.000Z",
   completedAt: "2026-08-20T00:00:03.000Z",
 };
-const runningRun = { ...completedRun, status: "running", results: null, completedAt: null,
+const runningRun = { ...completedRun, status: "running", results: null, completedAt: null, webSearchUsed: false, webSearchStatus: null,
   progress: { percent: 40, stage: "retrieving_evidence" } };
-const stoppedRun = { ...completedRun, status: "failed", results: null,
+const stoppedRun = { ...completedRun, status: "failed", results: null, webSearchUsed: false, webSearchStatus: null,
   progress: { percent: 40, stage: "cancelled" }, error: "Cancelled by the requester." };
 
 function LocationProbe() {
@@ -375,7 +376,7 @@ describe("[FIX-22] Deep Research truthful UI", () => {
 
   it("uses singular labels for one message and one GitHub record", async () => {
     mocks.getDeepResearchRun.mockResolvedValue({
-      ...completedRun, results: { ...completedRun.results, stats: {
+      ...completedRun, webSearchUsed: false, webSearchStatus: "no_results", results: { ...completedRun.results, stats: {
         ...completedRun.results.stats, slackMessages: 1, commits: 1, docs: 0, webSources: 0,
       } },
     });
@@ -404,8 +405,8 @@ describe("[FIX-22] Deep Research truthful UI", () => {
   });
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.getDeepResearchUsage.mockResolvedValue({ used: 0, limit: 20, resetLabel: "Sep 1" });
-    mocks.startDeepResearch.mockResolvedValue({ ...completedRun, status: "running", results: null, progress: { percent: 10, stage: "retrieving_evidence" } });
+    mocks.getDeepResearchUsage.mockResolvedValue({ used: 0, limit: 20, resetLabel: "Sep 1", webSearch: { available: true, reason: null } });
+    mocks.startDeepResearch.mockResolvedValue({ ...runningRun, progress: { percent: 10, stage: "retrieving_evidence" } });
     mocks.getDeepResearchRun.mockResolvedValue(completedRun);
     mocks.downloadDeepResearchReport.mockReset().mockResolvedValue(undefined);
   });
@@ -418,6 +419,8 @@ describe("[FIX-22] Deep Research truthful UI", () => {
     const user = userEvent.setup();
     renderModal();
     expect(await screen.findByRole("alert")).toHaveClass("text-[var(--amber-text)]", "bg-[var(--tint-amber)]");
+    expect(screen.getByRole("button", { name: /Internal \+ public web/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Use public web search/ })).toHaveAccessibleDescription(/could not be verified/);
     await user.type(screen.getByRole("textbox"), "release timing");
     await user.click(screen.getByRole("button", { name: "Run Research" }));
     for (const [level, color] of [["HIGH", "red"], ["MEDIUM", "amber"]]) {
@@ -425,6 +428,129 @@ describe("[FIX-22] Deep Research truthful UI", () => {
       expect(badge.style.color).toBe(`var(--${color}-text)`);
       expect(badge.style.background).toBe(`var(--tint-${color})`);
     }
+  });
+
+  it.each([
+    [{ available: false, reason: "disabled" }, /turned off/],
+    [{ available: false, reason: "provider_unavailable" }, /provider is unavailable/],
+    [{ available: false, reason: "pricing_unconfigured" }, /query budget that covers all planned searches/],
+    [undefined, /could not be verified/],
+    [{ available: "true", reason: null }, /could not be verified/],
+    [{ available: true }, /could not be verified/],
+    [{ available: true, reason: "disabled" }, /turned off/],
+  ] as const)("blocks unconfirmed web capability %j and keeps internal sources available", async (webSearch, reason) => {
+    mocks.getDeepResearchUsage.mockResolvedValueOnce({ used: 0, limit: 5, resetLabel: "Sunday", webSearch });
+    const user = userEvent.setup();
+    renderModal();
+    await waitFor(() => expect(screen.getByText(reason)).toBeVisible());
+    for (const name of [/Internal \+ public web/, /Use public web search/]) {
+      const button = screen.getByRole("button", { name });
+      expect(button).toBeDisabled();
+      expect(button).toHaveAccessibleDescription(reason);
+      await user.click(button);
+      expect(button).toHaveAttribute("aria-pressed", "false");
+    }
+    await user.type(screen.getByRole("textbox"), "Check the pilot");
+    await user.click(screen.getByRole("button", { name: /Recorded decisions/ }));
+    await user.click(screen.getByRole("button", { name: "Run Research" }));
+    expect(mocks.startDeepResearch).toHaveBeenCalledWith("project-1", expect.objectContaining({
+      sources: ["docs", "decisions"], privacyMode: "internal_only", webSearchEnabled: false,
+    }), expect.any(AbortSignal));
+  });
+
+  it("waits for availability and requires a separate web opt-in even after allowing public queries", async () => {
+    const usage = deferred<unknown>();
+    mocks.getDeepResearchUsage.mockReturnValueOnce(usage.promise);
+    const user = userEvent.setup();
+    renderModal();
+    const allow = screen.getByRole("button", { name: /Internal \+ public web/ });
+    const toggle = screen.getByRole("button", { name: /Use public web search/ });
+    expect(allow).toBeDisabled();
+    expect(toggle).toBeDisabled();
+    expect(toggle).toHaveAccessibleDescription(/Checking public web search/);
+    await user.type(screen.getByRole("textbox"), "Check the pilot");
+    await user.click(screen.getByRole("button", { name: /Uploaded docs/ }));
+    await user.click(screen.getByRole("button", { name: "Run Research" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Select at least one internal source.");
+    expect(mocks.startDeepResearch).not.toHaveBeenCalled();
+    await act(async () => usage.resolve({ used: 0, limit: 5, resetLabel: "Sunday", webSearch: { available: true, reason: null } }));
+    await user.click(allow);
+    expect(toggle).toBeEnabled();
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    await user.click(screen.getByRole("button", { name: "Run Research" }));
+    expect(mocks.startDeepResearch).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: /Uploaded docs/ }));
+    await user.click(screen.getByRole("button", { name: "Run Research" }));
+    expect(mocks.startDeepResearch).toHaveBeenCalledWith("project-1", expect.objectContaining({
+      sources: ["docs"], privacyMode: "internal_only", webSearchEnabled: false,
+    }), expect.any(AbortSignal));
+  });
+
+  it.each(["deep_research_web_unavailable", "deep_research_web_cost_unconfigured"])(
+    "keeps the draft and withdraws public consent on a %s preflight refusal without retrying", async code => {
+      mocks.startDeepResearch.mockRejectedValueOnce(new ApiError({ status: 409, code, message: "Web unavailable. No research slot was used." }));
+      const user = userEvent.setup();
+      renderModal();
+      await user.type(screen.getByRole("textbox"), "Review the pilot");
+      await user.click(screen.getByRole("button", { name: /Uploaded docs/ }));
+      await user.click(screen.getByRole("button", { name: /Internal \+ public web/ }));
+      await user.click(screen.getByRole("button", { name: /Use public web search/ }));
+      await user.click(screen.getByRole("button", { name: "Run Research" }));
+      expect(mocks.startDeepResearch).toHaveBeenCalledWith("project-1", expect.objectContaining({
+        sources: ["web"], privacyMode: "internal_plus_web", webSearchEnabled: true,
+      }), expect.any(AbortSignal));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Web unavailable. No research slot was used.");
+      expect(screen.getByRole("textbox")).toHaveValue("Review the pilot");
+      expect(screen.getByRole("button", { name: /Internal only/ })).toHaveAttribute("aria-pressed", "true");
+      expect(screen.getByRole("button", { name: /Internal \+ public web/ })).toBeDisabled();
+      expect(screen.getByRole("button", { name: /Use public web search/ })).toHaveAttribute("aria-pressed", "false");
+      await user.click(screen.getByRole("button", { name: "Run Research" }));
+      expect(screen.getByRole("alert")).toHaveTextContent("Select at least one internal source.");
+      expect(mocks.startDeepResearch).toHaveBeenCalledOnce();
+      expect(mocks.getDeepResearchRun).not.toHaveBeenCalled();
+    });
+
+  it.each([
+    ["no_results", "Public web search returned no usable sources."],
+    ["not_requested", "Public web search was off for this run."],
+    [null, "Public web search was requested. Its outcome was not recorded."],
+    [undefined, "Public web search was requested. Its outcome was not recorded."],
+  ] as const)("explains a zero web source count with server outcome %s", async (webSearchStatus, notice) => {
+    mocks.getDeepResearchRun.mockResolvedValueOnce({
+      ...completedRun, webSearchRequested: webSearchStatus !== "not_requested", webSearchUsed: false, webSearchStatus,
+      results: { ...completedRun.results, sources: [completedRun.results.sources[0]],
+        stats: { ...completedRun.results.stats, totalSources: 1, webSources: 0 } },
+    });
+    await showResults();
+    expect(screen.getByText(notice)).toBeVisible();
+    expect(screen.queryByText(/web search failed/i)).toBeNull();
+  });
+
+  it.each([null, undefined])("does not treat older web links as search confirmation when the receipt is %s", async webSearchStatus => {
+    mocks.getDeepResearchRun.mockResolvedValueOnce({ ...completedRun, webSearchStatus });
+    await showResults();
+    expect(screen.getByText(/This older report lists web references.*can’t verify that a public web search completed/)).toBeVisible();
+    expect(screen.getByRole("link", { name: /Public release benchmark/ })).toBeVisible();
+    expect(screen.queryByText(/web search failed|returned no usable sources/i)).toBeNull();
+  });
+
+  it("keeps a confirmed public search distinct from unverified historical references", async () => {
+    await showResults();
+    expect(screen.getByText(/1 web source/)).toBeVisible();
+    expect(screen.queryByText(/older report|outcome was not recorded|web search failed/i)).toBeNull();
+  });
+
+  it("keeps a failed web search out of the completed report view", async () => {
+    mocks.getDeepResearchRun.mockResolvedValueOnce({
+      ...completedRun, status: "failed", results: null, webSearchUsed: false, webSearchStatus: "failed", error: null,
+    });
+    const user = userEvent.setup();
+    renderModal();
+    await user.type(screen.getByRole("textbox"), "Check the pilot");
+    await user.click(screen.getByRole("button", { name: "Run Research" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Public web search failed.");
+    expect(screen.queryByText("Deep Research Complete")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add to Memory" })).toBeNull();
   });
 
   it("keeps the public-query explanation readable without enabling web search", async () => {
@@ -502,7 +628,7 @@ describe("[FIX-22] Deep Research truthful UI", () => {
     await user.click(screen.getByRole("button", { name: "Starting…" }));
     expect(mocks.startDeepResearch).toHaveBeenCalledTimes(1);
 
-    resolveStart({ ...completedRun, status: "running", results: null, progress: { percent: 10, stage: "retrieving_evidence" } });
+    resolveStart({ ...runningRun, progress: { percent: 10, stage: "retrieving_evidence" } });
     expect(await screen.findByText("Deep Research Complete")).toBeVisible();
   });
 
@@ -661,7 +787,7 @@ describe("[FIX-22] Deep Research truthful UI", () => {
         <DeepResearchModal existingRunId={runId} projectId="project-1" open minimized={minimized}
           onClose={close} onMinimize={minimize} onElapsedChange={vi.fn()} onPhaseChange={phase} />
       </MemoryRouter>;
-      mocks.getDeepResearchRun.mockResolvedValue({ ...completedRun, status: "running", results: null,
+      mocks.getDeepResearchRun.mockResolvedValue({ ...runningRun,
         progress: { percent: 55, stage: "synthesizing_report" } });
       const view = render(renderRun(false));
       await act(async () => { await vi.advanceTimersByTimeAsync(301_000); });
@@ -691,7 +817,7 @@ describe("[FIX-22] Deep Research truthful UI", () => {
   });
 
   it("keeps a confirmed server failure terminal and never resubmits on its own", async () => {
-    mocks.getDeepResearchRun.mockResolvedValue({ ...completedRun, results:null, status:"failed", error:"The worker stopped." });
+    mocks.getDeepResearchRun.mockResolvedValue({ ...runningRun, status:"failed", error:"The worker stopped." });
     render(viewRun());
     expect(await screen.findByRole("alert")).toHaveTextContent("The worker stopped.");
     expect(screen.getByRole("dialog", { name: "Deep Research failed" })).toBeInTheDocument();
@@ -745,7 +871,7 @@ describe("[FIX-22] Deep Research truthful UI", () => {
     expect(onClose).not.toHaveBeenCalled();
     expect(mocks.startDeepResearch.mock.calls[0][2].aborted).toBe(false);
     view.rerender(node(true));
-    await act(async () => start.resolve({...completedRun, status:"queued", results:null}));
+    await act(async () => start.resolve({...runningRun, status:"queued"}));
     expect(onRunOpened).toHaveBeenCalledWith(runId);
     expect(onRememberRun).toHaveBeenCalledWith(runId);
     view.rerender(node(true,runId));

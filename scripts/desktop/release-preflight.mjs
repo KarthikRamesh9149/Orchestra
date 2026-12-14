@@ -1,8 +1,9 @@
-// Read-only signing preflight. This does not sign, upload, install or certify a release.
+// Read-only signing and packaged runtime checks. Publication is separate.
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { realpath, lstat } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
+import { inspectPackagedElectron, meetsEmbeddedNodeBaseline } from './electron-security.mjs';
 import { pathToFileURL } from 'node:url';
 
 const execute = promisify(execFile);
@@ -68,6 +69,22 @@ export async function inspectMacSigning(app, expected, run = execute) {
   };
 }
 
+// A valid signature alone cannot clear an unsafe embedded runtime. Inspect
+// the same packager output as the app, including its unique application root.
+export function releasePreflight(signing, runtime) {
+  const runtimeVerified = Array.isArray(runtime?.failures) && runtime.failures.length === 0
+    && meetsEmbeddedNodeBaseline(runtime.electron?.embeddedNode);
+  return {
+    ...signing,
+    formatVersion: 2,
+    scope: 'macOS application signing and packaged runtime checks',
+    runtime,
+    runtimeVerified,
+    preflightPassed: signing.signingVerified === true && runtimeVerified,
+    releaseReady: false
+  };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
     if (process.platform !== 'darwin') throw new Error('Run signing preflight on macOS');
@@ -76,11 +93,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     validateExpected({ teamId, bundleId });
     const app = await realpath(input);
     if (!app.endsWith('.app') || !(await lstat(app)).isDirectory()) throw new Error('An existing .app bundle is required');
-    const report = await inspectMacSigning(app, { teamId, bundleId });
+    const runtime = await inspectPackagedElectron(dirname(app));
+    const report = releasePreflight(await inspectMacSigning(app, { teamId, bundleId }), runtime);
     console.log(JSON.stringify(report, null, 2));
-    process.exitCode = report.signingVerified ? 0 : 1;
+    process.exitCode = report.preflightPassed ? 0 : 1;
   } catch (error) {
-    console.error(error instanceof Error ? error.message : 'Signing preflight failed');
+    console.error(error instanceof Error ? error.message : 'Release preflight failed');
     process.exitCode = 1;
   }
 }

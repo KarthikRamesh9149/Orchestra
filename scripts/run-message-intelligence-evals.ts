@@ -115,7 +115,7 @@ async function main() {
         modelTier: String(aiOps.modelTier ?? "fast"),
         estimatedInputTokens: Number(aiOps.tokenUsage?.input ?? aiOps.estimatedInputTokens ?? 0),
         estimatedOutputTokens: Number(aiOps.tokenUsage?.output ?? aiOps.estimatedOutputTokens ?? 0),
-        estimatedCostUsd: Number(aiOps.estimatedCostUsd ?? 0),
+        estimatedCostUsd: typeof aiOps.estimatedCostUsd === "number" ? aiOps.estimatedCostUsd : undefined,
         schemaRepairAttempts: Number(aiOps.schemaRepairAttempts ?? 0),
         invalidAffectedRefsDropped: Number(aiOps.invalidAffectedRefsDropped ?? truthPolicy.invalidAffectedRefsDropped ?? 0),
         truthPolicyBackendDecision: {

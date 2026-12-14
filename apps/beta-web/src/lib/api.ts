@@ -1075,6 +1075,7 @@ export interface DeepResearchRun {
   privacyMode: "internal_only" | "internal_plus_web";
   webSearchRequested: boolean;
   webSearchUsed: boolean;
+  webSearchStatus?: "not_requested" | "used" | "no_results" | "failed" | null;
   progress: { percent: number; stage: string };
   results: DeepResearchResults | null;
   error: string | null;
@@ -1086,6 +1087,10 @@ export interface DeepResearchUsage {
   used: number;
   limit: number;
   resetLabel: string;
+  webSearch?: {
+    available: boolean;
+    reason: "disabled" | "provider_unavailable" | "pricing_unconfigured" | null;
+  };
 }
 
 export interface ProjectContextEntry {
@@ -1121,7 +1126,12 @@ export const cancelDeepResearchRun = (projectId: string, runId: string, signal?:
   });
 
 export const getDeepResearchUsage = async (projectId: string, signal?: AbortSignal): Promise<DeepResearchUsage> => {
-  return apiJson<DeepResearchUsage>(`/v1/projects/${projectId}/deep-research/usage`, { signal, cache:"no-store" });
+  const usage = await apiJson<DeepResearchUsage>(`/v1/projects/${projectId}/deep-research/usage`, { signal, cache: "no-store" });
+  if (!usage || !Number.isSafeInteger(usage.used) || usage.used < 0 || !Number.isSafeInteger(usage.limit) ||
+      usage.limit < 1 || typeof usage.resetLabel !== "string" || !usage.resetLabel.trim()) {
+    throw new ApiError({ status: 200, code: "invalid_response", message: "Could not verify Deep Research usage." });
+  }
+  return usage;
 };
 
 export const addDeepResearchToMemory = async (

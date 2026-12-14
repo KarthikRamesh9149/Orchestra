@@ -1,3 +1,5 @@
+import { AppError } from "../../app/errors.js";
+import type { GenerationConfiguration } from "../ai/configuration.js";
 import type { AiCostEstimate, AiModelTier } from "./ai-ops-schemas.js";
 
 export interface AiPricing {
@@ -67,16 +69,30 @@ export function estimateAiCost(input: {
   rerankUnits?: number;
 }): AiCostEstimate {
   const selected = tierPricing(input.pricing, input.modelTier);
-  const inputCostUsd = (Math.max(0, input.inputTokens) / 1_000_000) * selected.input;
-  const outputCostUsd = (Math.max(0, input.outputTokens) / 1_000_000) * selected.output;
-  const embeddingCostUsd = (Math.max(0, input.embeddingTokens ?? 0) / 1_000_000) * input.pricing.embeddingPer1M;
-  const rerankCostUsd = (Math.max(0, input.rerankUnits ?? 0) / 1_000) * input.pricing.rerankPer1K;
-  const totalCostUsd = inputCostUsd + outputCostUsd + embeddingCostUsd + rerankCostUsd;
-  return {
-    inputCostUsd,
-    outputCostUsd,
-    embeddingCostUsd,
-    rerankCostUsd,
-    totalCostUsd: Number(totalCostUsd.toFixed(8))
-  };
+  const inputCostUsd = componentCost(input.inputTokens, selected.input, 1_000_000);
+  const outputCostUsd = componentCost(input.outputTokens, selected.output, 1_000_000);
+  const embeddingCostUsd = componentCost(input.embeddingTokens ?? 0, input.pricing.embeddingPer1M, 1_000_000);
+  const rerankCostUsd = componentCost(input.rerankUnits ?? 0, input.pricing.rerankPer1K, 1_000);
+  // Remove binary addition noise without rounding small reservations down to zero.
+  const totalCostUsd = inputCostUsd === null || outputCostUsd === null || embeddingCostUsd === null || rerankCostUsd === null
+    ? null : Number((inputCostUsd + outputCostUsd + embeddingCostUsd + rerankCostUsd).toPrecision(15));
+  return { inputCostUsd, outputCostUsd, embeddingCostUsd, rerankCostUsd, totalCostUsd };
+}
+
+function componentCost(units: number, rate: number, per: number): number | null {
+  if (units === 0) return 0;
+  const cost = (units / per) * rate;
+  return units > 0 && Number.isFinite(cost) && cost > 0 ? cost : null;
+}
+
+/** Hosted calls require priced usage. Desktop BYOK has a separate durable
+ * request ceiling. Reserve any known components there without reporting
+ * their subtotal as the price of the request. */
+export function aiCostForReservation(cost: AiCostEstimate, env: GenerationConfiguration): number {
+  if (cost.totalCostUsd !== null) return cost.totalCostUsd;
+  if (env.RUNTIME_PROFILE !== "desktop-local" && env.OPENAI_API_KEY) {
+    throw new AppError(503, "AI pricing is incomplete for this request.", "ai_pricing_unconfigured");
+  }
+  return (cost.inputCostUsd ?? 0) + (cost.outputCostUsd ?? 0) +
+    (cost.embeddingCostUsd ?? 0) + (cost.rerankCostUsd ?? 0);
 }

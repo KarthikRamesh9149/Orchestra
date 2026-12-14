@@ -1532,6 +1532,51 @@ for (const [files, reason] of [
     "tests/desktop-dependency-alignment.test.mjs"
   ], "Compare the complete browser suite to its reviewed Mac references. Verify the keyboard selection and recovery journeys on Linux as well, using document boundaries for wrapped text."],
 ]) for (const file of files) adjustments[file]=[adjustments[file],reason].filter(Boolean).join(" ");
+for (const [files, reason] of [
+  [[
+    "apps/beta-web/e2e/frontend-foundation.spec.ts",
+    "apps/beta-web/src/components/socrates/DeepResearch.test.tsx",
+    "apps/beta-web/src/components/socrates/DeepResearch.tsx",
+    "apps/beta-web/src/lib/api.research.test.ts",
+    "apps/beta-web/src/lib/api.ts",
+    "apps/beta-web/src/pages/ChatPage.test.tsx"
+  ], "Expose confirmed web capability before consent, preserve private drafts and show distinct empty, historical and failed research outcomes."],
+  [[
+    "src/lib/search/index.ts",
+    "src/lib/search/mock-search.ts",
+    "src/lib/search/openai-search.ts",
+    "src/lib/search/provider.ts",
+    "src/modules/deep-research/service.ts",
+    "tests/deep-research-report.test.ts",
+    "tests/fix22-deep-research.test.ts"
+  ], "Reject unavailable or unaffordable web research before quota, preserve consent and authorization, and account for actual hosted search attempts."],
+  [[
+    "src/lib/ai/openai-client.ts",
+    "src/lib/ai/openai-generation.ts",
+    "tests/ai-openai-generation.test.ts"
+  ], "Reject incomplete Responses output and prevent implicit retries, redirects and dispatch after cancellation."],
+  [[
+    "src/lib/retrieval/rerank-provider.ts",
+    "src/modules/socrates/prompts.ts",
+    "src/modules/socrates/service.ts",
+    "tests/retrieval-rerank-provider.test.ts",
+    "tests/socrates-beta-retrieval.test.ts",
+    "tests/socrates-prompt-layout.test.ts",
+    "tests/socrates-prompts.test.ts",
+    "tests/socrates-v1-service.test.ts"
+  ], "Keep trusted policy in one role, check reservations before generation and retrieval, and retain incomplete or unknown provider usage without reporting success."],
+  [[
+    "evals/helpers/report.ts",
+    "scripts/run-message-intelligence-evals.ts",
+    "src/lib/ai-ops/ai-cost.ts",
+    "src/lib/ai-ops/ai-ops-schemas.ts",
+    "src/lib/ai-ops/ai-telemetry.ts",
+    "src/modules/communications/message-insights.service.ts",
+    "tests/ai-cost.test.ts",
+    "tests/ai-ops-telemetry.test.ts",
+    "tests/eval-scoring-gates.test.ts"
+  ], "Preserve unknown AI prices across cost reservations, telemetry and evaluation reports. Keep deterministic operations distinct from paid use."],
+]) for (const file of files) adjustments[file]=[adjustments[file],reason].filter(Boolean).join(" ");
 for(const entry of manifest.files){
  if(entry.disposition!=='included')continue;
  if(!fs.existsSync(entry.path))throw new Error(`Missing imported source: ${entry.path}`);
