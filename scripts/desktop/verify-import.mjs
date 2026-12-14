@@ -1577,6 +1577,15 @@ for (const [files, reason] of [
     "tests/eval-scoring-gates.test.ts"
   ], "Preserve unknown AI prices across cost reservations, telemetry and evaluation reports. Keep deterministic operations distinct from paid use."],
 ]) for (const file of files) adjustments[file]=[adjustments[file],reason].filter(Boolean).join(" ");
+for (const file of [
+  "apps/beta-web/src/lib/api.ts",
+  "apps/beta-web/src/lib/api/client.ts",
+  "apps/beta-web/src/lib/api/client.test.ts",
+  "apps/beta-web/src/pages/MemoryPage.tsx",
+  "apps/beta-web/src/pages/MemoryPage.test.tsx"
+]) adjustments[file] = [adjustments[file],
+  "Cancel abandoned workspace reads before fetch, fence session changes and stop outstanding communication reads on navigation. Keep live authorisation independent."
+].filter(Boolean).join(" ");
 for(const entry of manifest.files){
  if(entry.disposition!=='included')continue;
  if(!fs.existsSync(entry.path))throw new Error(`Missing imported source: ${entry.path}`);

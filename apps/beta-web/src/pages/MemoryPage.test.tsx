@@ -87,6 +87,18 @@ describe("[FIX-20] Memory document persistence", () => {
     return render(<MemoryRouter initialEntries={[path]}><MemoryPage /><LocationProbe /></MemoryRouter>);
   }
 
+  it("cancels every outstanding communications read when leaving the workspace", async () => {
+    const pending = new Promise<never>(() => {});
+    mocks.getCommunicationThreads.mockReturnValueOnce(pending);
+    mocks.listCommunicationConnectors.mockReturnValueOnce(pending);
+    mocks.getCommunicationReadiness.mockReturnValueOnce(pending);
+    const view = renderSection("/memory?view=sources");
+    const signals = [mocks.getCommunicationThreads, mocks.listCommunicationConnectors, mocks.getCommunicationReadiness]
+      .map(read => read.mock.calls.at(-1)?.at(-1));
+    view.unmount();
+    for (const signal of signals) expect(signal).toMatchObject({ aborted: true });
+  });
+
   describe("branch source coverage", () => {
     const inbox = "http://localhost:3000/v1/projects/project-1/truth-inbox";
     it.each(["documents", "communications"])("does not advertise empty memory when %s are unavailable", async area => {

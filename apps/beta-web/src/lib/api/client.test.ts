@@ -29,6 +29,37 @@ describe("API read-through performance cache", () => {
     expect(requests).toEqual(["no-store", "no-store", "no-store"]);
   });
 
+  it.each([apiJson, apiEnvelope])("drops a discarded reader before fetch while its replacement reauthorizes", async read => {
+    const send = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ data: [] }));
+    try {
+      const path = "/v1/projects/alpha/documents";
+      const discarded = new AbortController();
+      const original = read(path, { signal: discarded.signal });
+      discarded.abort();
+      const replacement = read(path, { signal: new AbortController().signal });
+      await expect(original).rejects.toMatchObject({ code: "cancelled" });
+      await replacement;
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0][1]?.cache).toBe("no-store");
+      await read(path, { signal: new AbortController().signal });
+      expect(send).toHaveBeenCalledTimes(2);
+    } finally {
+      send.mockRestore();
+    }
+  });
+
+  it("never sends a queued workspace read under the next session", async () => {
+    const send = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ data: [] }));
+    try {
+      const request = apiJson("/v1/projects/alpha/threads", { signal: new AbortController().signal });
+      resetApiSession();
+      await expect(request).rejects.toMatchObject({ code: "session_changed" });
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      send.mockRestore();
+    }
+  });
+
   it("preserves response metadata without joining apiJson's read cache", async () => {
     const reads = vi.fn();
     server.use(http.get(`${api}/v1/page-probe`, () => {

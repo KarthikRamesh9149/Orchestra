@@ -6791,11 +6791,11 @@
     {
       "id": "UI-0321",
       "source": "apps/beta-web/src/pages/MemoryPage.tsx",
-      "line": 1222,
+      "line": 1223,
       "component": "button",
       "label": "Check access again",
       "existingTestFile": "apps/beta-web/src/pages/MemoryPage.test.tsx",
-      "desktopTestId": "desktop-MemoryPage-1222",
+      "desktopTestId": "desktop-MemoryPage-1223",
       "bindings": [
         {
           "property": "onClick",
@@ -6806,16 +6806,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1222: exercise Check access again in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1223: exercise Check access again in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0322",
       "source": "apps/beta-web/src/pages/MemoryPage.tsx",
-      "line": 1226,
+      "line": 1227,
       "component": "button",
       "label": "Reload documents",
       "existingTestFile": "apps/beta-web/src/pages/MemoryPage.test.tsx",
-      "desktopTestId": "desktop-MemoryPage-1226",
+      "desktopTestId": "desktop-MemoryPage-1227",
       "bindings": [
         {
           "property": "onClick",
@@ -6826,16 +6826,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1226: exercise Reload documents in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1227: exercise Reload documents in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0323",
       "source": "apps/beta-web/src/pages/MemoryPage.tsx",
-      "line": 1230,
+      "line": 1231,
       "component": "button",
       "label": "Retry document status",
       "existingTestFile": "apps/beta-web/src/pages/MemoryPage.test.tsx",
-      "desktopTestId": "desktop-MemoryPage-1230",
+      "desktopTestId": "desktop-MemoryPage-1231",
       "bindings": [
         {
           "property": "onClick",
@@ -6846,16 +6846,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1230: exercise Retry document status in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1231: exercise Retry document status in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0324",
       "source": "apps/beta-web/src/pages/MemoryPage.tsx",
-      "line": 1256,
+      "line": 1257,
       "component": "button",
       "label": "Branches",
       "existingTestFile": "apps/beta-web/src/pages/MemoryPage.test.tsx",
-      "desktopTestId": "desktop-MemoryPage-1256",
+      "desktopTestId": "desktop-MemoryPage-1257",
       "bindings": [
         {
           "property": "onClick",
@@ -6866,16 +6866,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1256: exercise Branches in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1257: exercise Branches in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0325",
       "source": "apps/beta-web/src/pages/MemoryPage.tsx",
-      "line": 1257,
+      "line": 1258,
       "component": "button",
       "label": "Source list",
       "existingTestFile": "apps/beta-web/src/pages/MemoryPage.test.tsx",
-      "desktopTestId": "desktop-MemoryPage-1257",
+      "desktopTestId": "desktop-MemoryPage-1258",
       "bindings": [
         {
           "property": "onClick",
@@ -6886,16 +6886,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1257: exercise Source list in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1258: exercise Source list in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0326",
       "source": "apps/beta-web/src/pages/MemoryPage.tsx",
-      "line": 1261,
+      "line": 1262,
       "component": "select",
       "label": "\"Choose project\"",
       "existingTestFile": "apps/beta-web/src/pages/MemoryPage.test.tsx",
-      "desktopTestId": "desktop-MemoryPage-1261",
+      "desktopTestId": "desktop-MemoryPage-1262",
       "bindings": [
         {
           "property": "onChange",
@@ -6906,16 +6906,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1261: exercise \"Choose project\" in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1262: exercise \"Choose project\" in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0327",
       "source": "apps/beta-web/src/pages/MemoryPage.tsx",
-      "line": 1271,
+      "line": 1272,
       "component": "OperationalStateNotice",
       "label": "OperationalStateNotice: onRetry",
       "existingTestFile": "apps/beta-web/src/pages/MemoryPage.test.tsx",
-      "desktopTestId": "desktop-MemoryPage-1271",
+      "desktopTestId": "desktop-MemoryPage-1272",
       "bindings": [
         {
           "property": "onRetry",
@@ -6926,16 +6926,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1271: exercise OperationalStateNotice: onRetry in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1272: exercise OperationalStateNotice: onRetry in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0328",
       "source": "apps/beta-web/src/pages/MemoryPage.tsx",
-      "line": 1274,
+      "line": 1275,
       "component": "MemoryBranches",
       "label": "MemoryBranches: onSources",
       "existingTestFile": "apps/beta-web/src/pages/MemoryPage.test.tsx",
-      "desktopTestId": "desktop-MemoryPage-1274",
+      "desktopTestId": "desktop-MemoryPage-1275",
       "bindings": [
         {
           "property": "onSources",
@@ -6946,16 +6946,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1274: exercise MemoryBranches: onSources in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1275: exercise MemoryBranches: onSources in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0329",
       "source": "apps/beta-web/src/pages/MemoryPage.tsx",
-      "line": 1278,
+      "line": 1279,
       "component": "button",
       "label": "Add documents",
       "existingTestFile": "apps/beta-web/src/pages/MemoryPage.test.tsx",
-      "desktopTestId": "desktop-MemoryPage-1278",
+      "desktopTestId": "desktop-MemoryPage-1279",
       "bindings": [
         {
           "property": "onClick",
@@ -6966,16 +6966,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1278: exercise Add documents in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1279: exercise Add documents in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0330",
       "source": "apps/beta-web/src/pages/MemoryPage.tsx",
-      "line": 1281,
+      "line": 1282,
       "component": "LiveDocSection",
       "label": "LiveDocSection: onClose",
       "existingTestFile": "apps/beta-web/src/pages/MemoryPage.test.tsx",
-      "desktopTestId": "desktop-MemoryPage-1281",
+      "desktopTestId": "desktop-MemoryPage-1282",
       "bindings": [
         {
           "property": "onClose",
@@ -6986,16 +6986,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1281: exercise LiveDocSection: onClose in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1282: exercise LiveDocSection: onClose in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0331",
       "source": "apps/beta-web/src/pages/MemoryPage.tsx",
-      "line": 1294,
+      "line": 1295,
       "component": "Link",
       "label": "Open document",
       "existingTestFile": "apps/beta-web/src/pages/MemoryPage.test.tsx",
-      "desktopTestId": "desktop-MemoryPage-1294",
+      "desktopTestId": "desktop-MemoryPage-1295",
       "bindings": [
         {
           "property": "to",
@@ -7006,16 +7006,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1294: exercise Open document in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1295: exercise Open document in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0332",
       "source": "apps/beta-web/src/pages/MemoryPage.tsx",
-      "line": 1314,
+      "line": 1315,
       "component": "DropZone",
       "label": "DropZone: onReadDenied, onUploaded",
       "existingTestFile": "apps/beta-web/src/pages/MemoryPage.test.tsx",
-      "desktopTestId": "desktop-MemoryPage-1314",
+      "desktopTestId": "desktop-MemoryPage-1315",
       "bindings": [
         {
           "property": "onReadDenied",
@@ -7030,16 +7030,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1314: exercise DropZone: onReadDenied, onUploaded in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1315: exercise DropZone: onReadDenied, onUploaded in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0333",
       "source": "apps/beta-web/src/pages/MemoryPage.tsx",
-      "line": 1324,
+      "line": 1325,
       "component": "input",
       "label": "\"Search sources or ask Socrates\"",
       "existingTestFile": "apps/beta-web/src/pages/MemoryPage.test.tsx",
-      "desktopTestId": "desktop-MemoryPage-1324",
+      "desktopTestId": "desktop-MemoryPage-1325",
       "bindings": [
         {
           "property": "onChange",
@@ -7062,16 +7062,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1324: exercise \"Search sources or ask Socrates\" in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1325: exercise \"Search sources or ask Socrates\" in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0334",
       "source": "apps/beta-web/src/pages/MemoryPage.tsx",
-      "line": 1355,
+      "line": 1356,
       "component": "button",
       "label": "button: onClick, onKeyDown",
       "existingTestFile": "apps/beta-web/src/pages/MemoryPage.test.tsx",
-      "desktopTestId": "desktop-MemoryPage-1355",
+      "desktopTestId": "desktop-MemoryPage-1356",
       "bindings": [
         {
           "property": "onClick",
@@ -7086,16 +7086,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1355: exercise button: onClick, onKeyDown in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1356: exercise button: onClick, onKeyDown in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0335",
       "source": "apps/beta-web/src/pages/MemoryPage.tsx",
-      "line": 1401,
+      "line": 1402,
       "component": "OperationalStateNotice",
       "label": "OperationalStateNotice: onRetry",
       "existingTestFile": "apps/beta-web/src/pages/MemoryPage.test.tsx",
-      "desktopTestId": "desktop-MemoryPage-1401",
+      "desktopTestId": "desktop-MemoryPage-1402",
       "bindings": [
         {
           "property": "onRetry",
@@ -7106,16 +7106,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1401: exercise OperationalStateNotice: onRetry in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1402: exercise OperationalStateNotice: onRetry in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0336",
       "source": "apps/beta-web/src/pages/MemoryPage.tsx",
-      "line": 1411,
+      "line": 1412,
       "component": "DocCard",
       "label": "DocCard: onRemove, onDownload, onRetry",
       "existingTestFile": "apps/beta-web/src/pages/MemoryPage.test.tsx",
-      "desktopTestId": "desktop-MemoryPage-1411",
+      "desktopTestId": "desktop-MemoryPage-1412",
       "bindings": [
         {
           "property": "onRemove",
@@ -7134,16 +7134,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1411: exercise DocCard: onRemove, onDownload, onRetry in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1412: exercise DocCard: onRemove, onDownload, onRetry in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0337",
       "source": "apps/beta-web/src/pages/MemoryPage.tsx",
-      "line": 1422,
+      "line": 1423,
       "component": "button",
       "label": "Show loaded docs →",
       "existingTestFile": "apps/beta-web/src/pages/MemoryPage.test.tsx",
-      "desktopTestId": "desktop-MemoryPage-1422",
+      "desktopTestId": "desktop-MemoryPage-1423",
       "bindings": [
         {
           "property": "onClick",
@@ -7154,16 +7154,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1422: exercise Show loaded docs → in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1423: exercise Show loaded docs → in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0338",
       "source": "apps/beta-web/src/pages/MemoryPage.tsx",
-      "line": 1426,
+      "line": 1427,
       "component": "button",
       "label": "button: onClick",
       "existingTestFile": "apps/beta-web/src/pages/MemoryPage.test.tsx",
-      "desktopTestId": "desktop-MemoryPage-1426",
+      "desktopTestId": "desktop-MemoryPage-1427",
       "bindings": [
         {
           "property": "onClick",
@@ -7174,16 +7174,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1426: exercise button: onClick in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1427: exercise button: onClick in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0339",
       "source": "apps/beta-web/src/pages/MemoryPage.tsx",
-      "line": 1438,
+      "line": 1439,
       "component": "CommunicationsPanel",
       "label": "CommunicationsPanel: onConnect",
       "existingTestFile": "apps/beta-web/src/pages/MemoryPage.test.tsx",
-      "desktopTestId": "desktop-MemoryPage-1438",
+      "desktopTestId": "desktop-MemoryPage-1439",
       "bindings": [
         {
           "property": "onConnect",
@@ -7194,16 +7194,16 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1438: exercise CommunicationsPanel: onConnect in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1439: exercise CommunicationsPanel: onConnect in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0340",
       "source": "apps/beta-web/src/pages/MemoryPage.tsx",
-      "line": 1454,
+      "line": 1455,
       "component": "Toast",
       "label": "Toast: onClose",
       "existingTestFile": "apps/beta-web/src/pages/MemoryPage.test.tsx",
-      "desktopTestId": "desktop-MemoryPage-1454",
+      "desktopTestId": "desktop-MemoryPage-1455",
       "bindings": [
         {
           "property": "onClose",
@@ -7214,7 +7214,7 @@
       "owner": "Step 4 implementer",
       "ownerStep": 4,
       "status": "planned-not-desktop-verified",
-      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1454: exercise Toast: onClose in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
+      "acceptanceTest": "apps/beta-web/src/pages/MemoryPage.tsx:1455: exercise Toast: onClose in packaged UI in applicable modes; verify authorized success, validation/denial/network errors, keyboard access and cancellation; persisted effects survive restart. Link named automated test and evidence before completion."
     },
     {
       "id": "UI-0341",
