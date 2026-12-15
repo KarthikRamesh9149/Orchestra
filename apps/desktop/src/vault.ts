@@ -25,6 +25,17 @@ async function mayPublishFirstVault(root:string){
   throw new Error('Incomplete local profile. Restore the matching credentials and database together.');
  return true;
 }
+// A read-only first-use hint, never authority to create or replace a vault.
+// loadVault repeats the directory, restore and publication checks at use.
+export async function needsVaultSetup(root:string):Promise<boolean>{
+ const directory=await lstat(root).catch(error=>{
+  if((error as NodeJS.ErrnoException).code==='ENOENT')return undefined;
+  throw error;
+ });
+ if(!directory)return true;
+ if(!directory.isDirectory()||(directory.mode&0o077)!==0)throw new Error('Private application directory required');
+ return mayPublishFirstVault(root);
+}
 export async function loadVault(root:string,protection:CredentialProtection):Promise<Vault>{
  if(!await protection.isEncryptionAvailable())throw new Error('OS credential protection unavailable; plaintext fallback is forbidden');
  protection.assertOpen?.();

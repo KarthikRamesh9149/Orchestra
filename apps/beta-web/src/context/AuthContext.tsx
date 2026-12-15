@@ -20,6 +20,7 @@ import { useWorkspaceStore } from "../store/workspaceStore";
 import { useChatStore } from "../store/chatStore";
 import { ApiError } from "../lib/api/client";
 import { DesktopCredentialError, isDesktop, isSharedDesktop, type CredentialRecovery } from "../lib/desktop";
+import { KeychainAccess } from "../components/shell/KeychainAccess";
 
 type WorkspaceCreation = { creatorId: string; orgId: string; name: string; projectId: string | null };
 
@@ -97,7 +98,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
   const [error, setError] = useState<string | null>(null);
-  const [credentialRecovery, setCredentialRecovery] = useState<CredentialRecovery | null>(null);
+  const [credentialRecovery, setCredentialRecovery] = useState<DesktopCredentialError | null>(null);
 
   useEffect(() => {
     if (status !== "authenticated" || !import.meta.env.PROD) return;
@@ -155,7 +156,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return;
         }
       }
-      setCredentialRecovery(isDesktop() && caught instanceof DesktopCredentialError ? caught.recovery : null);
+      setCredentialRecovery(isDesktop() && caught instanceof DesktopCredentialError ? caught : null);
       setError(caught instanceof Error ? caught.message : "Session expired");
       if (!(caught instanceof ApiError) || ![401, 403].includes(caught.status)) {
         setStatus("unavailable");
@@ -173,6 +174,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     void bootstrap();
+  }, [bootstrap]);
+
+  const resumeAfterUnlock = useCallback(() => {
+    setCredentialRecovery(null);
+    setStatus("loading");
+    return bootstrap();
   }, [bootstrap]);
 
   const signIn = useCallback(
@@ -414,7 +421,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       </main>
     </>
   );
-  if (status === "unavailable" && credentialRecovery) return <CredentialRecoveryPage recovery={credentialRecovery} />;
+  if (status === "unavailable" && credentialRecovery) {
+    if (credentialRecovery.keychain && window.orchestra?.unlockKeychain) {
+      return <KeychainAccess initial={credentialRecovery.keychain} onResume={resumeAfterUnlock} />;
+    }
+    return <CredentialRecoveryPage recovery={credentialRecovery.recovery} />;
+  }
   return <AuthContext.Provider value={value}>{status === "unavailable" ? (
     <><SharedServerBanner/>
     <main className="flex min-h-screen flex-col items-center justify-center gap-4 bg-bg px-6 py-10" style={isSharedDesktop()?{minHeight:'calc(100dvh - 2.25rem)'}:undefined}>
@@ -424,8 +436,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   ) : children}</AuthContext.Provider>;
 }
 
-// The native credential service closes after a failed startup. Only a
-// fresh app launch can reopen it. A network retry cannot change that state.
+// Older bridges and non-recoverable failures require a fresh app launch.
 function CredentialRecoveryPage({ recovery }: { recovery: CredentialRecovery }) {
   const title = useRef<HTMLHeadingElement>(null);
   useEffect(() => { title.current?.focus(); }, []);

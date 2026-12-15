@@ -1,6 +1,6 @@
 {
   "sourceSha": "8561d41980e97924db33e0c8f748b7cf576aac83",
-  "unchangedImportedFiles": 484,
+  "unchangedImportedFiles": 482,
   "changes": [
     {
       "path": ".gitattributes",
@@ -137,14 +137,14 @@
     {
       "path": "apps/beta-web/src/context/AuthContext.bootstrap.test.tsx",
       "sourceSha256": "6d4616c2261d590f0da972d0987304495f8555448e2445f5e457b978dc86ac8c",
-      "importedSha256": "f82345990e3b5edd41c5943785d3ab5de97309d1466b86141a3ce01d57a04aee",
-      "reason": "Step 6 shared logout failure regression alongside stale bootstrap protection. Guide local credential recovery after a terminal startup failure and retain reconnect for transient server failures. Hide shared content during an unresolved logout. Preserve the server identity, a safe exit and an explicit retry after a restart."
+      "importedSha256": "06e8147b09448798a1bc12cdf727506c6f67b22418b8442e15fc446020fa2647",
+      "reason": "Step 6 shared logout failure regression alongside stale bootstrap protection. Guide local credential recovery after a terminal startup failure and retain reconnect for transient server failures. Hide shared content during an unresolved logout. Preserve the server identity, a safe exit and an explicit retry after a restart. Show an explicit Mac Keychain action and keep protected views closed until native startup succeeds. Preserve legacy and shared recovery."
     },
     {
       "path": "apps/beta-web/src/context/AuthContext.tsx",
       "sourceSha256": "73c5ba6d49777ca3db6f5576f3a04414d5f06776db1f2259c8667c334a66b890",
-      "importedSha256": "c1b11cea163b79a27ff92190ecb695080456653afb06fe79c57a7060ca8859d7",
-      "reason": "Step 6 retains shared authenticated context when remote sign-out is unconfirmed; browser behavior unchanged. 13 December review. Keep workspace selection and sign-out reachable, invalidate denied conversation state and resolve exact record navigation or explain unavailability. Discard superseded workspace responses and refresh sensitive membership and grant metadata without reusing a cache. Lock failed sign-outs, retain scoped workspace roles and distinguish interrupted opens from an unknown creation result. Guide local credential recovery after a terminal startup failure and retain reconnect for transient server failures. Hide shared content during an unresolved logout. Preserve the server identity, a safe exit and an explicit retry after a restart. Match live identity and workspace before displaying the shell or prefetching. Keep grant changes and expired research data out of browser caches."
+      "importedSha256": "45bce4a1bded76485cca66afe3843e5cd22581d84bb229c3620311bb5f6d868f",
+      "reason": "Step 6 retains shared authenticated context when remote sign-out is unconfirmed; browser behavior unchanged. 13 December review. Keep workspace selection and sign-out reachable, invalidate denied conversation state and resolve exact record navigation or explain unavailability. Discard superseded workspace responses and refresh sensitive membership and grant metadata without reusing a cache. Lock failed sign-outs, retain scoped workspace roles and distinguish interrupted opens from an unknown creation result. Guide local credential recovery after a terminal startup failure and retain reconnect for transient server failures. Hide shared content during an unresolved logout. Preserve the server identity, a safe exit and an explicit retry after a restart. Match live identity and workspace before displaying the shell or prefetching. Keep grant changes and expired research data out of browser caches. Show an explicit Mac Keychain action and keep protected views closed until native startup succeeds. Preserve legacy and shared recovery."
     },
     {
       "path": "apps/beta-web/src/hooks/useAccessibleDialog.ts",
@@ -319,6 +319,18 @@
       "sourceSha256": "2fa92d9a206d1d3df88f8e161c95b509acf803ef178b1d8202b0aa64b92fc202",
       "importedSha256": "0c7b35072c0285e181744f8d46241eceab6968e01aeed06380c7ab4b2f176f19",
       "reason": "Step 4 preserve authoritative partial document processing state. 13 December 2026. Protect private conversation state, source links, selection handoff, cancellation and draft recovery across project, route and permission changes. Require revision-specific saves across web and native routes. Separate provenance or permission failure from a local save error. Check current grants and secondary evidence for Inbox, history and timeline operations. Require exact replay or conflict on reviewer edits and keep packet wording and impact in sync."
+    },
+    {
+      "path": "apps/beta-web/src/lib/webVitals.test.ts",
+      "sourceSha256": "e051e04a77fef20dcb920b1b0d793d2541feee8cec89df381a02848bd2bb9077",
+      "importedSha256": "914f2f8af3c9d4be1e180f6e6a766ed2af990a8db1772a7526adcfcf455f5039",
+      "reason": "Avoid starting performance reports as local desktop windows close while retaining active and browser reporting."
+    },
+    {
+      "path": "apps/beta-web/src/lib/webVitals.ts",
+      "sourceSha256": "9d95401de2a9c47f162fed3240580d87d679091f268c7837fa541e9d4a2a25b2",
+      "importedSha256": "9fab1201448bef43721cfda13ad9e1e616e748dc72ab17e44b85e3fcabbe2eed",
+      "reason": "Avoid starting performance reports as local desktop windows close while retaining active and browser reporting."
     },
     {
       "path": "apps/beta-web/src/main.tsx",

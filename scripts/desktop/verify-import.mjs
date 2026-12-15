@@ -1586,6 +1586,18 @@ for (const file of [
 ]) adjustments[file] = [adjustments[file],
   "Cancel abandoned workspace reads before fetch, fence session changes and stop outstanding communication reads on navigation. Keep live authorisation independent."
 ].filter(Boolean).join(" ");
+for (const file of [
+  "apps/beta-web/src/context/AuthContext.tsx",
+  "apps/beta-web/src/context/AuthContext.bootstrap.test.tsx"
+]) adjustments[file] = [adjustments[file],
+  "Show an explicit Mac Keychain action and keep protected views closed until native startup succeeds. Preserve legacy and shared recovery."
+].filter(Boolean).join(" ");
+for (const file of [
+  "apps/beta-web/src/lib/webVitals.ts",
+  "apps/beta-web/src/lib/webVitals.test.ts"
+]) adjustments[file] = [adjustments[file],
+  "Avoid starting performance reports as local desktop windows close while retaining active and browser reporting."
+].filter(Boolean).join(" ");
 for(const entry of manifest.files){
  if(entry.disposition!=='included')continue;
  if(!fs.existsSync(entry.path))throw new Error(`Missing imported source: ${entry.path}`);

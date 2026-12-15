@@ -1,11 +1,46 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { closeAcceptance, within } from "../scripts/desktop/acceptance-process.mjs";
+import { closeAcceptance, requestFirstUnlock, within } from "../scripts/desktop/acceptance-process.mjs";
 
 const executable = "/fixture/Orchestra";
 const profile = "/private/tmp/orchestra-step4-acceptance-abcDEF";
 const pending = () => new Promise(() => {});
+function firstUse(visible = true) {
+  const calls = [];
+  const consent = { first() { return this; } };
+  const button = {
+    or(other) {
+      assert.equal(other, consent);
+      return { first: () => ({ waitFor: async () => calls.push("ready") }) };
+    },
+    isVisible: async () => visible,
+    click: async () => calls.push("click"),
+    waitFor: async ({ state, timeout }) => {
+      assert.equal(state, "hidden");
+      assert.ok(timeout > 0 && timeout <= 480_000);
+      calls.push("operator");
+    }
+  };
+  return { calls, page: { getByRole(role, options) {
+    if (role === "checkbox") return consent;
+    assert.equal(role, "button");
+    assert.deepEqual(options, { name: "Continue to Keychain", exact: true });
+    return button;
+  } } };
+}
+test("attended smoke waits for the operator, automated smoke requests first use only once", async () => {
+  const manual = firstUse();
+  await requestFirstUnlock(manual.page, { attended: true });
+  assert.deepEqual(manual.calls, ["ready", "operator"]);
+  const automatic = firstUse();
+  await requestFirstUnlock(automatic.page);
+  assert.deepEqual(automatic.calls, ["ready", "click"]);
+  const existing = firstUse(false);
+  await requestFirstUnlock(existing.page, { attended: true });
+  assert.deepEqual(existing.calls, ["ready"]);
+});
+
 function fixture(stops = "SIGTERM") {
   const signals = [];
   const child = Object.assign(new EventEmitter(), {

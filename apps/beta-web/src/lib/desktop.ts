@@ -5,15 +5,16 @@ export type DesktopAiState={configured:boolean;preferences:DesktopAiPreferences|
 type DesktopAiBridge={inspect:()=>Promise<DesktopResult>;importKey:(input:{target:'generation'|'embedding';preferences:DesktopAiPreferences})=>Promise<DesktopResult>;test:(preferences:DesktopAiPreferences)=>Promise<DesktopResult>;discardDraft:(target?:'generation'|'embedding')=>Promise<DesktopResult>;configure:(preferences:DesktopAiPreferences)=>Promise<DesktopResult>;revoke:()=>Promise<DesktopResult>};
 export type SharedServer={id:string;name:string;origin:string;serverId:string};
 export type CredentialRecovery = "mac-keychain" | "system-credentials";
-type DesktopRuntimeStatus = { state: string; message: string; recovery?: CredentialRecovery };
+export type KeychainPhase = 'request' | 'waiting' | 'retry' | 'quitting';
+type DesktopRuntimeStatus = { state: string; message: string; recovery?: CredentialRecovery; keychain?: KeychainPhase };
 export class DesktopCredentialError extends Error {
-  constructor(readonly recovery: CredentialRecovery) {
+  constructor(readonly recovery: CredentialRecovery, readonly keychain?: KeychainPhase) {
     super("Orchestra could not unlock its protected credentials.");
   }
 }
 declare global {interface Window {
  orchestraShared?:{connection:SharedServer;close:()=>Promise<void>;copyText:(text:string)=>Promise<DesktopResult>;isOffline?:()=>boolean;onOfflineChange?:(notify:()=>void)=>()=>void};
- orchestra?:{shared?:{list:()=>Promise<DesktopResult>;connect:(input:{name:string;origin:string})=>Promise<DesktopResult>;open:(id:string)=>Promise<DesktopResult>;remove:(id:string)=>Promise<DesktopResult>};mcp?:{inspect:(input:{projectId:string;actorUserId:string;packId?:string;client?:string})=>Promise<DesktopResult>;pair:(input:unknown)=>Promise<DesktopResult>;revoke:(id:string)=>Promise<DesktopResult>};ai?:DesktopAiBridge;status:()=>Promise<DesktopRuntimeStatus>;waitForRuntime?:()=>Promise<DesktopRuntimeStatus>;bootstrap:()=>Promise<DesktopResult>;completeOnboarding:()=>Promise<DesktopResult>;downloadDocument?:(projectId:string,documentId:string,versionId:string)=>Promise<DesktopResult>}
+ orchestra?:{shared?:{list:()=>Promise<DesktopResult>;connect:(input:{name:string;origin:string})=>Promise<DesktopResult>;open:(id:string)=>Promise<DesktopResult>;remove:(id:string)=>Promise<DesktopResult>};mcp?:{inspect:(input:{projectId:string;actorUserId:string;packId?:string;client?:string})=>Promise<DesktopResult>;pair:(input:unknown)=>Promise<DesktopResult>;revoke:(id:string)=>Promise<DesktopResult>};ai?:DesktopAiBridge;status:()=>Promise<DesktopRuntimeStatus>;unlockKeychain?:()=>Promise<void>;waitForRuntime?:()=>Promise<DesktopRuntimeStatus>;bootstrap:()=>Promise<DesktopResult>;completeOnboarding:()=>Promise<DesktopResult>;downloadDocument?:(projectId:string,documentId:string,versionId:string)=>Promise<DesktopResult>}
 }}
 export class DesktopDocumentUnavailableError extends Error {
   readonly code = "source_access_changed";
@@ -58,6 +59,7 @@ export async function desktopBootstrap<T>(): Promise<T> {
         if (!result.ok) throw new Error(result.error?.message ?? 'Local bootstrap failed');
         return result.data as T;
       }
+      if (status.keychain) throw new DesktopCredentialError('mac-keychain', status.keychain);
       if (status.state === 'failed' && (status.recovery === 'mac-keychain' || status.recovery === 'system-credentials')) {
         throw new DesktopCredentialError(status.recovery);
       }

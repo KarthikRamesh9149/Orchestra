@@ -114,363 +114,365 @@ UI	UI-0112 Choose GitHub repository	apps/beta-web/src/components/settings/Shared
 UI	UI-0113 "Authorized GitHub repository"	apps/beta-web/src/components/settings/SharedGitHubRepositories.tsx	34	binding	connectors
 UI	UI-0114 Link selected repository	apps/beta-web/src/components/settings/SharedGitHubRepositories.tsx	35	binding	connectors
 UI	UI-0115 {`Switch workspace, current workspace ${activeProject.name}`}	apps/beta-web/src/components/shell/AppShell.tsx	24	binding	shell
-UI	UI-0116 Back to	apps/beta-web/src/components/shell/LinkedEvidence.tsx	37	binding	memory
-UI	UI-0117 Try again	apps/beta-web/src/components/shell/LinkedEvidence.tsx	43	binding	memory
-UI	UI-0118 Open cited document version	apps/beta-web/src/components/shell/LinkedEvidence.tsx	48	binding	memory
-UI	UI-0119 {item.label}	apps/beta-web/src/components/shell/NavRail.tsx	280	binding	shell
-UI	UI-0120 "New chat"	apps/beta-web/src/components/shell/NavRail.tsx	350	binding	shell
-UI	UI-0121 "Conversation history"	apps/beta-web/src/components/shell/NavRail.tsx	379	binding	shell
-UI	UI-0122 {conv.title || "Untitled chat"}	apps/beta-web/src/components/shell/NavRail.tsx	386	binding	shell
-UI	UI-0123 {`Delete chat ${conv.title}`}	apps/beta-web/src/components/shell/NavRail.tsx	407	binding	shell
-UI	UI-0124 {`Theme: ${themeLabel}`}	apps/beta-web/src/components/shell/NavRail.tsx	432	binding	shell
-UI	UI-0125 "Profile"	apps/beta-web/src/components/shell/NavRail.tsx	466	binding	shell
-UI	UI-0126 {isExpanded ? "Collapse navigation" : "Expand navigation"}	apps/beta-web/src/components/shell/NavRail.tsx	506	binding	shell
-UI	UI-0127 div: onClick	apps/beta-web/src/components/shell/NavRail.tsx	519	binding	shell
-UI	UI-0128 div: onClick	apps/beta-web/src/components/shell/NavRail.tsx	520	binding	shell
-UI	UI-0129 Close	apps/beta-web/src/components/shell/NavRail.tsx	525	binding	shell
-UI	UI-0130 NavLink: to, onClick	apps/beta-web/src/components/shell/NavRail.tsx	528	binding	shell
-UI	UI-0131 {`Delete chat ${conv.title || "Untitled chat"}`}	apps/beta-web/src/components/shell/NavRail.tsx	532	binding	shell
-UI	UI-0132 div: onClick	apps/beta-web/src/components/shell/NavRail.tsx	543	binding	shell
-UI	UI-0133 Cancel	apps/beta-web/src/components/shell/NavRail.tsx	562	binding	shell
-UI	UI-0134 button: onClick	apps/beta-web/src/components/shell/NavRail.tsx	563	binding	shell
-UI	UI-0135 Return to local	apps/beta-web/src/components/shell/SharedServerBanner.tsx	10	binding	sharing
-UI	UI-0136 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	156	binding	research
-UI	UI-0137 Link: to	apps/beta-web/src/components/socrates/DeepResearch.tsx	162	binding	research
-UI	UI-0138 a: href	apps/beta-web/src/components/socrates/DeepResearch.tsx	163	binding	research
-UI	UI-0139 {"Go to source " + ref}	apps/beta-web/src/components/socrates/DeepResearch.tsx	217	binding	research
-UI	UI-0140 select: onChange	apps/beta-web/src/components/socrates/DeepResearch.tsx	269	binding	research
-UI	UI-0141 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	274	binding	research
-UI	UI-0142 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	277	binding	research
-UI	UI-0143 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	364	binding	research
-UI	UI-0144 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	390	binding	research
-UI	UI-0145 Close	apps/beta-web/src/components/socrates/DeepResearch.tsx	391	binding	research
-UI	UI-0146 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	878	binding	research
-UI	UI-0147 {minimizeOnClose ? "Minimize Deep Research" : "Close Deep Research"}	apps/beta-web/src/components/socrates/DeepResearch.tsx	913	binding	research
-UI	UI-0148 Reopen last run	apps/beta-web/src/components/socrates/DeepResearch.tsx	931	binding	research
-UI	UI-0149 "e.g. auth flow reliability, onboarding drop-off, API latency issues"	apps/beta-web/src/components/socrates/DeepResearch.tsx	940	binding	research
-UI	UI-0150 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	953	binding	research
-UI	UI-0151 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	983	binding	research
-UI	UI-0152 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1004	binding	research
-UI	UI-0153 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1027	binding	research
-UI	UI-0154 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1046	binding	research
-UI	UI-0155 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1055	binding	research
-UI	UI-0156 Minimize	apps/beta-web/src/components/socrates/DeepResearch.tsx	1099	binding	research
-UI	UI-0157 Close	apps/beta-web/src/components/socrates/DeepResearch.tsx	1109	binding	research
-UI	UI-0158 Set up a new run	apps/beta-web/src/components/socrates/DeepResearch.tsx	1110	binding	research
-UI	UI-0159 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1128	binding	research
-UI	UI-0160 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1137	binding	research
-UI	UI-0161 DeepResearchResults: onToggleAction, onClose, onAddToMemory, onDownload, onDownloadFormatChange, onOpenSaved	apps/beta-web/src/components/socrates/DeepResearch.tsx	1144	binding	research
-UI	UI-0162 View	apps/beta-web/src/components/socrates/DeepResearch.tsx	1226	binding	research
-UI	UI-0163 "Run Deep Research"	apps/beta-web/src/components/socrates/DeepResearch.tsx	1243	binding	research
-UI	UI-0164 Retry	apps/beta-web/src/components/ui/OperationalStateNotice.tsx	41	binding	shell
-UI	UI-0165 {label}	apps/beta-web/src/components/ui/SocratesMarkdown.tsx	145	binding	chat
-UI	UI-0166 {label}	apps/beta-web/src/components/ui/SocratesMarkdown.tsx	146	binding	chat
-UI	UI-0167 "Dismiss notification"	apps/beta-web/src/components/ui/Toaster.tsx	52	binding	shell
-UI	UI-0168 Retry sign-out	apps/beta-web/src/context/AuthContext.tsx	387	binding	identity
-UI	UI-0169 Return to local	apps/beta-web/src/context/AuthContext.tsx	392	binding	identity
-UI	UI-0170 Check session	apps/beta-web/src/context/AuthContext.tsx	396	binding	identity
-UI	UI-0171 Retry connection	apps/beta-web/src/context/AuthContext.tsx	422	binding	identity
-UI	UI-0172 Add to chat	apps/beta-web/src/hooks/useAddSelectionToChat.tsx	52	binding	chat
-UI	UI-0173 {ariaLabel}	apps/beta-web/src/pages/ChatPage.tsx	355	binding	chat
-UI	UI-0174 {ariaLabel}	apps/beta-web/src/pages/ChatPage.tsx	365	binding	chat
-UI	UI-0175 button: onClick	apps/beta-web/src/pages/ChatPage.tsx	544	binding	chat
-UI	UI-0176 button: onClick	apps/beta-web/src/pages/ChatPage.tsx	590	binding	chat
-UI	UI-0177 "Mark answer helpful"	apps/beta-web/src/pages/ChatPage.tsx	607	binding	chat
-UI	UI-0178 "Report an answer problem"	apps/beta-web/src/pages/ChatPage.tsx	608	binding	chat
-UI	UI-0179 select: onChange	apps/beta-web/src/pages/ChatPage.tsx	611	binding	chat
-UI	UI-0180 "What should Socrates have said or cited?"	apps/beta-web/src/pages/ChatPage.tsx	611	binding	chat
-UI	UI-0181 Cancel	apps/beta-web/src/pages/ChatPage.tsx	611	binding	chat
-UI	UI-0182 button: onClick	apps/beta-web/src/pages/ChatPage.tsx	611	binding	chat
-UI	UI-0183 "Ask Socrates anything about your project…"	apps/beta-web/src/pages/ChatPage.tsx	724	binding	chat
-UI	UI-0184 {s === "All" ? "Search all project memory" : `Limit answers to ${s} evidence`}	apps/beta-web/src/pages/ChatPage.tsx	752	binding	chat
-UI	UI-0185 DeepResearchButton: onClick	apps/beta-web/src/pages/ChatPage.tsx	768	binding	chat
-UI	UI-0186 input: onChange	apps/beta-web/src/pages/ChatPage.tsx	772	binding	chat
-UI	UI-0187 {attachDisabled ? "Add a document after opening a project" : "Add a PDF or DOCX to project memory"}	apps/beta-web/src/pages/ChatPage.tsx	783	binding	chat
-UI	UI-0188 {isGenerating ? "Stop generating response" : "Send message"}	apps/beta-web/src/pages/ChatPage.tsx	797	binding	chat
-UI	UI-0189 motion.button: onFocus, onBlur, onClick, onMouseEnter, onMouseLeave	apps/beta-web/src/pages/ChatPage.tsx	869	binding	chat
-UI	UI-0190 ProjectChat: onRememberRun	apps/beta-web/src/pages/ChatPage.tsx	915	binding	chat
-UI	UI-0191 Retry history	apps/beta-web/src/pages/ChatPage.tsx	929	binding	chat
-UI	UI-0192 "Conversation and question"	apps/beta-web/src/pages/ChatPage.tsx	1706	binding	chat
-UI	UI-0193 div: onScroll	apps/beta-web/src/pages/ChatPage.tsx	1715	binding	chat
-UI	UI-0194 button: onClick	apps/beta-web/src/pages/ChatPage.tsx	1758	binding	chat
-UI	UI-0195 AssistantMessage: onSuggestion	apps/beta-web/src/pages/ChatPage.tsx	1765	binding	chat
-UI	UI-0196 Jump to latest	apps/beta-web/src/pages/ChatPage.tsx	1778	binding	chat
-UI	UI-0197 RotatingSuggestion: onSelect	apps/beta-web/src/pages/ChatPage.tsx	1786	binding	chat
-UI	UI-0198 button: onClick	apps/beta-web/src/pages/ChatPage.tsx	1800	binding	chat
-UI	UI-0199 Cancel upload	apps/beta-web/src/pages/ChatPage.tsx	1808	binding	chat
-UI	UI-0200 Check upload and retry	apps/beta-web/src/pages/ChatPage.tsx	1809	binding	chat
-UI	UI-0201 DeepResearchMinimizedPill: onView	apps/beta-web/src/pages/ChatPage.tsx	1811	binding	chat
-UI	UI-0202 ChatInput: onChange, onSend, onStop, onDeepResearch, onScopeChange, onAttach	apps/beta-web/src/pages/ChatPage.tsx	1817	binding	chat
-UI	UI-0203 DeepResearchModal: onRememberRun, onRunOpened, onConfigureNew, onClose, onMinimize, onElapsedChange, onPhaseChange	apps/beta-web/src/pages/ChatPage.tsx	1833	binding	chat
-UI	UI-0204 Choose another workspace	apps/beta-web/src/pages/ClientWorkspacePage.tsx	43	binding	shell
-UI	UI-0205 button: onClick	apps/beta-web/src/pages/ClientWorkspacePage.tsx	46	binding	shell
-UI	UI-0206 "Previous month"	apps/beta-web/src/pages/DashboardPage.tsx	112	binding	dashboard
-UI	UI-0207 "Next month"	apps/beta-web/src/pages/DashboardPage.tsx	116	binding	dashboard
-UI	UI-0208 {`Select ${MONTH_NAMES[month]} ${day}, ${year} · ${eventCount} event${eventCount === 1 ? "" : "s"}`}	apps/beta-web/src/pages/DashboardPage.tsx	139	binding	dashboard
-UI	UI-0209 MANAGE →	apps/beta-web/src/pages/DashboardPage.tsx	199	binding	dashboard
-UI	UI-0210 MiniCalendar: onSelect, onPrev, onNext	apps/beta-web/src/pages/DashboardPage.tsx	234	binding	dashboard
-UI	UI-0211 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	266	binding	dashboard
-UI	UI-0212 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	294	binding	dashboard
-UI	UI-0213 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	304	binding	dashboard
-UI	UI-0214 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	325	binding	dashboard
-UI	UI-0215 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	335	binding	dashboard
-UI	UI-0216 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	368	binding	dashboard
-UI	UI-0217 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	400	binding	dashboard
-UI	UI-0218 div: onClick	apps/beta-web/src/pages/DashboardPage.tsx	467	binding	dashboard
-UI	UI-0219 "Close subscription form"	apps/beta-web/src/pages/DashboardPage.tsx	472	binding	dashboard
-UI	UI-0220 form: onSubmit	apps/beta-web/src/pages/DashboardPage.tsx	474	binding	dashboard
-UI	UI-0221 "Service name"	apps/beta-web/src/pages/DashboardPage.tsx	475	binding	dashboard
-UI	UI-0222 "Category"	apps/beta-web/src/pages/DashboardPage.tsx	477	binding	dashboard
-UI	UI-0223 "Cost"	apps/beta-web/src/pages/DashboardPage.tsx	482	binding	dashboard
-UI	UI-0224 "Billing type"	apps/beta-web/src/pages/DashboardPage.tsx	484	binding	dashboard
-UI	UI-0225 "Status"	apps/beta-web/src/pages/DashboardPage.tsx	489	binding	dashboard
-UI	UI-0226 "Renewal date"	apps/beta-web/src/pages/DashboardPage.tsx	492	binding	dashboard
-UI	UI-0227 "Provider"	apps/beta-web/src/pages/DashboardPage.tsx	494	binding	dashboard
-UI	UI-0228 "External reference"	apps/beta-web/src/pages/DashboardPage.tsx	495	binding	dashboard
-UI	UI-0229 Cancel	apps/beta-web/src/pages/DashboardPage.tsx	498	binding	dashboard
-UI	UI-0230 button: input control	apps/beta-web/src/pages/DashboardPage.tsx	499	binding	dashboard
-UI	UI-0231 {`Open ${s.name} provider reference`}	apps/beta-web/src/pages/DashboardPage.tsx	548	binding	dashboard
-UI	UI-0232 {`Edit ${s.name}`}	apps/beta-web/src/pages/DashboardPage.tsx	561	binding	dashboard
-UI	UI-0233 {`Delete ${s.name}`}	apps/beta-web/src/pages/DashboardPage.tsx	562	binding	dashboard
-UI	UI-0234 + Add Subscription	apps/beta-web/src/pages/DashboardPage.tsx	569	binding	dashboard
-UI	UI-0235 OperationalStateNotice: onRetry	apps/beta-web/src/pages/DashboardPage.tsx	683	binding	dashboard
-UI	UI-0236 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	700	binding	dashboard
-UI	UI-0237 SubscriptionsCard: onAddSub, onEdit, onDelete	apps/beta-web/src/pages/DashboardPage.tsx	716	binding	dashboard
-UI	UI-0238 SubscriptionModal: onClose, onSave	apps/beta-web/src/pages/DashboardPage.tsx	721	binding	dashboard
-UI	UI-0239 Try again	apps/beta-web/src/pages/DeliveryPage.tsx	153	binding	delivery
-UI	UI-0240 Refresh	apps/beta-web/src/pages/DeliveryPage.tsx	160	binding	delivery
-UI	UI-0241 WeeklyBriefPanel: onGenerate	apps/beta-web/src/pages/DeliveryPage.tsx	165	binding	delivery
-UI	UI-0242 AgentPreflightPanel: onPrompt, onAgent, onRun, onUnavailable	apps/beta-web/src/pages/DeliveryPage.tsx	166	binding	delivery
-UI	UI-0243 AgentPostflightPanel: onRun	apps/beta-web/src/pages/DeliveryPage.tsx	168	binding	delivery
-UI	UI-0244 TargetLink: href	apps/beta-web/src/pages/DeliveryPage.tsx	187	binding	delivery
-UI	UI-0245 TargetLink: href	apps/beta-web/src/pages/DeliveryPage.tsx	211	binding	delivery
-UI	UI-0246 button: onClick	apps/beta-web/src/pages/DeliveryPage.tsx	216	binding	delivery
-UI	UI-0247 TargetLink: href	apps/beta-web/src/pages/DeliveryPage.tsx	219	binding	delivery
-UI	UI-0248 "Describe the exact task the agent should implement…"	apps/beta-web/src/pages/DeliveryPage.tsx	224	binding	delivery
-UI	UI-0249 select: onChange	apps/beta-web/src/pages/DeliveryPage.tsx	225	binding	delivery
-UI	UI-0250 button: onClick	apps/beta-web/src/pages/DeliveryPage.tsx	225	binding	delivery
-UI	UI-0251 TargetLink: href	apps/beta-web/src/pages/DeliveryPage.tsx	228	binding	delivery
-UI	UI-0252 TargetLink: href	apps/beta-web/src/pages/DeliveryPage.tsx	228	binding	delivery
+UI	UI-0116 button: onClick	apps/beta-web/src/components/shell/KeychainAccess.tsx	59	binding	shell
+UI	UI-0117 Back to	apps/beta-web/src/components/shell/LinkedEvidence.tsx	37	binding	memory
+UI	UI-0118 Try again	apps/beta-web/src/components/shell/LinkedEvidence.tsx	43	binding	memory
+UI	UI-0119 Open cited document version	apps/beta-web/src/components/shell/LinkedEvidence.tsx	48	binding	memory
+UI	UI-0120 {item.label}	apps/beta-web/src/components/shell/NavRail.tsx	280	binding	shell
+UI	UI-0121 "New chat"	apps/beta-web/src/components/shell/NavRail.tsx	350	binding	shell
+UI	UI-0122 "Conversation history"	apps/beta-web/src/components/shell/NavRail.tsx	379	binding	shell
+UI	UI-0123 {conv.title || "Untitled chat"}	apps/beta-web/src/components/shell/NavRail.tsx	386	binding	shell
+UI	UI-0124 {`Delete chat ${conv.title}`}	apps/beta-web/src/components/shell/NavRail.tsx	407	binding	shell
+UI	UI-0125 {`Theme: ${themeLabel}`}	apps/beta-web/src/components/shell/NavRail.tsx	432	binding	shell
+UI	UI-0126 "Profile"	apps/beta-web/src/components/shell/NavRail.tsx	466	binding	shell
+UI	UI-0127 {isExpanded ? "Collapse navigation" : "Expand navigation"}	apps/beta-web/src/components/shell/NavRail.tsx	506	binding	shell
+UI	UI-0128 div: onClick	apps/beta-web/src/components/shell/NavRail.tsx	519	binding	shell
+UI	UI-0129 div: onClick	apps/beta-web/src/components/shell/NavRail.tsx	520	binding	shell
+UI	UI-0130 Close	apps/beta-web/src/components/shell/NavRail.tsx	525	binding	shell
+UI	UI-0131 NavLink: to, onClick	apps/beta-web/src/components/shell/NavRail.tsx	528	binding	shell
+UI	UI-0132 {`Delete chat ${conv.title || "Untitled chat"}`}	apps/beta-web/src/components/shell/NavRail.tsx	532	binding	shell
+UI	UI-0133 div: onClick	apps/beta-web/src/components/shell/NavRail.tsx	543	binding	shell
+UI	UI-0134 Cancel	apps/beta-web/src/components/shell/NavRail.tsx	562	binding	shell
+UI	UI-0135 button: onClick	apps/beta-web/src/components/shell/NavRail.tsx	563	binding	shell
+UI	UI-0136 Return to local	apps/beta-web/src/components/shell/SharedServerBanner.tsx	10	binding	sharing
+UI	UI-0137 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	156	binding	research
+UI	UI-0138 Link: to	apps/beta-web/src/components/socrates/DeepResearch.tsx	162	binding	research
+UI	UI-0139 a: href	apps/beta-web/src/components/socrates/DeepResearch.tsx	163	binding	research
+UI	UI-0140 {"Go to source " + ref}	apps/beta-web/src/components/socrates/DeepResearch.tsx	217	binding	research
+UI	UI-0141 select: onChange	apps/beta-web/src/components/socrates/DeepResearch.tsx	269	binding	research
+UI	UI-0142 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	274	binding	research
+UI	UI-0143 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	277	binding	research
+UI	UI-0144 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	364	binding	research
+UI	UI-0145 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	390	binding	research
+UI	UI-0146 Close	apps/beta-web/src/components/socrates/DeepResearch.tsx	391	binding	research
+UI	UI-0147 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	878	binding	research
+UI	UI-0148 {minimizeOnClose ? "Minimize Deep Research" : "Close Deep Research"}	apps/beta-web/src/components/socrates/DeepResearch.tsx	913	binding	research
+UI	UI-0149 Reopen last run	apps/beta-web/src/components/socrates/DeepResearch.tsx	931	binding	research
+UI	UI-0150 "e.g. auth flow reliability, onboarding drop-off, API latency issues"	apps/beta-web/src/components/socrates/DeepResearch.tsx	940	binding	research
+UI	UI-0151 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	953	binding	research
+UI	UI-0152 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	983	binding	research
+UI	UI-0153 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1004	binding	research
+UI	UI-0154 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1027	binding	research
+UI	UI-0155 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1046	binding	research
+UI	UI-0156 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1055	binding	research
+UI	UI-0157 Minimize	apps/beta-web/src/components/socrates/DeepResearch.tsx	1099	binding	research
+UI	UI-0158 Close	apps/beta-web/src/components/socrates/DeepResearch.tsx	1109	binding	research
+UI	UI-0159 Set up a new run	apps/beta-web/src/components/socrates/DeepResearch.tsx	1110	binding	research
+UI	UI-0160 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1128	binding	research
+UI	UI-0161 button: onClick	apps/beta-web/src/components/socrates/DeepResearch.tsx	1137	binding	research
+UI	UI-0162 DeepResearchResults: onToggleAction, onClose, onAddToMemory, onDownload, onDownloadFormatChange, onOpenSaved	apps/beta-web/src/components/socrates/DeepResearch.tsx	1144	binding	research
+UI	UI-0163 View	apps/beta-web/src/components/socrates/DeepResearch.tsx	1226	binding	research
+UI	UI-0164 "Run Deep Research"	apps/beta-web/src/components/socrates/DeepResearch.tsx	1243	binding	research
+UI	UI-0165 Retry	apps/beta-web/src/components/ui/OperationalStateNotice.tsx	41	binding	shell
+UI	UI-0166 {label}	apps/beta-web/src/components/ui/SocratesMarkdown.tsx	145	binding	chat
+UI	UI-0167 {label}	apps/beta-web/src/components/ui/SocratesMarkdown.tsx	146	binding	chat
+UI	UI-0168 "Dismiss notification"	apps/beta-web/src/components/ui/Toaster.tsx	52	binding	shell
+UI	UI-0169 Retry sign-out	apps/beta-web/src/context/AuthContext.tsx	394	binding	identity
+UI	UI-0170 Return to local	apps/beta-web/src/context/AuthContext.tsx	399	binding	identity
+UI	UI-0171 Check session	apps/beta-web/src/context/AuthContext.tsx	403	binding	identity
+UI	UI-0172 KeychainAccess: onResume	apps/beta-web/src/context/AuthContext.tsx	426	binding	identity
+UI	UI-0173 Retry connection	apps/beta-web/src/context/AuthContext.tsx	434	binding	identity
+UI	UI-0174 Add to chat	apps/beta-web/src/hooks/useAddSelectionToChat.tsx	52	binding	chat
+UI	UI-0175 {ariaLabel}	apps/beta-web/src/pages/ChatPage.tsx	355	binding	chat
+UI	UI-0176 {ariaLabel}	apps/beta-web/src/pages/ChatPage.tsx	365	binding	chat
+UI	UI-0177 button: onClick	apps/beta-web/src/pages/ChatPage.tsx	544	binding	chat
+UI	UI-0178 button: onClick	apps/beta-web/src/pages/ChatPage.tsx	590	binding	chat
+UI	UI-0179 "Mark answer helpful"	apps/beta-web/src/pages/ChatPage.tsx	607	binding	chat
+UI	UI-0180 "Report an answer problem"	apps/beta-web/src/pages/ChatPage.tsx	608	binding	chat
+UI	UI-0181 select: onChange	apps/beta-web/src/pages/ChatPage.tsx	611	binding	chat
+UI	UI-0182 "What should Socrates have said or cited?"	apps/beta-web/src/pages/ChatPage.tsx	611	binding	chat
+UI	UI-0183 Cancel	apps/beta-web/src/pages/ChatPage.tsx	611	binding	chat
+UI	UI-0184 button: onClick	apps/beta-web/src/pages/ChatPage.tsx	611	binding	chat
+UI	UI-0185 "Ask Socrates anything about your project…"	apps/beta-web/src/pages/ChatPage.tsx	724	binding	chat
+UI	UI-0186 {s === "All" ? "Search all project memory" : `Limit answers to ${s} evidence`}	apps/beta-web/src/pages/ChatPage.tsx	752	binding	chat
+UI	UI-0187 DeepResearchButton: onClick	apps/beta-web/src/pages/ChatPage.tsx	768	binding	chat
+UI	UI-0188 input: onChange	apps/beta-web/src/pages/ChatPage.tsx	772	binding	chat
+UI	UI-0189 {attachDisabled ? "Add a document after opening a project" : "Add a PDF or DOCX to project memory"}	apps/beta-web/src/pages/ChatPage.tsx	783	binding	chat
+UI	UI-0190 {isGenerating ? "Stop generating response" : "Send message"}	apps/beta-web/src/pages/ChatPage.tsx	797	binding	chat
+UI	UI-0191 motion.button: onFocus, onBlur, onClick, onMouseEnter, onMouseLeave	apps/beta-web/src/pages/ChatPage.tsx	869	binding	chat
+UI	UI-0192 ProjectChat: onRememberRun	apps/beta-web/src/pages/ChatPage.tsx	915	binding	chat
+UI	UI-0193 Retry history	apps/beta-web/src/pages/ChatPage.tsx	929	binding	chat
+UI	UI-0194 "Conversation and question"	apps/beta-web/src/pages/ChatPage.tsx	1706	binding	chat
+UI	UI-0195 div: onScroll	apps/beta-web/src/pages/ChatPage.tsx	1715	binding	chat
+UI	UI-0196 button: onClick	apps/beta-web/src/pages/ChatPage.tsx	1758	binding	chat
+UI	UI-0197 AssistantMessage: onSuggestion	apps/beta-web/src/pages/ChatPage.tsx	1765	binding	chat
+UI	UI-0198 Jump to latest	apps/beta-web/src/pages/ChatPage.tsx	1778	binding	chat
+UI	UI-0199 RotatingSuggestion: onSelect	apps/beta-web/src/pages/ChatPage.tsx	1786	binding	chat
+UI	UI-0200 button: onClick	apps/beta-web/src/pages/ChatPage.tsx	1800	binding	chat
+UI	UI-0201 Cancel upload	apps/beta-web/src/pages/ChatPage.tsx	1808	binding	chat
+UI	UI-0202 Check upload and retry	apps/beta-web/src/pages/ChatPage.tsx	1809	binding	chat
+UI	UI-0203 DeepResearchMinimizedPill: onView	apps/beta-web/src/pages/ChatPage.tsx	1811	binding	chat
+UI	UI-0204 ChatInput: onChange, onSend, onStop, onDeepResearch, onScopeChange, onAttach	apps/beta-web/src/pages/ChatPage.tsx	1817	binding	chat
+UI	UI-0205 DeepResearchModal: onRememberRun, onRunOpened, onConfigureNew, onClose, onMinimize, onElapsedChange, onPhaseChange	apps/beta-web/src/pages/ChatPage.tsx	1833	binding	chat
+UI	UI-0206 Choose another workspace	apps/beta-web/src/pages/ClientWorkspacePage.tsx	43	binding	shell
+UI	UI-0207 button: onClick	apps/beta-web/src/pages/ClientWorkspacePage.tsx	46	binding	shell
+UI	UI-0208 "Previous month"	apps/beta-web/src/pages/DashboardPage.tsx	112	binding	dashboard
+UI	UI-0209 "Next month"	apps/beta-web/src/pages/DashboardPage.tsx	116	binding	dashboard
+UI	UI-0210 {`Select ${MONTH_NAMES[month]} ${day}, ${year} · ${eventCount} event${eventCount === 1 ? "" : "s"}`}	apps/beta-web/src/pages/DashboardPage.tsx	139	binding	dashboard
+UI	UI-0211 MANAGE →	apps/beta-web/src/pages/DashboardPage.tsx	199	binding	dashboard
+UI	UI-0212 MiniCalendar: onSelect, onPrev, onNext	apps/beta-web/src/pages/DashboardPage.tsx	234	binding	dashboard
+UI	UI-0213 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	266	binding	dashboard
+UI	UI-0214 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	294	binding	dashboard
+UI	UI-0215 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	304	binding	dashboard
+UI	UI-0216 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	325	binding	dashboard
+UI	UI-0217 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	335	binding	dashboard
+UI	UI-0218 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	368	binding	dashboard
+UI	UI-0219 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	400	binding	dashboard
+UI	UI-0220 div: onClick	apps/beta-web/src/pages/DashboardPage.tsx	467	binding	dashboard
+UI	UI-0221 "Close subscription form"	apps/beta-web/src/pages/DashboardPage.tsx	472	binding	dashboard
+UI	UI-0222 form: onSubmit	apps/beta-web/src/pages/DashboardPage.tsx	474	binding	dashboard
+UI	UI-0223 "Service name"	apps/beta-web/src/pages/DashboardPage.tsx	475	binding	dashboard
+UI	UI-0224 "Category"	apps/beta-web/src/pages/DashboardPage.tsx	477	binding	dashboard
+UI	UI-0225 "Cost"	apps/beta-web/src/pages/DashboardPage.tsx	482	binding	dashboard
+UI	UI-0226 "Billing type"	apps/beta-web/src/pages/DashboardPage.tsx	484	binding	dashboard
+UI	UI-0227 "Status"	apps/beta-web/src/pages/DashboardPage.tsx	489	binding	dashboard
+UI	UI-0228 "Renewal date"	apps/beta-web/src/pages/DashboardPage.tsx	492	binding	dashboard
+UI	UI-0229 "Provider"	apps/beta-web/src/pages/DashboardPage.tsx	494	binding	dashboard
+UI	UI-0230 "External reference"	apps/beta-web/src/pages/DashboardPage.tsx	495	binding	dashboard
+UI	UI-0231 Cancel	apps/beta-web/src/pages/DashboardPage.tsx	498	binding	dashboard
+UI	UI-0232 button: input control	apps/beta-web/src/pages/DashboardPage.tsx	499	binding	dashboard
+UI	UI-0233 {`Open ${s.name} provider reference`}	apps/beta-web/src/pages/DashboardPage.tsx	548	binding	dashboard
+UI	UI-0234 {`Edit ${s.name}`}	apps/beta-web/src/pages/DashboardPage.tsx	561	binding	dashboard
+UI	UI-0235 {`Delete ${s.name}`}	apps/beta-web/src/pages/DashboardPage.tsx	562	binding	dashboard
+UI	UI-0236 + Add Subscription	apps/beta-web/src/pages/DashboardPage.tsx	569	binding	dashboard
+UI	UI-0237 OperationalStateNotice: onRetry	apps/beta-web/src/pages/DashboardPage.tsx	683	binding	dashboard
+UI	UI-0238 button: onClick	apps/beta-web/src/pages/DashboardPage.tsx	700	binding	dashboard
+UI	UI-0239 SubscriptionsCard: onAddSub, onEdit, onDelete	apps/beta-web/src/pages/DashboardPage.tsx	716	binding	dashboard
+UI	UI-0240 SubscriptionModal: onClose, onSave	apps/beta-web/src/pages/DashboardPage.tsx	721	binding	dashboard
+UI	UI-0241 Try again	apps/beta-web/src/pages/DeliveryPage.tsx	153	binding	delivery
+UI	UI-0242 Refresh	apps/beta-web/src/pages/DeliveryPage.tsx	160	binding	delivery
+UI	UI-0243 WeeklyBriefPanel: onGenerate	apps/beta-web/src/pages/DeliveryPage.tsx	165	binding	delivery
+UI	UI-0244 AgentPreflightPanel: onPrompt, onAgent, onRun, onUnavailable	apps/beta-web/src/pages/DeliveryPage.tsx	166	binding	delivery
+UI	UI-0245 AgentPostflightPanel: onRun	apps/beta-web/src/pages/DeliveryPage.tsx	168	binding	delivery
+UI	UI-0246 TargetLink: href	apps/beta-web/src/pages/DeliveryPage.tsx	187	binding	delivery
+UI	UI-0247 TargetLink: href	apps/beta-web/src/pages/DeliveryPage.tsx	211	binding	delivery
+UI	UI-0248 button: onClick	apps/beta-web/src/pages/DeliveryPage.tsx	216	binding	delivery
+UI	UI-0249 TargetLink: href	apps/beta-web/src/pages/DeliveryPage.tsx	219	binding	delivery
+UI	UI-0250 "Describe the exact task the agent should implement…"	apps/beta-web/src/pages/DeliveryPage.tsx	224	binding	delivery
+UI	UI-0251 select: onChange	apps/beta-web/src/pages/DeliveryPage.tsx	225	binding	delivery
+UI	UI-0252 button: onClick	apps/beta-web/src/pages/DeliveryPage.tsx	225	binding	delivery
 UI	UI-0253 TargetLink: href	apps/beta-web/src/pages/DeliveryPage.tsx	228	binding	delivery
-UI	UI-0254 PackActions: onUnavailable	apps/beta-web/src/pages/DeliveryPage.tsx	231	binding	delivery
-UI	UI-0255 Open PR	apps/beta-web/src/pages/DeliveryPage.tsx	239	binding	delivery
-UI	UI-0256 button: onClick	apps/beta-web/src/pages/DeliveryPage.tsx	239	binding	delivery
-UI	UI-0257 {name + " (opens in a new tab)"}	apps/beta-web/src/pages/DeliveryPage.tsx	253	binding	delivery
-UI	UI-0258 {name}	apps/beta-web/src/pages/DeliveryPage.tsx	257	binding	delivery
-UI	UI-0259 Copy for	apps/beta-web/src/pages/DeliveryPage.tsx	350	binding	delivery
-UI	UI-0260 Download Markdown	apps/beta-web/src/pages/DeliveryPage.tsx	353	binding	delivery
-UI	UI-0261 button: onClick	apps/beta-web/src/pages/DeliveryPage.tsx	356	binding	delivery
-UI	UI-0262 Retry startup	apps/beta-web/src/pages/DesktopOnboardingPage.tsx	27	binding	shell
-UI	UI-0263 I understand how local storage and optional AI processing work.	apps/beta-web/src/pages/DesktopOnboardingPage.tsx	47	binding	shell
-UI	UI-0264 button: onClick	apps/beta-web/src/pages/DesktopOnboardingPage.tsx	51	binding	shell
-UI	UI-0265 Quote passage	apps/beta-web/src/pages/LiveDocViewerPage.tsx	104	binding	truth
-UI	UI-0266 div: onKeyDown	apps/beta-web/src/pages/LiveDocViewerPage.tsx	108	binding	truth
-UI	UI-0267 "Text to quote"	apps/beta-web/src/pages/LiveDocViewerPage.tsx	112	binding	truth
-UI	UI-0268 button: onClick	apps/beta-web/src/pages/LiveDocViewerPage.tsx	121	binding	truth
-UI	UI-0269 Cancel	apps/beta-web/src/pages/LiveDocViewerPage.tsx	123	binding	truth
-UI	UI-0270 Open source list	apps/beta-web/src/pages/LiveDocViewerPage.tsx	156	binding	truth
-UI	UI-0271 section: onMouseUp, onKeyUp, onBlur	apps/beta-web/src/pages/LiveDocViewerPage.tsx	380	binding	truth
-UI	UI-0272 Back to source list	apps/beta-web/src/pages/LiveDocViewerPage.tsx	393	binding	truth
-UI	UI-0273 Open current document	apps/beta-web/src/pages/LiveDocViewerPage.tsx	405	binding	truth
-UI	UI-0274 button: onClick	apps/beta-web/src/pages/LiveDocViewerPage.tsx	408	binding	truth
-UI	UI-0275 button: onClick	apps/beta-web/src/pages/LiveDocViewerPage.tsx	422	binding	truth
-UI	UI-0276 button: onClick	apps/beta-web/src/pages/LiveDocViewerPage.tsx	437	binding	truth
-UI	UI-0277 Previous sections	apps/beta-web/src/pages/LiveDocViewerPage.tsx	443	binding	truth
-UI	UI-0278 Next sections	apps/beta-web/src/pages/LiveDocViewerPage.tsx	444	binding	truth
-UI	UI-0279 Return to cited passage	apps/beta-web/src/pages/LiveDocViewerPage.tsx	445	binding	truth
-UI	UI-0280 Reopen current document	apps/beta-web/src/pages/LiveDocViewerPage.tsx	447	binding	truth
-UI	UI-0281 Try again	apps/beta-web/src/pages/LiveDocViewerPage.tsx	459	binding	truth
-UI	UI-0282 Open source list	apps/beta-web/src/pages/LiveDocViewerPage.tsx	460	binding	truth
-UI	UI-0283 PdfStylePreview: onQuote	apps/beta-web/src/pages/LiveDocViewerPage.tsx	471	binding	truth
-UI	UI-0284 PassageQuote: onQuote	apps/beta-web/src/pages/LiveDocViewerPage.tsx	502	binding	truth
-UI	UI-0285 PassageQuote: onQuote	apps/beta-web/src/pages/LiveDocViewerPage.tsx	556	binding	truth
-UI	UI-0286 button: onClick	apps/beta-web/src/pages/LoginPage.tsx	144	binding	identity
-UI	UI-0287 form: onSubmit	apps/beta-web/src/pages/LoginPage.tsx	162	binding	identity
-UI	UI-0288 I have an account	apps/beta-web/src/pages/LoginPage.tsx	165	binding	identity
-UI	UI-0289 I'm new to Orchestra	apps/beta-web/src/pages/LoginPage.tsx	176	binding	identity
-UI	UI-0290 Field: onChange	apps/beta-web/src/pages/LoginPage.tsx	192	binding	identity
-UI	UI-0291 Field: onChange	apps/beta-web/src/pages/LoginPage.tsx	193	binding	identity
-UI	UI-0292 Field: onChange	apps/beta-web/src/pages/LoginPage.tsx	194	binding	identity
-UI	UI-0293 Field: onChange	apps/beta-web/src/pages/LoginPage.tsx	199	binding	identity
-UI	UI-0294 Field: onChange	apps/beta-web/src/pages/LoginPage.tsx	202	binding	identity
-UI	UI-0295 "ABC234"	apps/beta-web/src/pages/LoginPage.tsx	204	binding	identity
-UI	UI-0296 Field: onChange	apps/beta-web/src/pages/LoginPage.tsx	212	binding	identity
-UI	UI-0297 Field: onChange	apps/beta-web/src/pages/LoginPage.tsx	220	binding	identity
-UI	UI-0298 {placeholder}	apps/beta-web/src/pages/LoginPage.tsx	272	binding	identity
-UI	UI-0299 ← Project Memory	apps/beta-web/src/pages/MemoryContextPage.tsx	47	binding	research
-UI	UI-0300 "Dismiss notification"	apps/beta-web/src/pages/MemoryPage.tsx	81	binding	memory
-UI	UI-0301 div: onDragOver, onDragLeave, onDrop	apps/beta-web/src/pages/MemoryPage.tsx	319	binding	memory
-UI	UI-0302 Stop upload	apps/beta-web/src/pages/MemoryPage.tsx	344	binding	memory
-UI	UI-0303 Remove ✕	apps/beta-web/src/pages/MemoryPage.tsx	361	binding	memory
-UI	UI-0304 Choose File	apps/beta-web/src/pages/MemoryPage.tsx	379	binding	memory
-UI	UI-0305 input: onChange	apps/beta-web/src/pages/MemoryPage.tsx	389	binding	memory
-UI	UI-0306 Upload	apps/beta-web/src/pages/MemoryPage.tsx	401	binding	memory
-UI	UI-0307 div: onClick, onKeyDown	apps/beta-web/src/pages/MemoryPage.tsx	456	binding	memory
-UI	UI-0308 {`Open actions for ${doc.name}`}	apps/beta-web/src/pages/MemoryPage.tsx	457	binding	memory
-UI	UI-0309 button: onClick	apps/beta-web/src/pages/MemoryPage.tsx	471	binding	memory
-UI	UI-0310 Remove from memory	apps/beta-web/src/pages/MemoryPage.tsx	476	binding	memory
-UI	UI-0311 motion.div: onClick	apps/beta-web/src/pages/MemoryPage.tsx	498	binding	memory
-UI	UI-0312 div: onClick	apps/beta-web/src/pages/MemoryPage.tsx	533	binding	memory
-UI	UI-0313 DocMenu: onRemove, onDownload, onRetry	apps/beta-web/src/pages/MemoryPage.tsx	548	binding	memory
-UI	UI-0314 div: onClick	apps/beta-web/src/pages/MemoryPage.tsx	556	binding	memory
-UI	UI-0315 Cancel	apps/beta-web/src/pages/MemoryPage.tsx	566	binding	memory
-UI	UI-0316 button: onClick	apps/beta-web/src/pages/MemoryPage.tsx	567	binding	memory
-UI	UI-0317 button: onClick	apps/beta-web/src/pages/MemoryPage.tsx	646	binding	memory
-UI	UI-0318 "Slack unavailable"	apps/beta-web/src/pages/MemoryPage.tsx	656	binding	memory
-UI	UI-0319 {`Open ${thread.subject ?? "untitled thread"} from ${providerLabel(thread.provider)}`}	apps/beta-web/src/pages/MemoryPage.tsx	740	binding	memory
-UI	UI-0320 Open Integrations →	apps/beta-web/src/pages/MemoryPage.tsx	764	binding	memory
-UI	UI-0321 Check access again	apps/beta-web/src/pages/MemoryPage.tsx	1223	binding	memory
-UI	UI-0322 Reload documents	apps/beta-web/src/pages/MemoryPage.tsx	1227	binding	memory
-UI	UI-0323 Retry document status	apps/beta-web/src/pages/MemoryPage.tsx	1231	binding	memory
-UI	UI-0324 Branches	apps/beta-web/src/pages/MemoryPage.tsx	1257	binding	memory
-UI	UI-0325 Source list	apps/beta-web/src/pages/MemoryPage.tsx	1258	binding	memory
-UI	UI-0326 "Choose project"	apps/beta-web/src/pages/MemoryPage.tsx	1262	binding	memory
-UI	UI-0327 OperationalStateNotice: onRetry	apps/beta-web/src/pages/MemoryPage.tsx	1272	binding	memory
-UI	UI-0328 MemoryBranches: onSources	apps/beta-web/src/pages/MemoryPage.tsx	1275	binding	memory
-UI	UI-0329 Add documents	apps/beta-web/src/pages/MemoryPage.tsx	1279	binding	memory
-UI	UI-0330 LiveDocSection: onClose	apps/beta-web/src/pages/MemoryPage.tsx	1282	binding	memory
-UI	UI-0331 Open document	apps/beta-web/src/pages/MemoryPage.tsx	1295	binding	memory
-UI	UI-0332 DropZone: onReadDenied, onUploaded	apps/beta-web/src/pages/MemoryPage.tsx	1315	binding	memory
-UI	UI-0333 "Search sources or ask Socrates"	apps/beta-web/src/pages/MemoryPage.tsx	1325	binding	memory
-UI	UI-0334 button: onClick, onKeyDown	apps/beta-web/src/pages/MemoryPage.tsx	1356	binding	memory
-UI	UI-0335 OperationalStateNotice: onRetry	apps/beta-web/src/pages/MemoryPage.tsx	1402	binding	memory
-UI	UI-0336 DocCard: onRemove, onDownload, onRetry	apps/beta-web/src/pages/MemoryPage.tsx	1412	binding	memory
-UI	UI-0337 Show loaded docs →	apps/beta-web/src/pages/MemoryPage.tsx	1423	binding	memory
-UI	UI-0338 button: onClick	apps/beta-web/src/pages/MemoryPage.tsx	1427	binding	memory
-UI	UI-0339 CommunicationsPanel: onConnect	apps/beta-web/src/pages/MemoryPage.tsx	1439	binding	memory
-UI	UI-0340 Toast: onClose	apps/beta-web/src/pages/MemoryPage.tsx	1455	binding	memory
-UI	UI-0341 button: onClick, onKeyDown	apps/beta-web/src/pages/MemoryTimelinePage.tsx	42	binding	timeline
-UI	UI-0342 Navigate: to	apps/beta-web/src/pages/OnboardingPage.tsx	4	binding	shell
-UI	UI-0343 OperationalStateNotice: onRetry	apps/beta-web/src/pages/SettingsPage.tsx	217	binding	settings
-UI	UI-0344 {`Sync ${intg.name}`}	apps/beta-web/src/pages/SettingsPage.tsx	249	binding	settings
-UI	UI-0345 {`Disconnect ${intg.name}`}	apps/beta-web/src/pages/SettingsPage.tsx	261	binding	settings
-UI	UI-0346 {`Connect ${intg.name}`}	apps/beta-web/src/pages/SettingsPage.tsx	273	binding	settings
-UI	UI-0347 {`${intg.name} unavailable`}	apps/beta-web/src/pages/SettingsPage.tsx	285	binding	settings
-UI	UI-0348 SharedGitHubRepositories: onChanged	apps/beta-web/src/pages/SettingsPage.tsx	295	binding	settings
-UI	UI-0349 OperationalStateNotice: onRetry	apps/beta-web/src/pages/SettingsPage.tsx	327	binding	settings
-UI	UI-0350 WorkspaceNotice: onRetry	apps/beta-web/src/pages/SettingsPage.tsx	341	binding	settings
-UI	UI-0351 WorkspacePanel: onDenied	apps/beta-web/src/pages/SettingsPage.tsx	342	binding	settings
-UI	UI-0352 "Workspace name"	apps/beta-web/src/pages/SettingsPage.tsx	559	binding	settings
-UI	UI-0353 Cancel	apps/beta-web/src/pages/SettingsPage.tsx	578	binding	settings
-UI	UI-0354 button: onClick	apps/beta-web/src/pages/SettingsPage.tsx	579	binding	settings
-UI	UI-0355 Edit	apps/beta-web/src/pages/SettingsPage.tsx	582	binding	settings
-UI	UI-0356 {copied ? "Workspace slug copied" : "Copy workspace slug"}	apps/beta-web/src/pages/SettingsPage.tsx	590	binding	settings
-UI	UI-0357 {isDesktop()?"Invitations require a shared workspace, not a local installation.":undefined}	apps/beta-web/src/pages/SettingsPage.tsx	606	binding	settings
-UI	UI-0358 "Invite email"	apps/beta-web/src/pages/SettingsPage.tsx	615	binding	settings
-UI	UI-0359 "Invite role"	apps/beta-web/src/pages/SettingsPage.tsx	623	binding	settings
-UI	UI-0360 Allow truth approval	apps/beta-web/src/pages/SettingsPage.tsx	628	binding	settings
-UI	UI-0361 button: onClick	apps/beta-web/src/pages/SettingsPage.tsx	629	binding	settings
-UI	UI-0362 {`Role for ${m.name}`}	apps/beta-web/src/pages/SettingsPage.tsx	647	binding	settings
-UI	UI-0363 button: onClick	apps/beta-web/src/pages/SettingsPage.tsx	659	binding	settings
-UI	UI-0364 {`Remove ${m.name}`}	apps/beta-web/src/pages/SettingsPage.tsx	661	binding	settings
-UI	UI-0365 Copy	apps/beta-web/src/pages/SettingsPage.tsx	671	binding	settings
-UI	UI-0366 Revoke	apps/beta-web/src/pages/SettingsPage.tsx	685	binding	settings
-UI	UI-0367 button: onClick	apps/beta-web/src/pages/SettingsPage.tsx	837	binding	settings
-UI	UI-0368 button: onClick	apps/beta-web/src/pages/SettingsPage.tsx	884	binding	settings
-UI	UI-0369 Revoke	apps/beta-web/src/pages/SettingsPage.tsx	931	binding	settings
-UI	UI-0370 Revoke all other sessions	apps/beta-web/src/pages/SettingsPage.tsx	945	binding	settings
-UI	UI-0371 form: onSubmit	apps/beta-web/src/pages/SettingsPage.tsx	955	binding	settings
-UI	UI-0372 "Current password"	apps/beta-web/src/pages/SettingsPage.tsx	958	binding	settings
-UI	UI-0373 "New password"	apps/beta-web/src/pages/SettingsPage.tsx	958	binding	settings
-UI	UI-0374 "Confirm new password"	apps/beta-web/src/pages/SettingsPage.tsx	958	binding	settings
-UI	UI-0375 button: input control	apps/beta-web/src/pages/SettingsPage.tsx	959	binding	settings
-UI	UI-0376 Clear All ✕	apps/beta-web/src/pages/TimelinePage.tsx	221	binding	timeline
-UI	UI-0377 ✕	apps/beta-web/src/pages/TimelinePage.tsx	232	binding	timeline
-UI	UI-0378 + Stack Another	apps/beta-web/src/pages/TimelinePage.tsx	238	binding	timeline
-UI	UI-0379 button: onClick	apps/beta-web/src/pages/TimelinePage.tsx	249	binding	timeline
-UI	UI-0380 Clear filters	apps/beta-web/src/pages/TimelinePage.tsx	273	binding	timeline
-UI	UI-0381 {`Link to ${event.title}`}	apps/beta-web/src/pages/TimelinePage.tsx	340	binding	timeline
-UI	UI-0382 Review proposal	apps/beta-web/src/pages/TimelinePage.tsx	362	binding	timeline
-UI	UI-0383 div: onClick	apps/beta-web/src/pages/TimelinePage.tsx	419	binding	timeline
-UI	UI-0384 "Close add event"	apps/beta-web/src/pages/TimelinePage.tsx	434	binding	timeline
-UI	UI-0385 form: onSubmit	apps/beta-web/src/pages/TimelinePage.tsx	439	binding	timeline
-UI	UI-0386 "Event title"	apps/beta-web/src/pages/TimelinePage.tsx	440	binding	timeline
-UI	UI-0387 "Event description"	apps/beta-web/src/pages/TimelinePage.tsx	448	binding	timeline
-UI	UI-0388 button: onClick	apps/beta-web/src/pages/TimelinePage.tsx	466	binding	timeline
-UI	UI-0389 "Manual reference"	apps/beta-web/src/pages/TimelinePage.tsx	482	binding	timeline
-UI	UI-0390 Cancel	apps/beta-web/src/pages/TimelinePage.tsx	490	binding	timeline
-UI	UI-0391 button: input control	apps/beta-web/src/pages/TimelinePage.tsx	498	binding	timeline
-UI	UI-0392 Clear filters	apps/beta-web/src/pages/TimelinePage.tsx	526	binding	timeline
-UI	UI-0393 div: onKeyDown	apps/beta-web/src/pages/TimelinePage.tsx	620	binding	timeline
-UI	UI-0394 button: onMouseDown, onClick	apps/beta-web/src/pages/TimelinePage.tsx	621	binding	timeline
-UI	UI-0395 "Timeline source filter"	apps/beta-web/src/pages/TimelinePage.tsx	638	binding	timeline
-UI	UI-0396 button: onClick	apps/beta-web/src/pages/TimelinePage.tsx	648	binding	timeline
-UI	UI-0397 EventCard: onSelect	apps/beta-web/src/pages/TimelinePage.tsx	736	binding	timeline
-UI	UI-0398 EventCard: onSelect	apps/beta-web/src/pages/TimelinePage.tsx	798	binding	timeline
-UI	UI-0399 EventCard: onSelect	apps/beta-web/src/pages/TimelinePage.tsx	834	binding	timeline
-UI	UI-0400 button: onClick	apps/beta-web/src/pages/TimelinePage.tsx	1092	binding	timeline
-UI	UI-0401 SourceFilter: onChange	apps/beta-web/src/pages/TimelinePage.tsx	1109	binding	timeline
-UI	UI-0402 Add Event	apps/beta-web/src/pages/TimelinePage.tsx	1111	binding	timeline
-UI	UI-0403 Clear event link	apps/beta-web/src/pages/TimelinePage.tsx	1135	binding	timeline
-UI	UI-0404 FilterChipsBar: onRemove, onClearAll, onAddChip	apps/beta-web/src/pages/TimelinePage.tsx	1142	binding	timeline
-UI	UI-0405 OperationalStateNotice: onRetry	apps/beta-web/src/pages/TimelinePage.tsx	1154	binding	timeline
-UI	UI-0406 SliceEmptyState: onClearFilters	apps/beta-web/src/pages/TimelinePage.tsx	1170	binding	timeline
-UI	UI-0407 EmptyState: onClear	apps/beta-web/src/pages/TimelinePage.tsx	1172	binding	timeline
-UI	UI-0408 TimelineList: onSelectEvent	apps/beta-web/src/pages/TimelinePage.tsx	1179	binding	timeline
-UI	UI-0409 AddEventModal: onClose, onSubmit	apps/beta-web/src/pages/TimelinePage.tsx	1195	binding	timeline
-UI	UI-0410 Truth Inbox	apps/beta-web/src/pages/TruthChangePacketPage.tsx	242	binding	truth
-UI	UI-0411 Check access again	apps/beta-web/src/pages/TruthChangePacketPage.tsx	246	binding	truth
-UI	UI-0412 Try again	apps/beta-web/src/pages/TruthChangePacketPage.tsx	248	binding	truth
-UI	UI-0413 Truth Inbox	apps/beta-web/src/pages/TruthChangePacketPage.tsx	270	binding	truth
-UI	UI-0414 Ask Socrates	apps/beta-web/src/pages/TruthChangePacketPage.tsx	306	binding	truth
-UI	UI-0415 button: onClick	apps/beta-web/src/pages/TruthChangePacketPage.tsx	310	binding	truth
-UI	UI-0416 button: input control	apps/beta-web/src/pages/TruthChangePacketPage.tsx	311	binding	truth
-UI	UI-0417 DecisionComposer: onNote, onUntil, onConfirm	apps/beta-web/src/pages/TruthChangePacketPage.tsx	321	binding	truth
-UI	UI-0418 Retry trace	apps/beta-web/src/pages/TruthChangePacketPage.tsx	349	binding	truth
-UI	UI-0419 DeliveryTracePanel: onReceipt	apps/beta-web/src/pages/TruthChangePacketPage.tsx	351	binding	truth
-UI	UI-0420 button: onClick	apps/beta-web/src/pages/TruthChangePacketPage.tsx	369	binding	truth
-UI	UI-0421 a: href	apps/beta-web/src/pages/TruthChangePacketPage.tsx	398	binding	truth
-UI	UI-0422 Link: to	apps/beta-web/src/pages/TruthChangePacketPage.tsx	401	binding	truth
-UI	UI-0423 {`${resolved.label}: ${item.label}`}	apps/beta-web/src/pages/TruthChangePacketPage.tsx	433	binding	truth
-UI	UI-0424 {`${resolved.label}: ${item.label}`}	apps/beta-web/src/pages/TruthChangePacketPage.tsx	433	binding	truth
-UI	UI-0425 a: href	apps/beta-web/src/pages/TruthChangePacketPage.tsx	450	binding	truth
-UI	UI-0426 Link: to	apps/beta-web/src/pages/TruthChangePacketPage.tsx	450	binding	truth
-UI	UI-0427 Link: to	apps/beta-web/src/pages/TruthChangePacketPage.tsx	455	binding	truth
-UI	UI-0428 ReviewConfirmation: onConfirm	apps/beta-web/src/pages/TruthChangePacketPage.tsx	474	binding	truth
-UI	UI-0429 "Clarification request"	apps/beta-web/src/pages/TruthChangePacketPage.tsx	483	binding	truth
-UI	UI-0430 Until	apps/beta-web/src/pages/TruthChangePacketPage.tsx	487	binding	truth
-UI	UI-0431 button: onClick	apps/beta-web/src/pages/TruthInboxPage.tsx	293	binding	truth
-UI	UI-0432 "Refresh review queue"	apps/beta-web/src/pages/TruthInboxPage.tsx	295	binding	truth
-UI	UI-0433 Filter	apps/beta-web/src/pages/TruthInboxPage.tsx	296	binding	truth
-UI	UI-0434 FilterSelect: onChange	apps/beta-web/src/pages/TruthInboxPage.tsx	302	binding	truth
-UI	UI-0435 FilterSelect: onChange	apps/beta-web/src/pages/TruthInboxPage.tsx	303	binding	truth
-UI	UI-0436 FilterSelect: onChange	apps/beta-web/src/pages/TruthInboxPage.tsx	304	binding	truth
-UI	UI-0437 FilterSelect: onChange	apps/beta-web/src/pages/TruthInboxPage.tsx	305	binding	truth
-UI	UI-0438 FilterSelect: onChange	apps/beta-web/src/pages/TruthInboxPage.tsx	306	binding	truth
-UI	UI-0439 Try again	apps/beta-web/src/pages/TruthInboxPage.tsx	312	binding	truth
-UI	UI-0440 Link: to	apps/beta-web/src/pages/TruthInboxPage.tsx	326	binding	truth
-UI	UI-0441 Link: to	apps/beta-web/src/pages/TruthInboxPage.tsx	329	binding	truth
-UI	UI-0442 {`Owner for ${item.title}`}	apps/beta-web/src/pages/TruthInboxPage.tsx	337	binding	truth
-UI	UI-0443 ActionButton: onClick	apps/beta-web/src/pages/TruthInboxPage.tsx	359	binding	truth
-UI	UI-0444 ActionButton: onClick	apps/beta-web/src/pages/TruthInboxPage.tsx	360	binding	truth
-UI	UI-0445 ActionButton: onClick	apps/beta-web/src/pages/TruthInboxPage.tsx	363	binding	truth
-UI	UI-0446 ActionComposer: onNote, onUntil, onSubmit	apps/beta-web/src/pages/TruthInboxPage.tsx	372	binding	truth
-UI	UI-0447 button: onClick	apps/beta-web/src/pages/TruthInboxPage.tsx	395	binding	truth
-UI	UI-0448 ↗	apps/beta-web/src/pages/TruthInboxPage.tsx	423	binding	truth
-UI	UI-0449 ↗	apps/beta-web/src/pages/TruthInboxPage.tsx	425	binding	truth
-UI	UI-0450 ↗	apps/beta-web/src/pages/TruthInboxPage.tsx	425	binding	truth
-UI	UI-0451 {label}	apps/beta-web/src/pages/TruthInboxPage.tsx	430	binding	truth
-UI	UI-0452 a: href	apps/beta-web/src/pages/TruthInboxPage.tsx	435	binding	truth
-UI	UI-0453 Link: to	apps/beta-web/src/pages/TruthInboxPage.tsx	435	binding	truth
-UI	UI-0454 button: input control	apps/beta-web/src/pages/TruthInboxPage.tsx	442	binding	truth
-UI	UI-0455 ReviewConfirmation: onConfirm	apps/beta-web/src/pages/TruthInboxPage.tsx	453	binding	truth
-UI	UI-0456 {mode === "clarification" ? "Clarification request" : "Dismissal reason"}	apps/beta-web/src/pages/TruthInboxPage.tsx	462	binding	truth
-UI	UI-0457 Until	apps/beta-web/src/pages/TruthInboxPage.tsx	467	binding	truth
-UI	UI-0458 {label}	apps/beta-web/src/pages/TruthReviewConfirmation.tsx	55	binding	truth
-UI	UI-0459 button: onClick	apps/beta-web/src/pages/TruthReviewConfirmation.tsx	82	binding	truth
-UI	UI-0460 Cancel	apps/beta-web/src/pages/TruthReviewConfirmation.tsx	88	binding	truth
-UI	UI-0461 button: onClick	apps/beta-web/src/pages/WatchtowerPage.tsx	95	binding	delivery
-UI	UI-0462 Create review item	apps/beta-web/src/pages/WatchtowerPage.tsx	121	binding	delivery
-UI	UI-0463 Promote to timeline	apps/beta-web/src/pages/WatchtowerPage.tsx	121	binding	delivery
-UI	UI-0464 Dismiss	apps/beta-web/src/pages/WatchtowerPage.tsx	121	binding	delivery
-UI	UI-0465 Open timeline	apps/beta-web/src/pages/WatchtowerPage.tsx	121	binding	delivery
-UI	UI-0466 button: onClick	apps/beta-web/src/pages/WorkspacesPage.tsx	143	binding	shell
-UI	UI-0467 motion.button: onClick, onPointerEnter, onFocus	apps/beta-web/src/pages/WorkspacesPage.tsx	173	binding	shell
-UI	UI-0468 Retry opening	apps/beta-web/src/pages/WorkspacesPage.tsx	222	binding	shell
-UI	UI-0469 Refresh list	apps/beta-web/src/pages/WorkspacesPage.tsx	227	binding	shell
-UI	UI-0470 form: onSubmit	apps/beta-web/src/pages/WorkspacesPage.tsx	234	binding	shell
-UI	UI-0471 "Enter a product or team name"	apps/beta-web/src/pages/WorkspacesPage.tsx	237	binding	shell
-UI	UI-0472 button: input control	apps/beta-web/src/pages/WorkspacesPage.tsx	246	binding	shell
+UI	UI-0254 TargetLink: href	apps/beta-web/src/pages/DeliveryPage.tsx	228	binding	delivery
+UI	UI-0255 TargetLink: href	apps/beta-web/src/pages/DeliveryPage.tsx	228	binding	delivery
+UI	UI-0256 PackActions: onUnavailable	apps/beta-web/src/pages/DeliveryPage.tsx	231	binding	delivery
+UI	UI-0257 Open PR	apps/beta-web/src/pages/DeliveryPage.tsx	239	binding	delivery
+UI	UI-0258 button: onClick	apps/beta-web/src/pages/DeliveryPage.tsx	239	binding	delivery
+UI	UI-0259 {name + " (opens in a new tab)"}	apps/beta-web/src/pages/DeliveryPage.tsx	253	binding	delivery
+UI	UI-0260 {name}	apps/beta-web/src/pages/DeliveryPage.tsx	257	binding	delivery
+UI	UI-0261 Copy for	apps/beta-web/src/pages/DeliveryPage.tsx	350	binding	delivery
+UI	UI-0262 Download Markdown	apps/beta-web/src/pages/DeliveryPage.tsx	353	binding	delivery
+UI	UI-0263 button: onClick	apps/beta-web/src/pages/DeliveryPage.tsx	356	binding	delivery
+UI	UI-0264 Retry startup	apps/beta-web/src/pages/DesktopOnboardingPage.tsx	27	binding	shell
+UI	UI-0265 I understand how local storage and optional AI processing work.	apps/beta-web/src/pages/DesktopOnboardingPage.tsx	47	binding	shell
+UI	UI-0266 button: onClick	apps/beta-web/src/pages/DesktopOnboardingPage.tsx	51	binding	shell
+UI	UI-0267 Quote passage	apps/beta-web/src/pages/LiveDocViewerPage.tsx	104	binding	truth
+UI	UI-0268 div: onKeyDown	apps/beta-web/src/pages/LiveDocViewerPage.tsx	108	binding	truth
+UI	UI-0269 "Text to quote"	apps/beta-web/src/pages/LiveDocViewerPage.tsx	112	binding	truth
+UI	UI-0270 button: onClick	apps/beta-web/src/pages/LiveDocViewerPage.tsx	121	binding	truth
+UI	UI-0271 Cancel	apps/beta-web/src/pages/LiveDocViewerPage.tsx	123	binding	truth
+UI	UI-0272 Open source list	apps/beta-web/src/pages/LiveDocViewerPage.tsx	156	binding	truth
+UI	UI-0273 section: onMouseUp, onKeyUp, onBlur	apps/beta-web/src/pages/LiveDocViewerPage.tsx	380	binding	truth
+UI	UI-0274 Back to source list	apps/beta-web/src/pages/LiveDocViewerPage.tsx	393	binding	truth
+UI	UI-0275 Open current document	apps/beta-web/src/pages/LiveDocViewerPage.tsx	405	binding	truth
+UI	UI-0276 button: onClick	apps/beta-web/src/pages/LiveDocViewerPage.tsx	408	binding	truth
+UI	UI-0277 button: onClick	apps/beta-web/src/pages/LiveDocViewerPage.tsx	422	binding	truth
+UI	UI-0278 button: onClick	apps/beta-web/src/pages/LiveDocViewerPage.tsx	437	binding	truth
+UI	UI-0279 Previous sections	apps/beta-web/src/pages/LiveDocViewerPage.tsx	443	binding	truth
+UI	UI-0280 Next sections	apps/beta-web/src/pages/LiveDocViewerPage.tsx	444	binding	truth
+UI	UI-0281 Return to cited passage	apps/beta-web/src/pages/LiveDocViewerPage.tsx	445	binding	truth
+UI	UI-0282 Reopen current document	apps/beta-web/src/pages/LiveDocViewerPage.tsx	447	binding	truth
+UI	UI-0283 Try again	apps/beta-web/src/pages/LiveDocViewerPage.tsx	459	binding	truth
+UI	UI-0284 Open source list	apps/beta-web/src/pages/LiveDocViewerPage.tsx	460	binding	truth
+UI	UI-0285 PdfStylePreview: onQuote	apps/beta-web/src/pages/LiveDocViewerPage.tsx	471	binding	truth
+UI	UI-0286 PassageQuote: onQuote	apps/beta-web/src/pages/LiveDocViewerPage.tsx	502	binding	truth
+UI	UI-0287 PassageQuote: onQuote	apps/beta-web/src/pages/LiveDocViewerPage.tsx	556	binding	truth
+UI	UI-0288 button: onClick	apps/beta-web/src/pages/LoginPage.tsx	144	binding	identity
+UI	UI-0289 form: onSubmit	apps/beta-web/src/pages/LoginPage.tsx	162	binding	identity
+UI	UI-0290 I have an account	apps/beta-web/src/pages/LoginPage.tsx	165	binding	identity
+UI	UI-0291 I'm new to Orchestra	apps/beta-web/src/pages/LoginPage.tsx	176	binding	identity
+UI	UI-0292 Field: onChange	apps/beta-web/src/pages/LoginPage.tsx	192	binding	identity
+UI	UI-0293 Field: onChange	apps/beta-web/src/pages/LoginPage.tsx	193	binding	identity
+UI	UI-0294 Field: onChange	apps/beta-web/src/pages/LoginPage.tsx	194	binding	identity
+UI	UI-0295 Field: onChange	apps/beta-web/src/pages/LoginPage.tsx	199	binding	identity
+UI	UI-0296 Field: onChange	apps/beta-web/src/pages/LoginPage.tsx	202	binding	identity
+UI	UI-0297 "ABC234"	apps/beta-web/src/pages/LoginPage.tsx	204	binding	identity
+UI	UI-0298 Field: onChange	apps/beta-web/src/pages/LoginPage.tsx	212	binding	identity
+UI	UI-0299 Field: onChange	apps/beta-web/src/pages/LoginPage.tsx	220	binding	identity
+UI	UI-0300 {placeholder}	apps/beta-web/src/pages/LoginPage.tsx	272	binding	identity
+UI	UI-0301 ← Project Memory	apps/beta-web/src/pages/MemoryContextPage.tsx	47	binding	research
+UI	UI-0302 "Dismiss notification"	apps/beta-web/src/pages/MemoryPage.tsx	81	binding	memory
+UI	UI-0303 div: onDragOver, onDragLeave, onDrop	apps/beta-web/src/pages/MemoryPage.tsx	319	binding	memory
+UI	UI-0304 Stop upload	apps/beta-web/src/pages/MemoryPage.tsx	344	binding	memory
+UI	UI-0305 Remove ✕	apps/beta-web/src/pages/MemoryPage.tsx	361	binding	memory
+UI	UI-0306 Choose File	apps/beta-web/src/pages/MemoryPage.tsx	379	binding	memory
+UI	UI-0307 input: onChange	apps/beta-web/src/pages/MemoryPage.tsx	389	binding	memory
+UI	UI-0308 Upload	apps/beta-web/src/pages/MemoryPage.tsx	401	binding	memory
+UI	UI-0309 div: onClick, onKeyDown	apps/beta-web/src/pages/MemoryPage.tsx	456	binding	memory
+UI	UI-0310 {`Open actions for ${doc.name}`}	apps/beta-web/src/pages/MemoryPage.tsx	457	binding	memory
+UI	UI-0311 button: onClick	apps/beta-web/src/pages/MemoryPage.tsx	471	binding	memory
+UI	UI-0312 Remove from memory	apps/beta-web/src/pages/MemoryPage.tsx	476	binding	memory
+UI	UI-0313 motion.div: onClick	apps/beta-web/src/pages/MemoryPage.tsx	498	binding	memory
+UI	UI-0314 div: onClick	apps/beta-web/src/pages/MemoryPage.tsx	533	binding	memory
+UI	UI-0315 DocMenu: onRemove, onDownload, onRetry	apps/beta-web/src/pages/MemoryPage.tsx	548	binding	memory
+UI	UI-0316 div: onClick	apps/beta-web/src/pages/MemoryPage.tsx	556	binding	memory
+UI	UI-0317 Cancel	apps/beta-web/src/pages/MemoryPage.tsx	566	binding	memory
+UI	UI-0318 button: onClick	apps/beta-web/src/pages/MemoryPage.tsx	567	binding	memory
+UI	UI-0319 button: onClick	apps/beta-web/src/pages/MemoryPage.tsx	646	binding	memory
+UI	UI-0320 "Slack unavailable"	apps/beta-web/src/pages/MemoryPage.tsx	656	binding	memory
+UI	UI-0321 {`Open ${thread.subject ?? "untitled thread"} from ${providerLabel(thread.provider)}`}	apps/beta-web/src/pages/MemoryPage.tsx	740	binding	memory
+UI	UI-0322 Open Integrations →	apps/beta-web/src/pages/MemoryPage.tsx	764	binding	memory
+UI	UI-0323 Check access again	apps/beta-web/src/pages/MemoryPage.tsx	1223	binding	memory
+UI	UI-0324 Reload documents	apps/beta-web/src/pages/MemoryPage.tsx	1227	binding	memory
+UI	UI-0325 Retry document status	apps/beta-web/src/pages/MemoryPage.tsx	1231	binding	memory
+UI	UI-0326 Branches	apps/beta-web/src/pages/MemoryPage.tsx	1257	binding	memory
+UI	UI-0327 Source list	apps/beta-web/src/pages/MemoryPage.tsx	1258	binding	memory
+UI	UI-0328 "Choose project"	apps/beta-web/src/pages/MemoryPage.tsx	1262	binding	memory
+UI	UI-0329 OperationalStateNotice: onRetry	apps/beta-web/src/pages/MemoryPage.tsx	1272	binding	memory
+UI	UI-0330 MemoryBranches: onSources	apps/beta-web/src/pages/MemoryPage.tsx	1275	binding	memory
+UI	UI-0331 Add documents	apps/beta-web/src/pages/MemoryPage.tsx	1279	binding	memory
+UI	UI-0332 LiveDocSection: onClose	apps/beta-web/src/pages/MemoryPage.tsx	1282	binding	memory
+UI	UI-0333 Open document	apps/beta-web/src/pages/MemoryPage.tsx	1295	binding	memory
+UI	UI-0334 DropZone: onReadDenied, onUploaded	apps/beta-web/src/pages/MemoryPage.tsx	1315	binding	memory
+UI	UI-0335 "Search sources or ask Socrates"	apps/beta-web/src/pages/MemoryPage.tsx	1325	binding	memory
+UI	UI-0336 button: onClick, onKeyDown	apps/beta-web/src/pages/MemoryPage.tsx	1356	binding	memory
+UI	UI-0337 OperationalStateNotice: onRetry	apps/beta-web/src/pages/MemoryPage.tsx	1402	binding	memory
+UI	UI-0338 DocCard: onRemove, onDownload, onRetry	apps/beta-web/src/pages/MemoryPage.tsx	1412	binding	memory
+UI	UI-0339 Show loaded docs →	apps/beta-web/src/pages/MemoryPage.tsx	1423	binding	memory
+UI	UI-0340 button: onClick	apps/beta-web/src/pages/MemoryPage.tsx	1427	binding	memory
+UI	UI-0341 CommunicationsPanel: onConnect	apps/beta-web/src/pages/MemoryPage.tsx	1439	binding	memory
+UI	UI-0342 Toast: onClose	apps/beta-web/src/pages/MemoryPage.tsx	1455	binding	memory
+UI	UI-0343 button: onClick, onKeyDown	apps/beta-web/src/pages/MemoryTimelinePage.tsx	42	binding	timeline
+UI	UI-0344 Navigate: to	apps/beta-web/src/pages/OnboardingPage.tsx	4	binding	shell
+UI	UI-0345 OperationalStateNotice: onRetry	apps/beta-web/src/pages/SettingsPage.tsx	217	binding	settings
+UI	UI-0346 {`Sync ${intg.name}`}	apps/beta-web/src/pages/SettingsPage.tsx	249	binding	settings
+UI	UI-0347 {`Disconnect ${intg.name}`}	apps/beta-web/src/pages/SettingsPage.tsx	261	binding	settings
+UI	UI-0348 {`Connect ${intg.name}`}	apps/beta-web/src/pages/SettingsPage.tsx	273	binding	settings
+UI	UI-0349 {`${intg.name} unavailable`}	apps/beta-web/src/pages/SettingsPage.tsx	285	binding	settings
+UI	UI-0350 SharedGitHubRepositories: onChanged	apps/beta-web/src/pages/SettingsPage.tsx	295	binding	settings
+UI	UI-0351 OperationalStateNotice: onRetry	apps/beta-web/src/pages/SettingsPage.tsx	327	binding	settings
+UI	UI-0352 WorkspaceNotice: onRetry	apps/beta-web/src/pages/SettingsPage.tsx	341	binding	settings
+UI	UI-0353 WorkspacePanel: onDenied	apps/beta-web/src/pages/SettingsPage.tsx	342	binding	settings
+UI	UI-0354 "Workspace name"	apps/beta-web/src/pages/SettingsPage.tsx	559	binding	settings
+UI	UI-0355 Cancel	apps/beta-web/src/pages/SettingsPage.tsx	578	binding	settings
+UI	UI-0356 button: onClick	apps/beta-web/src/pages/SettingsPage.tsx	579	binding	settings
+UI	UI-0357 Edit	apps/beta-web/src/pages/SettingsPage.tsx	582	binding	settings
+UI	UI-0358 {copied ? "Workspace slug copied" : "Copy workspace slug"}	apps/beta-web/src/pages/SettingsPage.tsx	590	binding	settings
+UI	UI-0359 {isDesktop()?"Invitations require a shared workspace, not a local installation.":undefined}	apps/beta-web/src/pages/SettingsPage.tsx	606	binding	settings
+UI	UI-0360 "Invite email"	apps/beta-web/src/pages/SettingsPage.tsx	615	binding	settings
+UI	UI-0361 "Invite role"	apps/beta-web/src/pages/SettingsPage.tsx	623	binding	settings
+UI	UI-0362 Allow truth approval	apps/beta-web/src/pages/SettingsPage.tsx	628	binding	settings
+UI	UI-0363 button: onClick	apps/beta-web/src/pages/SettingsPage.tsx	629	binding	settings
+UI	UI-0364 {`Role for ${m.name}`}	apps/beta-web/src/pages/SettingsPage.tsx	647	binding	settings
+UI	UI-0365 button: onClick	apps/beta-web/src/pages/SettingsPage.tsx	659	binding	settings
+UI	UI-0366 {`Remove ${m.name}`}	apps/beta-web/src/pages/SettingsPage.tsx	661	binding	settings
+UI	UI-0367 Copy	apps/beta-web/src/pages/SettingsPage.tsx	671	binding	settings
+UI	UI-0368 Revoke	apps/beta-web/src/pages/SettingsPage.tsx	685	binding	settings
+UI	UI-0369 button: onClick	apps/beta-web/src/pages/SettingsPage.tsx	837	binding	settings
+UI	UI-0370 button: onClick	apps/beta-web/src/pages/SettingsPage.tsx	884	binding	settings
+UI	UI-0371 Revoke	apps/beta-web/src/pages/SettingsPage.tsx	931	binding	settings
+UI	UI-0372 Revoke all other sessions	apps/beta-web/src/pages/SettingsPage.tsx	945	binding	settings
+UI	UI-0373 form: onSubmit	apps/beta-web/src/pages/SettingsPage.tsx	955	binding	settings
+UI	UI-0374 "Current password"	apps/beta-web/src/pages/SettingsPage.tsx	958	binding	settings
+UI	UI-0375 "New password"	apps/beta-web/src/pages/SettingsPage.tsx	958	binding	settings
+UI	UI-0376 "Confirm new password"	apps/beta-web/src/pages/SettingsPage.tsx	958	binding	settings
+UI	UI-0377 button: input control	apps/beta-web/src/pages/SettingsPage.tsx	959	binding	settings
+UI	UI-0378 Clear All ✕	apps/beta-web/src/pages/TimelinePage.tsx	221	binding	timeline
+UI	UI-0379 ✕	apps/beta-web/src/pages/TimelinePage.tsx	232	binding	timeline
+UI	UI-0380 + Stack Another	apps/beta-web/src/pages/TimelinePage.tsx	238	binding	timeline
+UI	UI-0381 button: onClick	apps/beta-web/src/pages/TimelinePage.tsx	249	binding	timeline
+UI	UI-0382 Clear filters	apps/beta-web/src/pages/TimelinePage.tsx	273	binding	timeline
+UI	UI-0383 {`Link to ${event.title}`}	apps/beta-web/src/pages/TimelinePage.tsx	340	binding	timeline
+UI	UI-0384 Review proposal	apps/beta-web/src/pages/TimelinePage.tsx	362	binding	timeline
+UI	UI-0385 div: onClick	apps/beta-web/src/pages/TimelinePage.tsx	419	binding	timeline
+UI	UI-0386 "Close add event"	apps/beta-web/src/pages/TimelinePage.tsx	434	binding	timeline
+UI	UI-0387 form: onSubmit	apps/beta-web/src/pages/TimelinePage.tsx	439	binding	timeline
+UI	UI-0388 "Event title"	apps/beta-web/src/pages/TimelinePage.tsx	440	binding	timeline
+UI	UI-0389 "Event description"	apps/beta-web/src/pages/TimelinePage.tsx	448	binding	timeline
+UI	UI-0390 button: onClick	apps/beta-web/src/pages/TimelinePage.tsx	466	binding	timeline
+UI	UI-0391 "Manual reference"	apps/beta-web/src/pages/TimelinePage.tsx	482	binding	timeline
+UI	UI-0392 Cancel	apps/beta-web/src/pages/TimelinePage.tsx	490	binding	timeline
+UI	UI-0393 button: input control	apps/beta-web/src/pages/TimelinePage.tsx	498	binding	timeline
+UI	UI-0394 Clear filters	apps/beta-web/src/pages/TimelinePage.tsx	526	binding	timeline
+UI	UI-0395 div: onKeyDown	apps/beta-web/src/pages/TimelinePage.tsx	620	binding	timeline
+UI	UI-0396 button: onMouseDown, onClick	apps/beta-web/src/pages/TimelinePage.tsx	621	binding	timeline
+UI	UI-0397 "Timeline source filter"	apps/beta-web/src/pages/TimelinePage.tsx	638	binding	timeline
+UI	UI-0398 button: onClick	apps/beta-web/src/pages/TimelinePage.tsx	648	binding	timeline
+UI	UI-0399 EventCard: onSelect	apps/beta-web/src/pages/TimelinePage.tsx	736	binding	timeline
+UI	UI-0400 EventCard: onSelect	apps/beta-web/src/pages/TimelinePage.tsx	798	binding	timeline
+UI	UI-0401 EventCard: onSelect	apps/beta-web/src/pages/TimelinePage.tsx	834	binding	timeline
+UI	UI-0402 button: onClick	apps/beta-web/src/pages/TimelinePage.tsx	1092	binding	timeline
+UI	UI-0403 SourceFilter: onChange	apps/beta-web/src/pages/TimelinePage.tsx	1109	binding	timeline
+UI	UI-0404 Add Event	apps/beta-web/src/pages/TimelinePage.tsx	1111	binding	timeline
+UI	UI-0405 Clear event link	apps/beta-web/src/pages/TimelinePage.tsx	1135	binding	timeline
+UI	UI-0406 FilterChipsBar: onRemove, onClearAll, onAddChip	apps/beta-web/src/pages/TimelinePage.tsx	1142	binding	timeline
+UI	UI-0407 OperationalStateNotice: onRetry	apps/beta-web/src/pages/TimelinePage.tsx	1154	binding	timeline
+UI	UI-0408 SliceEmptyState: onClearFilters	apps/beta-web/src/pages/TimelinePage.tsx	1170	binding	timeline
+UI	UI-0409 EmptyState: onClear	apps/beta-web/src/pages/TimelinePage.tsx	1172	binding	timeline
+UI	UI-0410 TimelineList: onSelectEvent	apps/beta-web/src/pages/TimelinePage.tsx	1179	binding	timeline
+UI	UI-0411 AddEventModal: onClose, onSubmit	apps/beta-web/src/pages/TimelinePage.tsx	1195	binding	timeline
+UI	UI-0412 Truth Inbox	apps/beta-web/src/pages/TruthChangePacketPage.tsx	242	binding	truth
+UI	UI-0413 Check access again	apps/beta-web/src/pages/TruthChangePacketPage.tsx	246	binding	truth
+UI	UI-0414 Try again	apps/beta-web/src/pages/TruthChangePacketPage.tsx	248	binding	truth
+UI	UI-0415 Truth Inbox	apps/beta-web/src/pages/TruthChangePacketPage.tsx	270	binding	truth
+UI	UI-0416 Ask Socrates	apps/beta-web/src/pages/TruthChangePacketPage.tsx	306	binding	truth
+UI	UI-0417 button: onClick	apps/beta-web/src/pages/TruthChangePacketPage.tsx	310	binding	truth
+UI	UI-0418 button: input control	apps/beta-web/src/pages/TruthChangePacketPage.tsx	311	binding	truth
+UI	UI-0419 DecisionComposer: onNote, onUntil, onConfirm	apps/beta-web/src/pages/TruthChangePacketPage.tsx	321	binding	truth
+UI	UI-0420 Retry trace	apps/beta-web/src/pages/TruthChangePacketPage.tsx	349	binding	truth
+UI	UI-0421 DeliveryTracePanel: onReceipt	apps/beta-web/src/pages/TruthChangePacketPage.tsx	351	binding	truth
+UI	UI-0422 button: onClick	apps/beta-web/src/pages/TruthChangePacketPage.tsx	369	binding	truth
+UI	UI-0423 a: href	apps/beta-web/src/pages/TruthChangePacketPage.tsx	398	binding	truth
+UI	UI-0424 Link: to	apps/beta-web/src/pages/TruthChangePacketPage.tsx	401	binding	truth
+UI	UI-0425 {`${resolved.label}: ${item.label}`}	apps/beta-web/src/pages/TruthChangePacketPage.tsx	433	binding	truth
+UI	UI-0426 {`${resolved.label}: ${item.label}`}	apps/beta-web/src/pages/TruthChangePacketPage.tsx	433	binding	truth
+UI	UI-0427 a: href	apps/beta-web/src/pages/TruthChangePacketPage.tsx	450	binding	truth
+UI	UI-0428 Link: to	apps/beta-web/src/pages/TruthChangePacketPage.tsx	450	binding	truth
+UI	UI-0429 Link: to	apps/beta-web/src/pages/TruthChangePacketPage.tsx	455	binding	truth
+UI	UI-0430 ReviewConfirmation: onConfirm	apps/beta-web/src/pages/TruthChangePacketPage.tsx	474	binding	truth
+UI	UI-0431 "Clarification request"	apps/beta-web/src/pages/TruthChangePacketPage.tsx	483	binding	truth
+UI	UI-0432 Until	apps/beta-web/src/pages/TruthChangePacketPage.tsx	487	binding	truth
+UI	UI-0433 button: onClick	apps/beta-web/src/pages/TruthInboxPage.tsx	293	binding	truth
+UI	UI-0434 "Refresh review queue"	apps/beta-web/src/pages/TruthInboxPage.tsx	295	binding	truth
+UI	UI-0435 Filter	apps/beta-web/src/pages/TruthInboxPage.tsx	296	binding	truth
+UI	UI-0436 FilterSelect: onChange	apps/beta-web/src/pages/TruthInboxPage.tsx	302	binding	truth
+UI	UI-0437 FilterSelect: onChange	apps/beta-web/src/pages/TruthInboxPage.tsx	303	binding	truth
+UI	UI-0438 FilterSelect: onChange	apps/beta-web/src/pages/TruthInboxPage.tsx	304	binding	truth
+UI	UI-0439 FilterSelect: onChange	apps/beta-web/src/pages/TruthInboxPage.tsx	305	binding	truth
+UI	UI-0440 FilterSelect: onChange	apps/beta-web/src/pages/TruthInboxPage.tsx	306	binding	truth
+UI	UI-0441 Try again	apps/beta-web/src/pages/TruthInboxPage.tsx	312	binding	truth
+UI	UI-0442 Link: to	apps/beta-web/src/pages/TruthInboxPage.tsx	326	binding	truth
+UI	UI-0443 Link: to	apps/beta-web/src/pages/TruthInboxPage.tsx	329	binding	truth
+UI	UI-0444 {`Owner for ${item.title}`}	apps/beta-web/src/pages/TruthInboxPage.tsx	337	binding	truth
+UI	UI-0445 ActionButton: onClick	apps/beta-web/src/pages/TruthInboxPage.tsx	359	binding	truth
+UI	UI-0446 ActionButton: onClick	apps/beta-web/src/pages/TruthInboxPage.tsx	360	binding	truth
+UI	UI-0447 ActionButton: onClick	apps/beta-web/src/pages/TruthInboxPage.tsx	363	binding	truth
+UI	UI-0448 ActionComposer: onNote, onUntil, onSubmit	apps/beta-web/src/pages/TruthInboxPage.tsx	372	binding	truth
+UI	UI-0449 button: onClick	apps/beta-web/src/pages/TruthInboxPage.tsx	395	binding	truth
+UI	UI-0450 ↗	apps/beta-web/src/pages/TruthInboxPage.tsx	423	binding	truth
+UI	UI-0451 ↗	apps/beta-web/src/pages/TruthInboxPage.tsx	425	binding	truth
+UI	UI-0452 ↗	apps/beta-web/src/pages/TruthInboxPage.tsx	425	binding	truth
+UI	UI-0453 {label}	apps/beta-web/src/pages/TruthInboxPage.tsx	430	binding	truth
+UI	UI-0454 a: href	apps/beta-web/src/pages/TruthInboxPage.tsx	435	binding	truth
+UI	UI-0455 Link: to	apps/beta-web/src/pages/TruthInboxPage.tsx	435	binding	truth
+UI	UI-0456 button: input control	apps/beta-web/src/pages/TruthInboxPage.tsx	442	binding	truth
+UI	UI-0457 ReviewConfirmation: onConfirm	apps/beta-web/src/pages/TruthInboxPage.tsx	453	binding	truth
+UI	UI-0458 {mode === "clarification" ? "Clarification request" : "Dismissal reason"}	apps/beta-web/src/pages/TruthInboxPage.tsx	462	binding	truth
+UI	UI-0459 Until	apps/beta-web/src/pages/TruthInboxPage.tsx	467	binding	truth
+UI	UI-0460 {label}	apps/beta-web/src/pages/TruthReviewConfirmation.tsx	55	binding	truth
+UI	UI-0461 button: onClick	apps/beta-web/src/pages/TruthReviewConfirmation.tsx	82	binding	truth
+UI	UI-0462 Cancel	apps/beta-web/src/pages/TruthReviewConfirmation.tsx	88	binding	truth
+UI	UI-0463 button: onClick	apps/beta-web/src/pages/WatchtowerPage.tsx	95	binding	delivery
+UI	UI-0464 Create review item	apps/beta-web/src/pages/WatchtowerPage.tsx	121	binding	delivery
+UI	UI-0465 Promote to timeline	apps/beta-web/src/pages/WatchtowerPage.tsx	121	binding	delivery
+UI	UI-0466 Dismiss	apps/beta-web/src/pages/WatchtowerPage.tsx	121	binding	delivery
+UI	UI-0467 Open timeline	apps/beta-web/src/pages/WatchtowerPage.tsx	121	binding	delivery
+UI	UI-0468 button: onClick	apps/beta-web/src/pages/WorkspacesPage.tsx	143	binding	shell
+UI	UI-0469 motion.button: onClick, onPointerEnter, onFocus	apps/beta-web/src/pages/WorkspacesPage.tsx	173	binding	shell
+UI	UI-0470 Retry opening	apps/beta-web/src/pages/WorkspacesPage.tsx	222	binding	shell
+UI	UI-0471 Refresh list	apps/beta-web/src/pages/WorkspacesPage.tsx	227	binding	shell
+UI	UI-0472 form: onSubmit	apps/beta-web/src/pages/WorkspacesPage.tsx	234	binding	shell
+UI	UI-0473 "Enter a product or team name"	apps/beta-web/src/pages/WorkspacesPage.tsx	237	binding	shell
+UI	UI-0474 button: input control	apps/beta-web/src/pages/WorkspacesPage.tsx	246	binding	shell
 route	/	apps/beta-web/src/App.tsx	105	declared	shell
 route	/login	apps/beta-web/src/App.tsx	106	declared	identity
 route	/onboarding	apps/beta-web/src/App.tsx	109	declared	shell
@@ -933,48 +935,49 @@ HTTP	GET /v1/client/:token/documents/:documentId/anchors/:anchorId/provenance	sr
 HTTP	POST /v1/desktop/projects/:projectId/transfer/:action	src/desktop/transfer-routes.ts	18	server declaration	sharing
 HTTP	GET /health	src/app/build-app.ts	155	server declaration	runtime
 HTTP	GET /metrics	src/app/build-app.ts	160	server declaration	runtime
-IPC	orchestra:local-transfer:export	apps/desktop/src/main.ts	169	native transfer	sharing
-IPC	orchestra:local-transfer:preview	apps/desktop/src/main.ts	169	native transfer	sharing
-IPC	orchestra:local-transfer:commit	apps/desktop/src/main.ts	169	native transfer	sharing
-IPC	orchestra:sync-inspect	apps/desktop/src/main.ts	214	desktop	connectors
-IPC	orchestra:sync-cancel	apps/desktop/src/main.ts	215	desktop	connectors
-IPC	orchestra:sync-update	apps/desktop/src/main.ts	216	desktop	connectors
-IPC	orchestra:github-inspect	apps/desktop/src/main.ts	226	desktop	connectors
-IPC	orchestra:github-cancel	apps/desktop/src/main.ts	231	desktop	connectors
-IPC	orchestra:github-connect	apps/desktop/src/main.ts	232	desktop	connectors
-IPC	orchestra:github-repositories	apps/desktop/src/main.ts	248	desktop	connectors
-IPC	orchestra:github-disconnect	apps/desktop/src/main.ts	265	desktop	connectors
-IPC	orchestra:github-import	apps/desktop/src/main.ts	273	desktop	connectors
-IPC	orchestra:slack-channels	apps/desktop/src/main.ts	297	desktop	connectors
-IPC	orchestra:slack-import	apps/desktop/src/main.ts	312	desktop	connectors
-IPC	orchestra:slack-inspect	apps/desktop/src/main.ts	339	desktop	connectors
-IPC	orchestra:slack-cancel	apps/desktop/src/main.ts	344	desktop	connectors
-IPC	orchestra:slack-connect	apps/desktop/src/main.ts	345	desktop	connectors
-IPC	orchestra:slack-revoke	apps/desktop/src/main.ts	361	desktop	connectors
-IPC	orchestra:drive-inspect	apps/desktop/src/main.ts	377	desktop	connectors
-IPC	orchestra:drive-cancel	apps/desktop/src/main.ts	382	desktop	connectors
-IPC	orchestra:drive-configure	apps/desktop/src/main.ts	383	desktop	connectors
-IPC	orchestra:drive-connect	apps/desktop/src/main.ts	398	desktop	connectors
-IPC	orchestra:drive-revoke	apps/desktop/src/main.ts	410	desktop	connectors
-IPC	orchestra:drive-import	apps/desktop/src/main.ts	424	desktop	connectors
-IPC	orchestra:mcp-inspect	apps/desktop/src/main.ts	448	desktop	agents
-IPC	orchestra:mcp-pair	apps/desktop/src/main.ts	453	desktop	agents
-IPC	orchestra:mcp-revoke	apps/desktop/src/main.ts	466	desktop	agents
-IPC	orchestra:ai-inspect	apps/desktop/src/main.ts	473	desktop	ai
-IPC	orchestra:ai-discard-draft	apps/desktop/src/main.ts	478	desktop	ai
-IPC	orchestra:ai-import-key	apps/desktop/src/main.ts	485	desktop	ai
-IPC	orchestra:ai-test	apps/desktop/src/main.ts	506	desktop	ai
-IPC	orchestra:ai-configure	apps/desktop/src/main.ts	523	desktop	ai
-IPC	orchestra:ai-revoke	apps/desktop/src/main.ts	541	desktop	ai
-IPC	orchestra:status	apps/desktop/src/main.ts	555	desktop	native
-IPC	orchestra:wait-ready	apps/desktop/src/main.ts	556	desktop	native
-IPC	orchestra:copy-text	apps/desktop/src/main.ts	557	desktop	native
-IPC	orchestra:download-preflight	apps/desktop/src/main.ts	563	desktop	agents
-IPC	orchestra:download-document	apps/desktop/src/main.ts	571	desktop	memory
-IPC	orchestra:command	apps/desktop/src/main.ts	579	desktop	native
-IPC	orchestra:choose-folder	apps/desktop/src/main.ts	601	desktop	native
-IPC	orchestra:choose-repository	apps/desktop/src/main.ts	602	desktop	native
-IPC	orchestra:choose-evidence	apps/desktop/src/main.ts	603	desktop	memory
+IPC	orchestra:local-transfer:export	apps/desktop/src/main.ts	174	native transfer	sharing
+IPC	orchestra:local-transfer:preview	apps/desktop/src/main.ts	174	native transfer	sharing
+IPC	orchestra:local-transfer:commit	apps/desktop/src/main.ts	174	native transfer	sharing
+IPC	orchestra:sync-inspect	apps/desktop/src/main.ts	227	desktop	connectors
+IPC	orchestra:sync-cancel	apps/desktop/src/main.ts	228	desktop	connectors
+IPC	orchestra:sync-update	apps/desktop/src/main.ts	229	desktop	connectors
+IPC	orchestra:github-inspect	apps/desktop/src/main.ts	239	desktop	connectors
+IPC	orchestra:github-cancel	apps/desktop/src/main.ts	244	desktop	connectors
+IPC	orchestra:github-connect	apps/desktop/src/main.ts	245	desktop	connectors
+IPC	orchestra:github-repositories	apps/desktop/src/main.ts	261	desktop	connectors
+IPC	orchestra:github-disconnect	apps/desktop/src/main.ts	278	desktop	connectors
+IPC	orchestra:github-import	apps/desktop/src/main.ts	286	desktop	connectors
+IPC	orchestra:slack-channels	apps/desktop/src/main.ts	310	desktop	connectors
+IPC	orchestra:slack-import	apps/desktop/src/main.ts	325	desktop	connectors
+IPC	orchestra:slack-inspect	apps/desktop/src/main.ts	352	desktop	connectors
+IPC	orchestra:slack-cancel	apps/desktop/src/main.ts	357	desktop	connectors
+IPC	orchestra:slack-connect	apps/desktop/src/main.ts	358	desktop	connectors
+IPC	orchestra:slack-revoke	apps/desktop/src/main.ts	374	desktop	connectors
+IPC	orchestra:drive-inspect	apps/desktop/src/main.ts	390	desktop	connectors
+IPC	orchestra:drive-cancel	apps/desktop/src/main.ts	395	desktop	connectors
+IPC	orchestra:drive-configure	apps/desktop/src/main.ts	396	desktop	connectors
+IPC	orchestra:drive-connect	apps/desktop/src/main.ts	411	desktop	connectors
+IPC	orchestra:drive-revoke	apps/desktop/src/main.ts	423	desktop	connectors
+IPC	orchestra:drive-import	apps/desktop/src/main.ts	437	desktop	connectors
+IPC	orchestra:mcp-inspect	apps/desktop/src/main.ts	461	desktop	agents
+IPC	orchestra:mcp-pair	apps/desktop/src/main.ts	466	desktop	agents
+IPC	orchestra:mcp-revoke	apps/desktop/src/main.ts	479	desktop	agents
+IPC	orchestra:ai-inspect	apps/desktop/src/main.ts	486	desktop	ai
+IPC	orchestra:ai-discard-draft	apps/desktop/src/main.ts	491	desktop	ai
+IPC	orchestra:ai-import-key	apps/desktop/src/main.ts	498	desktop	ai
+IPC	orchestra:ai-test	apps/desktop/src/main.ts	519	desktop	ai
+IPC	orchestra:ai-configure	apps/desktop/src/main.ts	536	desktop	ai
+IPC	orchestra:ai-revoke	apps/desktop/src/main.ts	554	desktop	ai
+IPC	orchestra:status	apps/desktop/src/main.ts	573	desktop	native
+IPC	orchestra:wait-ready	apps/desktop/src/main.ts	574	desktop	native
+IPC	orchestra:copy-text	apps/desktop/src/main.ts	579	desktop	native
+IPC	orchestra:download-preflight	apps/desktop/src/main.ts	585	desktop	agents
+IPC	orchestra:download-document	apps/desktop/src/main.ts	593	desktop	memory
+IPC	orchestra:command	apps/desktop/src/main.ts	601	desktop	native
+IPC	orchestra:choose-folder	apps/desktop/src/main.ts	623	desktop	native
+IPC	orchestra:choose-repository	apps/desktop/src/main.ts	624	desktop	native
+IPC	orchestra:choose-evidence	apps/desktop/src/main.ts	625	desktop	memory
+IPC	orchestra:unlock-keychain	apps/desktop/src/main.ts	692	desktop	native
 IPC	orchestra:shared-transfer:export	apps/desktop/src/shared-windows.ts	29	native transfer	sharing
 IPC	orchestra:shared-transfer:preview	apps/desktop/src/shared-windows.ts	29	native transfer	sharing
 IPC	orchestra:shared-transfer:commit	apps/desktop/src/shared-windows.ts	29	native transfer	sharing

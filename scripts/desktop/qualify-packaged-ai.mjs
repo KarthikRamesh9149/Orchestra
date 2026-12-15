@@ -2,6 +2,7 @@
 // Electron main and copied into a new encrypted, synthetic-only installation.
 // No hosted credentials, pre-seeded chunks, vectors or mocked AI responses.
 import {_electron} from '../../apps/beta-web/node_modules/playwright/index.mjs';
+import {requestFirstUnlock} from './acceptance-process.mjs';
 import {PDFDocument,StandardFonts} from 'pdf-lib';
 import JSZip from 'jszip';
 import {mkdtemp,mkdir,writeFile,readFile,readdir,readlink} from 'node:fs/promises';
@@ -100,6 +101,7 @@ cases.push({key:'docx',title:'Document Parser Qualification',fileType:'docx',pag
 try{
  await launch();
  if(!resume){
+ await requestFirstUnlock(page);
  await page.getByRole('checkbox').check();await page.getByRole('button',{name:'Continue locally',exact:true}).click({timeout:180000});
  await page.getByLabel('New workspace name').fill('Packaged AI Qualification');await page.getByRole('button',{name:'Create workspace',exact:true}).click();
  await page.waitForURL('**/memory',{timeout:180000});

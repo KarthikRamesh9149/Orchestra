@@ -1,10 +1,39 @@
 import { http, HttpResponse } from "msw";
-import { beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { server } from "../test/server";
 import { apiJson, resetApiSession } from "./api/client";
-import { reportWebVital } from "./webVitals";
+import { reportWebVital, startWebVitals } from "./webVitals";
 
 beforeEach(() => resetApiSession());
+afterEach(() => { delete window.orchestra; });
+
+it("starts no CSRF request during Mac shutdown or if the page leaves while checking readiness", async () => {
+  const status = vi.fn().mockResolvedValue({ state: "stopping" });
+  window.orchestra = { status, bootstrap: vi.fn(), completeOnboarding: vi.fn() };
+  const observed: string[] = [];
+  server.use(
+    http.get("http://localhost:3000/v1/auth/csrf", () => {
+      observed.push("csrf");
+      return HttpResponse.json({ data: { csrfToken: "synthetic-csrf" } });
+    }),
+    http.post("http://localhost:3000/v1/me/web-vitals", () => {
+      observed.push("metric");
+      return HttpResponse.json({ data: { accepted: true } });
+    })
+  );
+  const report = () => reportWebVital({ name: "CLS", id: "v5-123-459", value: 0.1 }, 1366);
+  startWebVitals();
+  await report();
+  status.mockResolvedValue({ state: "ready" });
+  const pending = report();
+  window.dispatchEvent(new Event("pagehide"));
+  await pending;
+  await report();
+  expect(observed).toEqual([]);
+  window.dispatchEvent(new Event("pageshow"));
+  await report();
+  expect(observed).toEqual(["csrf", "metric"]);
+});
 
 it("reports only numeric Web Vitals with CSRF and preserves the page cache", async () => {
   let reads = 0;

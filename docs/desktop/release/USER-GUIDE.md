@@ -2,6 +2,19 @@
 
 ## First run
 
+On a new Mac profile, choose **Continue to Keychain** when you're ready to
+protect the workspace. If macOS asks for access, check that the request is
+from **Orchestra Desktop Internal**. Enter your Mac password only in the
+macOS prompt. Existing profiles try to unlock when the window opens.
+
+If the workspace stays locked after you respond, choose **Retry Keychain
+access**. If that fails, reopen Orchestra under the original Mac account.
+Keep the profile and its credentials together.
+
+You can quit before requesting access. If you see **Finish quitting Orchestra**,
+macOS is still waiting for a response. You can choose **Deny** in the Keychain
+prompt. Orchestra will then close without opening the workspace.
+
 Choose local or shared explicitly. Local mode stores application-managed data on
 this Mac and needs no hosted signup. Add a selected file/folder or repository,
 wait for processing, then ask Socrates and inspect its source citation. Without

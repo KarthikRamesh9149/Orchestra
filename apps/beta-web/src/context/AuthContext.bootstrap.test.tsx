@@ -1,5 +1,5 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { AuthProvider, useAuth } from "./AuthContext";
 import { clearAuth } from "../lib/api/auth";
@@ -14,6 +14,61 @@ let auth: ReturnType<typeof useAuth>;
 function Consumer() { auth = useAuth(); return <div>{auth.status}:{auth.user?.id}</div>; }
 beforeEach(() => clearAuth());
 afterEach(()=>{delete window.orchestraShared;delete window.orchestra;sessionStorage.removeItem("orchestra.logoutPending");});
+
+it("keeps the workspace locked through first use and denial, then resumes from one explicit retry", async () => {
+  const status = vi.fn().mockResolvedValue({ state: "locked", keychain: "request" });
+  const unlockKeychain = vi.fn()
+    .mockImplementationOnce(async () => { status.mockResolvedValue({ state: "locked", keychain: "retry" }); })
+    .mockImplementationOnce(async () => { status.mockResolvedValue({ state: "ready" }); });
+  const bootstrap = vi.fn(async () => ({ ok: true, data: { user, workspaces: [] } }));
+  window.orchestra = { status, unlockKeychain, bootstrap, completeOnboarding: vi.fn() };
+  render(<AuthProvider><Consumer/></AuthProvider>);
+  const keyboard = userEvent.setup();
+  expect(await screen.findByRole("heading", { name: "Protect your local workspace" })).toHaveFocus();
+  expect(unlockKeychain).not.toHaveBeenCalled();
+  await keyboard.tab();
+  expect(screen.getByRole("button", { name: "Continue to Keychain" })).toHaveFocus();
+  await keyboard.keyboard("{Enter}");
+  expect(screen.getByRole("heading")).toHaveTextContent("Waiting for macOS Keychain");
+  expect(screen.queryByRole("button")).toBeNull();
+  const retry = await screen.findByRole("button", { name: "Retry Keychain access" });
+  expect(unlockKeychain).toHaveBeenCalledOnce();
+  expect(bootstrap).not.toHaveBeenCalled();
+  expect(screen.queryByText("authenticated:new-user")).toBeNull();
+  await keyboard.click(retry);
+  expect(await screen.findByText("authenticated:new-user")).toBeVisible();
+  expect(bootstrap).toHaveBeenCalledOnce();
+  expect(unlockKeychain).toHaveBeenCalledTimes(2);
+});
+
+it("leaves the Keychain screen as soon as the engine starts, keeping authenticated views closed", async () => {
+  let ready!: (value: { state: string }) => void;
+  const delayed = new Promise<{ state: string }>(resolve => { ready = resolve; });
+  const status = vi.fn().mockResolvedValueOnce({ state: "starting", keychain: "waiting" })
+    .mockResolvedValueOnce({ state: "starting" }).mockReturnValue(delayed);
+  const bootstrap = vi.fn(async () => ({ ok: true, data: { user, workspaces: [] } }));
+  window.orchestra = { status, unlockKeychain: vi.fn(), bootstrap, completeOnboarding: vi.fn() };
+  render(<AuthProvider><Consumer/></AuthProvider>);
+  expect(await screen.findByRole("heading", { name: "Waiting for macOS Keychain" })).toBeVisible();
+  expect(await screen.findByText("loading:")).toBeVisible();
+  expect(screen.queryByRole("heading")).toBeNull();
+  expect(bootstrap).not.toHaveBeenCalled();
+  ready({ state: "ready" });
+  expect(await screen.findByText("authenticated:new-user")).toBeVisible();
+});
+
+it("shows how to finish quitting while macOS still owns a prompt, without requesting credentials again", async () => {
+  const status = vi.fn().mockResolvedValueOnce({ state: "starting", keychain: "waiting" })
+    .mockResolvedValue({ state: "stopping", keychain: "quitting" });
+  const unlockKeychain = vi.fn(), bootstrap = vi.fn();
+  window.orchestra = { status, unlockKeychain, bootstrap, completeOnboarding: vi.fn() };
+  render(<AuthProvider><Consumer/></AuthProvider>);
+  expect(await screen.findByRole("heading", { name: "Finish quitting Orchestra" })).toHaveFocus();
+  expect(screen.getByRole("status")).toHaveTextContent("decline");
+  expect(screen.queryByRole("button")).toBeNull();
+  expect(unlockKeychain).not.toHaveBeenCalled();
+  expect(bootstrap).not.toHaveBeenCalled();
+});
 
 it.each(["mac-keychain", "system-credentials"] as const)("gives a closed %s startup a safe exit without offering an ineffective reconnect", async recovery=>{
  let calls=0;

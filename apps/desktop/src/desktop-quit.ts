@@ -6,18 +6,20 @@ interface QuitWindow {
   once(event: 'closed', listener: () => void): unknown;
   close(): void;
 }
-type Concern = 'window' | 'settings' | 'source' | 'runtime' | 'deadline';
+type Concern = 'window' | 'settings' | 'source' | 'runtime' | 'deadline' | 'keychain';
 type QuitOptions = {
   windows: readonly QuitWindow[];
   host: Pick<HostClient, 'close' | 'launched' | 'waitForExit'>;
   settings?: Promise<boolean>;
   source?: Promise<unknown>;
+  keychain?: Promise<void>;
   restart: boolean;
   warn: (message: string) => Promise<void>;
   finish: (restart: boolean) => void;
 };
 
 const recovery: Record<Concern, string> = {
+  keychain: 'macOS is still handling the Keychain request. You can decline it to finish quitting.',
   window: 'A window has not finished closing. Wait for it to respond, save any open drafts and choose Quit again.',
   settings: 'Saving your AI settings could not be confirmed. Check your settings before using AI again.',
   source: 'A source update could not be confirmed. Check source permissions before using this workspace again.',
@@ -36,6 +38,7 @@ export function beginDesktopQuit(options: QuitOptions) {
   const failed = new Set<Concern>();
   let saving = !!options.settings;
   let updating = !!options.source;
+  let waitingForKeychain = !!options.keychain;
   let stopping = true;
   let expired = false;
   let notified = false;
@@ -46,12 +49,13 @@ export function beginDesktopQuit(options: QuitOptions) {
     if (showing) return showing;
     notified = true;
     const issues = new Set(failed);
-    if (windows.size) issues.add('window');
+    if (waitingForKeychain) issues.add('keychain');
+    else if (windows.size) issues.add('window');
     if (saving) issues.add('settings');
     if (updating) issues.add('source');
-    if (stopping) issues.add('runtime');
+    if (stopping && options.host.launched) issues.add('runtime');
     const detail = [...issues].map(issue => recovery[issue]).join('\n\n');
-    const pending = windows.size || saving || updating || stopping;
+    const pending = windows.size || saving || updating || stopping || waitingForKeychain;
     const status = pending
       ? 'Orchestra is still waiting for pending work. Keep it open and choose Quit again to check progress.'
       : 'Check your work after reopening Orchestra.';
@@ -76,12 +80,19 @@ export function beginDesktopQuit(options: QuitOptions) {
   if (!windows.size) allClosed();
 
   function closeWindows() {
+    if (waitingForKeychain) return;
     for (const window of windows) {
       try { window.close(); } // Normal pagehide flushes renderer-owned drafts.
       catch { failed.add('window'); }
     }
   }
 
+  // Electron's macOS thread pool can block *after* the quit event while
+  // a Keychain request is open. Keep the recovery UI and app lock alive.
+  const settled = options.keychain?.then(() => {
+    waitingForKeychain = false;
+    closeWindows();
+  });
   const saved = options.settings?.then(ok => {
     if (!ok) failed.add('settings');
   }, () => { failed.add('settings'); }).finally(() => { saving = false; });
@@ -92,7 +103,7 @@ export function beginDesktopQuit(options: QuitOptions) {
   // Start draining even if a renderer or credential write never completes.
   // Keep observing both, including any pending source receipt being written
   // after a lost host acknowledgement.
-  const ready = Promise.all([closed, saved]);
+  const ready = Promise.all([closed, saved, settled]);
   let timer: ReturnType<typeof setTimeout>;
   const grace = new Promise<void>(resolve => { timer = setTimeout(resolve, quitDeadlines.flush); });
   const stopped = Promise.race([ready, grace]).then(async () => {
@@ -124,7 +135,7 @@ export function beginDesktopQuit(options: QuitOptions) {
     retry() {
       if (finished || !expired) return;
       closeWindows();
-      if (windows.size || saving || updating || stopping) void warn();
+      if (windows.size || saving || updating || stopping || waitingForKeychain) void warn();
     }
   };
 }
