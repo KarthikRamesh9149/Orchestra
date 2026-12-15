@@ -21,7 +21,16 @@ Orchestra shows your team what changed, who approved it, and which source your c
 
 https://github.com/user-attachments/assets/1aadbf59-9812-4096-b8c3-cf7f51dfba9c
 
-[Watch vertically](docs/desktop/media/PRODUCT-FILM.md#vertical-video) · [Download MP4](docs/desktop/media/preview-2026-12-15/Orchestra-launch.mp4?raw=1) · [Transcripts and recording details](docs/desktop/media/PRODUCT-FILM.md)
+[Download MP4](docs/desktop/media/preview-2026-12-15/Orchestra-launch.mp4?raw=1) · [English captions](docs/desktop/media/preview-2026-12-15/Orchestra.en.srt) · [Transcripts and recording details](docs/desktop/media/PRODUCT-FILM.md)
+
+<details>
+<summary>Watch the vertical demo (25 seconds)</summary>
+
+https://github.com/user-attachments/assets/1c485ff3-e3c7-41f0-b1f0-68c27c319902
+
+[Download the vertical MP4](docs/desktop/media/preview-2026-12-15/Orchestra-vertical.mp4?raw=1)
+
+</details>
 
 <details>
 <summary>Watch the narrated demo (1 min) and product walkthrough (3 min)</summary>

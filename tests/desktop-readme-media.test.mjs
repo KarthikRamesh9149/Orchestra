@@ -36,12 +36,14 @@ test('README links resolve locally and distinguish public source from internal p
   assert.deepEqual(cuts.map(film => [film.name, film.width, film.height, film.seconds]), [
     ['launch', 1920, 1080, 25], ['vertical', 1080, 1920, 25]
   ]);
-  assert.deepEqual(players(text), [cuts[0].attachment, ...films.map(film => film.attachment)]);
+  assert.deepEqual(players(text), [...cuts, ...films].map(film => film.attachment));
+  const watch = text.split('## Watch Orchestra')[1]?.split('\n## ')[0] ?? '';
+  assert.deepEqual(players(watch.split('<details>')[0]), [cuts[0].attachment]);
+  assert.deepEqual(players(watch.split('<details>')[1]?.split('</details>')[0] ?? ''), [cuts[1].attachment]);
   assert.deepEqual(players(recordingDetails), [cuts[1].attachment]);
-  assert.equal(new Set([...players(text), ...players(recordingDetails)]).size, 4);
-  assert(text.includes('](docs/desktop/media/PRODUCT-FILM.md#vertical-video)'));
+  assert.equal(new Set(players(text)).size, 4);
   assert.match(recordingDetails, /^## Vertical video$/m);
-  assert(text.includes(`](docs/desktop/media/${preview}/Orchestra-launch.mp4?raw=1)`));
+  for (const film of cuts) assert(text.includes(`](docs/desktop/media/${preview}/Orchestra-${film.name}.mp4?raw=1)`));
   assert(recordingDetails.includes(`](${preview}/Orchestra-vertical.mp4?raw=1)`));
   assert(!text.includes('producthunt.com/widgets'), 'No unearned award badges');
 });
