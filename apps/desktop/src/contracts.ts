@@ -16,7 +16,13 @@ export type StartupTiming={
  hostSpawnedMs?:number; runtimeReadyMs?:number; engineModulesLoadedMs?:number; grantsReadyMs?:number;
  databaseReadyMs?:number; migrationsReadyMs?:number; engineReadyMs?:number; usedMigrationFastPath?:boolean;
 };
-export type RuntimeStatus={state:'starting'|'ready'|'failed'|'stopping';message:string;recovery?:'mac-keychain'|'system-credentials';startup?:StartupTiming};
+export type RuntimeStatus={
+ state:'starting'|'locked'|'ready'|'failed'|'stopping';
+ message:string;
+ recovery?:'mac-keychain'|'system-credentials';
+ keychain?:'request'|'waiting'|'retry'|'quitting';
+ startup?:StartupTiming;
+};
 export type OperationResult={ok:true;data:unknown}|{ok:false;error:{code:string;message:string}};
 export interface DesktopBridge {
  transfer:{onRetired(notify:(previewId:string)=>void):()=>void;export(projectId:string):Promise<OperationResult>;preview(projectId:string):Promise<OperationResult>;commit(input:unknown):Promise<OperationResult>};
@@ -33,6 +39,7 @@ export interface DesktopBridge {
  downloadDocument(projectId:string,documentId:string,versionId:string):Promise<OperationResult>;
  downloadPreflight(projectId:string,packId:string,bodySha256:string):Promise<OperationResult>;
  status():Promise<RuntimeStatus>;
+ unlockKeychain():Promise<void>;
  waitForRuntime():Promise<RuntimeStatus>;
  workspaces:{list():Promise<OperationResult>;create(name:string):Promise<OperationResult>;select(projectId:string):Promise<OperationResult>};
  chooseEvidence():Promise<OperationResult>;

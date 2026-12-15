@@ -17,6 +17,7 @@ const bridge:DesktopBridge={
  downloadDocument:(projectId,documentId,versionId)=>ipcRenderer.invoke('orchestra:download-document',{projectId,documentId,versionId}),
  downloadPreflight:(projectId,packId,bodySha256)=>ipcRenderer.invoke('orchestra:download-preflight',{projectId,packId,bodySha256}),
  status:()=>ipcRenderer.invoke('orchestra:status') as Promise<RuntimeStatus>,
+ unlockKeychain:()=>ipcRenderer.invoke('orchestra:unlock-keychain'),
  waitForRuntime:()=>ipcRenderer.invoke('orchestra:wait-ready') as Promise<RuntimeStatus>,
  workspaces:{list:()=>invoke({operation:'workspace.list'}),create:name=>invoke({operation:'workspace.create',name}),select:projectId=>invoke({operation:'workspace.select',projectId})},
  chooseEvidence:()=>ipcRenderer.invoke('orchestra:choose-evidence'),

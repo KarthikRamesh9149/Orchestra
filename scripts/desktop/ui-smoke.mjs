@@ -1,6 +1,7 @@
 // Synthetic packaged-Mac acceptance. No production accounts or external AI.
 import {_electron} from '../../apps/beta-web/node_modules/playwright/index.mjs';
-import {closeAcceptance,within} from './acceptance-process.mjs';
+import {closeAcceptance,requestFirstUnlock,within} from './acceptance-process.mjs';
+import {verifyProfile} from './measure-lifecycle.mjs';
 import {createDesktopSmokePdf} from './pdf-fixtures.mjs';
 import {readFile,mkdtemp,writeFile} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
@@ -17,16 +18,26 @@ async function start(){
  app=await launch();
  page=await app.firstWindow({timeout:60_000});
  observe();
+ const isolated=await app.evaluate(({app},profile)=>app.isPackaged&&app.getPath('userData')===profile&&
+  !app.commandLine.hasSwitch('use-mock-keychain')&&app.commandLine.getSwitchValue('password-store')!=='basic',data);
+ assert(isolated,'Expected a packaged application with an isolated profile and native credential protection');
+ console.log('Waiting for local startup. Respond to any macOS Keychain prompt on the test Mac.');
 }
 async function stop(){
  const closing=app;
  app=undefined;
- if(closing)await closeAcceptance(closing,data,executablePath);
+ if(!closing)return;
+ const start=performance.now(),child=closing.process();
+ await closeAcceptance(closing,data,executablePath);
+ assert.equal(child.signalCode,null);
+ assert.equal(child.exitCode,0);
+ console.log('Clean process exit in',Math.round(performance.now()-start),'ms');
 }
 function observe(){page.on('pageerror',error=>results.errors.push(error.message));page.on('response',response=>{if(response.url().includes('/v1/')&&response.status()>=400)results.httpFailures.push({url:response.url(),status:response.status()});});}
 const record=name=>{results.passed.push(name);console.log('PASS',name);};
 try{
  await start();
+ await requestFirstUnlock(page);
  await page.getByRole('checkbox').check({timeout:75_000});await page.getByRole('button',{name:'Continue locally',exact:true}).click({timeout:180000});
  await page.getByLabel('New workspace name').fill('Mac Acceptance Workspace');await page.getByRole('button',{name:'Create workspace',exact:true}).click();
  await page.waitForURL('**/memory',{timeout:30000});record('local onboarding and workspace creation');
@@ -74,4 +85,7 @@ try{
   results.shutdownFailure=String(error);
   if(!results.failure)throw error;
  }finally{await persist();}
+ // Late pagehide requests can fail between the last UI assertion and exit.
+ // Validate the saved receipt, runtime lock and database only after close.
+ if(!results.failure)await verifyProfile({packageRoot,profile:data});
 }

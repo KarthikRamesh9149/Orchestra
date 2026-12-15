@@ -14,6 +14,15 @@ export async function within(operation, ms, step) {
   }
 }
 
+// New Mac profiles ask for an explicit in-app action. Never automate an
+// OS prompt, grant access, or retry a denial on the operator's behalf.
+export async function requestFirstUnlock(page) {
+  const button = page.getByRole('button', { name: 'Continue to Keychain', exact: true });
+  const consent = page.getByRole('checkbox').first();
+  await button.or(consent).first().waitFor({ timeout: 60_000 });
+  if (await button.isVisible()) await button.click();
+}
+
 export async function closeAcceptance(app, profile, executable, grace = 30_000) {
   const child = app.process();
   try {

@@ -16,6 +16,7 @@ export class AsyncCredentialProtection implements CredentialProtection {
   private tail = Promise.resolve();
   private readonly pending = new Set<() => void>();
   private availability?: Promise<boolean>;
+  private invoking = false;
   private stalled = false;
   private closed = false;
 
@@ -27,6 +28,12 @@ export class AsyncCredentialProtection implements CredentialProtection {
 
   assertOpen() {
     if (this.closed || this.stalled) throw new CredentialAccessError();
+  }
+
+  // A caller timeout does not cancel Keychain. Expose only settlement,
+  // never the value, so shutdown and recovery can wait for the OS itself.
+  get nativeOperation(): Promise<void> | undefined {
+    return this.invoking ? this.tail : undefined;
   }
 
   close() {
@@ -56,7 +63,7 @@ export class AsyncCredentialProtection implements CredentialProtection {
       this.pending.add(cancel);
       this.tail = this.tail.then(async () => {
         if (!this.pending.has(cancel)) return;
-        running = true;
+        running = this.invoking = true;
         try {
           const result = await invoke();
           if (finish()) resolve(result);
@@ -64,6 +71,7 @@ export class AsyncCredentialProtection implements CredentialProtection {
           // Native errors can carry paths, identifiers or secret-bearing data.
           if (finish()) reject(new CredentialAccessError());
         } finally {
+          this.invoking = false;
           this.stalled = false;
         }
       });

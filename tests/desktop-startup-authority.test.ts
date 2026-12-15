@@ -24,7 +24,7 @@ const connection={name:'Example',origin:'https://team.example.com'};
 type Callback=(event:unknown,input?:unknown)=>unknown;
 type Route=(request:Request)=>Response|Promise<Response>;
 
-async function fixture(relay=false,packaged=true) {
+async function fixture(relay=false,packaged=true,renderer=Promise.resolve()) {
   const calls=new Map<string,Callback>();
   const channels={handle:(name:string,fn:Callback)=>{calls.set(name,fn);}};
   const reads=vi.fn(), writes=vi.fn(), sent=vi.fn(), opened=vi.fn(), clipboard=vi.fn();
@@ -33,6 +33,7 @@ async function fixture(relay=false,packaged=true) {
   const updateSourceAccess=vi.fn(async()=>{});
   const startup=vi.fn(), callback=vi.fn();
   const available=vi.fn(async()=>true);
+  const needsVaultSetup=vi.fn(async()=>false);
   const check=async(protection:AsyncCredentialProtection)=>{
     if(!await protection.isEncryptionAvailable())throw new CredentialAccessError();
   };
@@ -54,7 +55,7 @@ async function fixture(relay=false,packaged=true) {
     webContents=Object.assign(new EventEmitter(),{mainFrame:{url:'orchestra://app/'},
       setWindowOpenHandler:(fn:FakeWindow['opener'])=>{this.opener=fn;}});
     constructor(){super();windows.push(this);}
-    loadURL=vi.fn(async()=>{});show=show;focus=vi.fn();isDestroyed=()=>false;
+    loadURL=vi.fn(()=>renderer);show=show;focus=vi.fn();isDestroyed=()=>false;
     close(){this.emit('closed');}
   }
   class Host {
@@ -95,7 +96,7 @@ async function fixture(relay=false,packaged=true) {
       {protocol:{handle:vi.fn(),unhandle:vi.fn()},fetch:sent,clearStorageData:vi.fn(),clearCache:vi.fn()});}},
     BrowserWindow:FakeWindow,HostClient:Host,Selections:class {},AiSettingsSession:class {},
     slackNativeCallback:{accept:callback},ProtectedSettingsStore:Settings,SharedConnectionStore:Shared,
-    AsyncCredentialProtection,CredentialAccessError,
+    AsyncCredentialProtection,CredentialAccessError,needsVaultSetup,
     safeStorage:{isAsyncEncryptionAvailable:available,isEncryptionAvailable:settings,encryptString:settings,decryptString:settings},
     loadVault:async(_root:string,protection:AsyncCredentialProtection)=>{reads('vault');await check(protection);return {};},pendingSourceAccess:()=>undefined,verifyNativeBundle:verify,
     runMcpRelay:relayAccess,registerProjectTransferUI,localHttp,assetResponse:()=>new Response('assets'),
@@ -111,13 +112,14 @@ async function fixture(relay=false,packaged=true) {
   runInNewContext(registration,context);
   await tick();
   const owned=(index=0)=>({sender:windows[index].webContents,senderFrame:windows[index].webContents.mainFrame});
-  const invoke=(name:string,input?:unknown,event=owned())=>Promise.resolve().then(()=>calls.get('orchestra:'+name)!(event,input));
+  const invoke=(name:string,input?:unknown,event=owned())=>Promise.resolve().then(()=>input===undefined?
+    calls.get('orchestra:'+name)!(event):calls.get('orchestra:'+name)!(event,input));
   const request=(path:string)=>api.get('orchestra')!(new Request('orchestra://app'+path));
   const untouched=()=>{
     for(const mock of [available,reads,writes,sent,opened,clipboard,grants,settings,partitions,relayAccess,localHttp,startup,
       callback,dialog.showMessageBox,dialog.showOpenDialog,dialog.showSaveDialog])expect(mock).not.toHaveBeenCalled();
   };
-  return {app,success,fail,startup,verify,available,invoke,request,owned,windows,untouched,reads,sent,show,dialog,updateSourceAccess,
+  return {app,success,fail,startup,verify,available,needsVaultSetup,invoke,request,owned,windows,untouched,reads,sent,show,dialog,updateSourceAccess,
     relayAccess,stdout,stderr,opened,createWorkspace,channels:[...calls.keys()],powerMonitor};
 }
 
@@ -191,16 +193,104 @@ describe('verification precedes local and shared authority',()=>{
     if(outcome==='quit'){
       f.app.emit('before-quit',{preventDefault:vi.fn()});
       await tick();
-      expect(f.app.quit).toHaveBeenCalledOnce();
+      expect(f.app.quit).not.toHaveBeenCalled();
+      expect(await f.invoke('status')).toMatchObject({state:'stopping',keychain:'quitting'});
+      await expect(f.invoke('unlock-keychain')).rejects.toThrow('Unauthorized frame');
     }
     release(outcome!=='deny');
     await tick();
     expect(f.startup).toHaveBeenCalledTimes(outcome==='release'?1:0);
     if(outcome==='deny'){
-      expect(await f.invoke('status')).toMatchObject({state:'failed',recovery:'mac-keychain',message:expect.stringContaining('Keychain')});
+      expect(await f.invoke('status')).toMatchObject({state:'locked',keychain:'retry',message:expect.stringContaining('Keychain')});
       await expect(f.invoke('ai-inspect')).rejects.toThrow('Unauthorized frame');
+      await f.invoke('unlock-keychain');await tick();
+      expect(f.startup).toHaveBeenCalledOnce();
     }
-    if(outcome==='quit')expect(await f.invoke('status')).toMatchObject({state:'stopping'});
+    if(outcome==='quit'){
+      expect(await f.invoke('status')).toMatchObject({state:'stopping'});
+      expect(f.app.quit).toHaveBeenCalledOnce();
+    }
+  });
+  it('requires a first-use action from the owned top frame and rejects duplicate or premature starts',async()=>{
+    const f=await fixture();
+    f.needsVaultSetup.mockResolvedValue(true);
+    await expect(f.invoke('unlock-keychain')).rejects.toThrow('Unauthorized frame');
+    f.success();await tick();
+    expect(await f.invoke('wait-ready')).toMatchObject({state:'locked',keychain:'request'});
+    const foreign={...f.owned(),senderFrame:{url:'orchestra://app/'}};
+    await expect(f.invoke('unlock-keychain',undefined,foreign)).rejects.toThrow('Unauthorized frame');
+    await expect(f.invoke('unlock-keychain',{operation:'local.bootstrap'})).rejects.toThrow('Unauthorized frame');
+    await expect(f.invoke('shared-list')).rejects.toThrow('Unauthorized frame');
+    expect((await f.request('/v1/auth/bootstrap')).status).toBe(503);
+    f.untouched();
+    await Promise.all([f.invoke('unlock-keychain'),expect(f.invoke('unlock-keychain')).rejects.toThrow('Unauthorized frame')]);
+    await tick();
+    expect(f.verify).toHaveBeenCalledTimes(2);
+    expect(f.startup).toHaveBeenCalledOnce();
+    await expect(f.invoke('unlock-keychain')).rejects.toThrow('Unauthorized frame');
+  });
+  it('discards late consent, waits for the native slot and rechecks bundle integrity before retry',async()=>{
+    const f=await fixture();
+    let release!:(value:boolean)=>void;
+    f.available.mockImplementationOnce(()=>new Promise<boolean>(resolve=>{release=resolve;}));
+    vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+    try{
+      f.success();await tick();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(await f.invoke('wait-ready')).toMatchObject({state:'locked',keychain:'waiting'});
+      await expect(f.invoke('unlock-keychain')).rejects.toThrow('Unauthorized frame');
+      release(true);await tick();
+      expect(f.startup).not.toHaveBeenCalled();
+      expect(await f.invoke('status')).toMatchObject({state:'locked',keychain:'retry'});
+      f.verify.mockRejectedValueOnce(new Error('changed bundle'));
+      await f.invoke('unlock-keychain');await tick();
+      expect(f.available).toHaveBeenCalledOnce();
+      expect(await f.invoke('status')).toMatchObject({state:'failed'});
+      await expect(f.invoke('unlock-keychain')).rejects.toThrow('Unauthorized frame');
+      expect((await f.request('/v1/auth/bootstrap')).status).toBe(503);
+      expect(f.startup).not.toHaveBeenCalled();
+    }finally{vi.useRealTimers();}
+  });
+  it('never asks to unlock a returning profile before the window can explain the prompt',async()=>{
+    let load!:()=>void;
+    const f=await fixture(false,true,new Promise<void>(resolve=>{load=resolve;}));
+    f.success();await tick();
+    expect(f.show).not.toHaveBeenCalled();
+    f.untouched();
+    f.app.emit('before-quit',{preventDefault:vi.fn()});
+    load();await tick();
+    expect(f.show).not.toHaveBeenCalled();
+    expect(f.app.quit).toHaveBeenCalledOnce();
+    f.untouched();
+  });
+  it('keeps the Mac close button responsive during a prompt and finishes one quit when it ends',async()=>{
+    const f=await fixture();
+    let release!:(value:boolean)=>void;
+    f.available.mockImplementationOnce(()=>new Promise<boolean>(resolve=>{release=resolve;}));
+    f.success();await tick();
+    f.app.quit.mockImplementationOnce(()=>f.app.emit('before-quit',{preventDefault:vi.fn()}));
+    const preventDefault=vi.fn();
+    const close=vi.spyOn(f.windows[0],'close');
+    f.windows[0].emit('close',{preventDefault});
+    f.windows[0].emit('close',{preventDefault});
+    expect(preventDefault).toHaveBeenCalledTimes(2);
+    expect(f.app.quit).toHaveBeenCalledOnce();
+    expect(close).not.toHaveBeenCalled();
+    expect(await f.invoke('wait-ready')).toMatchObject({state:'stopping',keychain:'quitting'});
+    release(false);await tick();
+    expect(f.startup).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledOnce();
+    expect(f.app.quit).toHaveBeenCalledTimes(2);
+  });
+  it('quits from first use with no Keychain operation or new profile',async()=>{
+    const f=await fixture();
+    f.needsVaultSetup.mockResolvedValue(true);
+    f.success();await tick();
+    expect(await f.invoke('status')).toMatchObject({state:'locked',keychain:'request'});
+    f.app.emit('before-quit',{preventDefault:vi.fn()});await tick();
+    f.untouched();
+    expect(f.app.quit).toHaveBeenCalledOnce();
+    await expect(f.invoke('unlock-keychain')).rejects.toThrow('Unauthorized frame');
   });
   it('fences local HTTP and both IPC bridges on first quit and observes a stalled shared window',async()=>{
     const f=await fixture();

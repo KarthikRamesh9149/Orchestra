@@ -6,7 +6,7 @@ import {open} from 'node:fs/promises';
 import {constants} from 'node:fs';
 import {commandSchema,isTrustedFrame,type StartupTiming} from './contracts.js';
 import {assetResponse} from './assets.js';
-import {loadVault} from './vault.js';
+import {loadVault,needsVaultSetup} from './vault.js';
 import {AsyncCredentialProtection,CredentialAccessError} from './credential-protection.js';
 import {ProtectedSettingsStore,aiPreferencesSchema} from './protected-settings.js';
 import {AiSettingsSession,aiKeyImportSchema,desktopAiSearchStatus} from './ai-settings-session.js';
@@ -77,9 +77,13 @@ else {
   slackAuthorization?.abort();githubAuthorization?.abort();driveAuthorization?.abort();sourceController?.abort();
   quitAttempt=beginDesktopQuit({
    windows:window?BrowserWindow.getAllWindows():[],host,settings:pendingAiWrite,source:pendingSourceWork,
+   keychain:pendingKeychain?.(),
    restart:restartOnCleanExit,
    async warn(detail){
     shutdownWarning=detail;
+    // The locked window already explains how to finish quitting. Don't
+    // obscure the OS prompt with a second, blocking app dialog.
+    if(pendingKeychain?.()){console.warn('Shutdown is waiting for macOS Keychain.');return;}
     try{await dialog.showMessageBox({type:'warning',message:'Orchestra could not confirm a clean shutdown',detail,buttons:['OK']});}
     catch{
      try{dialog.showErrorBox('Shutdown needs attention',detail);}
@@ -98,6 +102,7 @@ else {
  });
  app.on('window-all-closed',()=>{if(!closing)app.quit();});
  let quitAttempt:ReturnType<typeof beginDesktopQuit>|undefined;
+ let pendingKeychain:(()=>Promise<void>|undefined)|undefined;
  let shutdownWarning:string|undefined;
  let restartOnCleanExit=false;
  let pendingAiWrite:Promise<boolean>|undefined;
@@ -178,6 +183,14 @@ else {
    send:request=>localHttp(request,host,true)
   }:undefined);
   const protection=new AsyncCredentialProtection(safeStorage,process.platform);
+  if(process.platform==='darwin'){
+   pendingKeychain=()=>host.launched?undefined:protection.nativeOperation;
+   window.on('close',event=>{
+    if(!pendingKeychain?.())return;
+    event.preventDefault();
+    if(!closing)app.quit();
+   });
+  }
   app.once('before-quit',()=>{
    // Never let a pending startup prompt provision a profile after quit.
    // Preserve the existing drain for confirmed writes and source withdrawals.
@@ -552,8 +565,17 @@ else {
    }catch{return {ok:false,error:{code:'ai_revoke_failed',message:'AI access removal could not be confirmed.'}};}
    finally{configuringAi=false;}
   });
-  ipcMain.handle('orchestra:status',event=>{if(!trustedFrame(event))throw new Error('Unauthorized frame');return host.status;});
-  ipcMain.handle('orchestra:wait-ready',event=>{if(!trustedFrame(event))throw new Error('Unauthorized frame');return host.waitForRuntime();});
+  const startupStatus=()=>{
+   if(!closing)return host.status;
+   if(pendingKeychain?.())return {state:'stopping',keychain:'quitting',message:'Waiting for macOS Keychain before quitting.'} as const;
+   return {state:'stopping',message:'Orchestra is shutting down.'} as const;
+  };
+  ipcMain.handle('orchestra:status',event=>{if(!trustedFrame(event))throw new Error('Unauthorized frame');return startupStatus();});
+  ipcMain.handle('orchestra:wait-ready',async event=>{
+   if(!trustedFrame(event))throw new Error('Unauthorized frame');
+   if(!closing)await host.waitForRuntime();
+   return startupStatus();
+  });
   ipcMain.handle('orchestra:copy-text',(event,input:unknown)=>{
    if(!trusted(event))throw new Error('Unauthorized frame');
    try{return {ok:true,data:copyPlainText(input,text=>clipboard.writeText(text))};}
@@ -615,27 +637,65 @@ else {
    startup.rendererLoadedMs=elapsed();
    if(!closing&&!window?.isDestroyed())window?.show();
   });
-  const nativeStarted=(async()=>{
-  try{
-   if(!await verified)throw new Error('Native bundle unavailable');
-   if(closing)return;
-   const root=join(app.getPath('userData'),'local-runtime');
-   host.status={state:'starting',message:process.platform==='darwin'?'Waiting for macOS Keychain. Check for an Orchestra access request.':'Checking system credential protection.',startup};
-   const [vault,providers]=await Promise.all([loadVault(root,protection),settings.read()]);
-   if(closing)return;
-   host.status={state:'starting',message:'Starting private local runtime',startup};
-   host.start(join(resources,'native/node',process.platform==='win32'?'node.exe':'bin/node'),join(resources,'backend/dist/src/desktop/native-host.js'),{root,bundle:resources,vault,pendingSourceAccess:pendingSourceAccess(providers),ai:providers.ai??undefined});
-   bundleVerified=true;
-  }catch(error){
-   protection.close();
-   if(!closing)host.status={state:'failed',
-    recovery:error instanceof CredentialAccessError?(process.platform==='darwin'?'mac-keychain':'system-credentials'):undefined,
-    message:error instanceof CredentialAccessError
-    ? (process.platform==='darwin'?'Orchestra could not unlock its credentials. Check macOS Keychain access for this app, then quit and reopen it using the original Mac account.':error.message)
-    :'Local runtime could not start. Check the bundled runtime and protected profile. Keep the original credentials and database together.',startup};
-  }
-  })();
-  await Promise.all([rendererLoaded,nativeStarted]);
+  const mac=process.platform==='darwin';
+  const startRuntime=async(interactive:boolean)=>{
+   try{
+    if(interactive){
+     // Claim the attempt synchronously. A second click cannot queue a read.
+     host.status={state:'starting',keychain:'waiting',message:'Checking the local runtime.',startup};
+     await verifyNativeBundle(resources);
+    }else{
+     if(!await verified)throw new Error('Native bundle unavailable');
+     // The system prompt may outlive the caller. Its recovery window must
+     // already be available, including when an existing profile is opened.
+     if(mac)await rendererLoaded;
+    }
+    if(closing)return;
+    const root=join(app.getPath('userData'),'local-runtime');
+    if(mac&&!interactive&&await needsVaultSetup(root)){
+     if(!closing)host.status={state:'locked',keychain:'request',message:'Continue to macOS Keychain to set up local protection.',startup};
+     return;
+    }
+    if(closing)return;
+    host.status={state:'starting',keychain:mac?'waiting':undefined,
+     message:mac?'Waiting for macOS Keychain. Check for an Orchestra access request.':'Checking system credential protection.',startup};
+    // Finish both readers before allowing another attempt. A damaged profile
+    // must never be treated as a transient Keychain denial.
+    const [vault,providers]=await Promise.allSettled([loadVault(root,protection),settings.read()]);
+    if(closing)return;
+    for(const result of [vault,providers]){
+     if(result.status==='rejected'&&!(result.reason instanceof CredentialAccessError))throw result.reason;
+    }
+    if(vault.status==='rejected'||providers.status==='rejected')throw new CredentialAccessError();
+    host.status={state:'starting',message:'Starting private local runtime',startup};
+    host.start(join(resources,'native/node',process.platform==='win32'?'node.exe':'bin/node'),join(resources,'backend/dist/src/desktop/native-host.js'),{root,bundle:resources,vault:vault.value,pendingSourceAccess:pendingSourceAccess(providers.value),ai:providers.value.ai??undefined});
+    bundleVerified=true;
+   }catch(error){
+    if(closing)return;
+    if(mac&&error instanceof CredentialAccessError&&!host.launched){
+     // Discard a late result. Only a fresh, explicit request may open the
+     // profile, and only after the outstanding OS operation has ended.
+     const pending=protection.nativeOperation;
+     if(pending){
+      host.status={state:'locked',keychain:'waiting',message:'macOS Keychain is still waiting for a response.',startup};
+      await pending;
+     }
+     if(!closing)host.status={state:'locked',keychain:'retry',message:'Check macOS Keychain access and try again.',startup};
+     return;
+    }
+    protection.close();
+    host.status={state:'failed',recovery:error instanceof CredentialAccessError?'system-credentials':undefined,
+     message:error instanceof CredentialAccessError?error.message:
+      'Local runtime could not start. Check the bundled runtime and protected profile. Keep the original credentials and database together.',startup};
+   }
+  };
+  ipcMain.handle('orchestra:unlock-keychain',(event,...args:unknown[])=>{
+   if(!trustedFrame(event)||args.length||closing||bundleVerified||host.launched||!mac||
+      host.status.state!=='locked'||!['request','retry'].includes(host.status.keychain??'')||protection.nativeOperation)
+    throw new Error('Unauthorized frame');
+   void startRuntime(true);
+  });
+  await Promise.all([rendererLoaded,startRuntime(false)]);
  }).catch(()=>{if(!closing)app.exit(1);});
 }
 }

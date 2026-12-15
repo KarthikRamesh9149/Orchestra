@@ -9,6 +9,7 @@ import {pathToFileURL} from 'node:url';
 import {_electron} from '../../apps/beta-web/node_modules/playwright/index.mjs';
 import {PDFParse} from 'pdf-parse';
 import {createDesktopSmokePdf} from './pdf-fixtures.mjs';
+import {requestFirstUnlock} from './acceptance-process.mjs';
 
 const [candidate, commit, tree] = process.argv.slice(2);
 assert(candidate?.endsWith('/Orchestra Desktop Internal.app'), 'Pass the exact just-built app path');
@@ -49,6 +50,7 @@ try {
   const pageErrors = [];
   page.on('pageerror', error => pageErrors.push(error.name));
   page.setDefaultTimeout(20_000);
+  await requestFirstUnlock(page);
   await page.getByRole('checkbox').check({timeout: 60_000});
   await page.getByRole('button', {name: 'Continue locally', exact: true}).click();
   await page.getByLabel('New workspace name').fill('Synthetic Tier 3 qualification');

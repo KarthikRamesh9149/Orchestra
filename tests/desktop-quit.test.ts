@@ -34,6 +34,24 @@ describe('desktop quit and recovery', () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
+  it('keeps the Keychain window responsive at the deadline and closes it once after the OS settles', async () => {
+    const f = fixture(), keychain = pending<void>(), local = renderer();
+    f.host.launched = false;
+    local.close.mockImplementation(() => { local.emit('closed'); });
+    const quit = beginDesktopQuit({ ...f, restart: false, windows: [local], keychain: keychain.promise });
+    await vi.advanceTimersByTimeAsync(quitDeadlines.total);
+    expect(f.warn).toHaveBeenCalledWith(expect.stringContaining('Keychain'));
+    expect(f.warn.mock.calls[0]![0]).not.toContain('drafts');
+    quit.retry();
+    expect(local.close).not.toHaveBeenCalled();
+    expect(f.finish).not.toHaveBeenCalled();
+    keychain.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(local.close).toHaveBeenCalledOnce();
+    expect(f.finish).toHaveBeenCalledExactlyOnceWith(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('allows every window and pending AI save to finish before stopping the engine', async () => {
     const f = fixture(), local = renderer(), shared = renderer(), saved = pending<boolean>();
     f.windows.push(local, shared);
