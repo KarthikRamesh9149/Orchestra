@@ -16,11 +16,19 @@ export async function within(operation, ms, step) {
 
 // New Mac profiles ask for an explicit in-app action. Never automate an
 // OS prompt, grant access, or retry a denial on the operator's behalf.
-export async function requestFirstUnlock(page) {
+export async function requestFirstUnlock(page, { attended = false } = {}) {
   const button = page.getByRole('button', { name: 'Continue to Keychain', exact: true });
   const consent = page.getByRole('checkbox').first();
   await button.or(consent).first().waitFor({ timeout: 60_000 });
-  if (await button.isVisible()) await button.click();
+  if (!await button.isVisible()) return;
+  if (attended) {
+    console.log('Choose Continue to Keychain in Orchestra when ready. Respond to any permission request in macOS.');
+    // Only the operator's arrival is outside the normal startup deadline.
+    // Disappearing controls never qualify as a successful unlock.
+    await button.waitFor({ state: 'hidden', timeout: 480_000 });
+  } else {
+    await button.click();
+  }
 }
 
 export async function closeAcceptance(app, profile, executable, grace = 30_000) {

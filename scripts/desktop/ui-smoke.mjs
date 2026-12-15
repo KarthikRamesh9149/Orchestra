@@ -7,7 +7,9 @@ import {readFile,mkdtemp,writeFile} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import assert from 'node:assert/strict';
 const repo=resolve(import.meta.dirname,'../..');
-const packageRoot=process.argv[2]?resolve(process.argv[2]):(await readFile(join(repo,'.desktop/latest-package.txt'),'utf8')).trim();
+const attended=process.argv[2]==='--attended';
+const packageArg=process.argv[attended?3:2];
+const packageRoot=packageArg?resolve(packageArg):(await readFile(join(repo,'.desktop/latest-package.txt'),'utf8')).trim();
 const data=await mkdtemp('/private/tmp/orchestra-step4-acceptance-');
 const pdf=await createDesktopSmokePdf();
 const results={profile:data,packageRoot,passed:[],errors:[],httpFailures:[]};
@@ -37,7 +39,7 @@ function observe(){page.on('pageerror',error=>results.errors.push(error.message)
 const record=name=>{results.passed.push(name);console.log('PASS',name);};
 try{
  await start();
- await requestFirstUnlock(page);
+ await requestFirstUnlock(page,{attended});
  await page.getByRole('checkbox').check({timeout:75_000});await page.getByRole('button',{name:'Continue locally',exact:true}).click({timeout:180000});
  await page.getByLabel('New workspace name').fill('Mac Acceptance Workspace');await page.getByRole('button',{name:'Create workspace',exact:true}).click();
  await page.waitForURL('**/memory',{timeout:30000});record('local onboarding and workspace creation');

@@ -50,8 +50,15 @@ covers an **internal Mac ARM candidate**, not public installer qualification.
 ### Reproduce the redesigned Mac journeys
 
 With the newly built internal package as `.desktop/latest-package.txt`, run
-`node scripts/desktop/ui-smoke.mjs`. It creates a disposable local profile and
-prints its path. Pass that path to `node scripts/desktop/ui-truth.mjs <profile>`
+`node scripts/desktop/ui-smoke.mjs --attended` on the test Mac. You have up to
+eight minutes to choose **Continue to Keychain**. Respond to any recognised
+permission request directly in macOS, including on restart. If access expired
+before you replied, choose **Retry Keychain access**. Omitting `--attended`
+automates the first in-app click only. Both modes enforce the same unlock and
+shutdown deadlines. A forced cleanup always fails the check.
+
+The test creates a disposable local profile and prints its path. After a
+successful exit, pass that path to `node scripts/desktop/ui-truth.mjs <profile>`
 and `node scripts/desktop/ui-runtime-recovery.mjs <profile>`. Do not pass an
 existing user profile. The runs cover dark-first onboarding, exact document
 passages, chat drafts, approval persistence, both themes and crash recovery.
