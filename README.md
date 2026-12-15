@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="#orchestra-in-60-seconds"><strong>Watch the 60-second demo</strong></a> &nbsp; · &nbsp;
+  <a href="#watch-orchestra"><strong>Watch the 25-second demo</strong></a> &nbsp; · &nbsp;
   <a href="docs/desktop/release/BUILD.md"><strong>Build on Apple Silicon</strong></a> &nbsp; · &nbsp;
   <a href="docs/desktop/release/README.md">Release status</a> &nbsp; · &nbsp;
   <a href="CONTRIBUTING.md">Contribute</a>
@@ -16,6 +16,15 @@ Orchestra shows your team what changed, who approved it, and which source your c
 *Public source preview for Apple Silicon Macs. No public installer is available.*
 
 ## Watch Orchestra
+
+**Can we add PDF export?** Cedar’s launch spec says CSV only. Watch the team approve the change and see what Agent Preflight catches before Codex starts.
+
+https://github.com/user-attachments/assets/1aadbf59-9812-4096-b8c3-cf7f51dfba9c
+
+[Watch vertically](docs/desktop/media/PRODUCT-FILM.md#vertical-video) · [Download MP4](docs/desktop/media/preview-2026-12-15/Orchestra-launch.mp4?raw=1) · [Transcripts and recording details](docs/desktop/media/PRODUCT-FILM.md)
+
+<details>
+<summary>Watch the narrated demo (1 min) and product walkthrough (3 min)</summary>
 
 ### Orchestra in 60 seconds
 
@@ -31,7 +40,9 @@ Open the passage behind a Socrates answer, compare the proposed change with the 
 
 https://github.com/user-attachments/assets/c08ab2ea-2a30-4df0-83d5-9075798fa05c
 
-Both films have English captions. [Transcripts and recording details](docs/desktop/media/PRODUCT-FILM.md).
+Both narrated films include English captions.
+
+</details>
 
 ## Ask a product question. Check the source.
 

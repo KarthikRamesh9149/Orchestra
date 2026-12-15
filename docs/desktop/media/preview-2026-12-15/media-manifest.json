@@ -1,0 +1,26 @@
+{
+  "captureSource": "8e143cdff859edda6a444e01c7af944c11236d62",
+  "framesPerSecond": 30,
+  "films": [
+    {
+      "name": "launch",
+      "attachment": "https://github.com/user-attachments/assets/1aadbf59-9812-4096-b8c3-cf7f51dfba9c",
+      "width": 1920,
+      "height": 1080,
+      "seconds": 25,
+      "bytes": 5968341,
+      "sha256": "12268cb7128c45fe238aedf072f426ea2d383b5f17847afa62098c8abf463e34",
+      "captionCues": 8
+    },
+    {
+      "name": "vertical",
+      "attachment": "https://github.com/user-attachments/assets/1c485ff3-e3c7-41f0-b1f0-68c27c319902",
+      "width": 1080,
+      "height": 1920,
+      "seconds": 25,
+      "bytes": 5179841,
+      "sha256": "f774fda89c42bca8eea9a46b9b89274d4e3f2c15b52dd8abccd1e61f40bb0a2a",
+      "captionCues": 8
+    }
+  ]
+}

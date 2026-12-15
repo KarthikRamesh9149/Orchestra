@@ -1,0 +1,38 @@
+1
+00:00:00,000 --> 00:00:03,000
+Can we add PDF export?
+
+2
+00:00:03,200 --> 00:00:06,100
+Cedar's spec says CSV only.
+The new request appears in Truth Inbox.
+
+3
+00:00:06,300 --> 00:00:09,300
+The Change Packet puts the request
+beside the original spec.
+
+4
+00:00:09,500 --> 00:00:12,000
+Mira reviews the wording
+and confirms the change.
+
+5
+00:00:12,200 --> 00:00:14,900
+Orchestra records who approved
+CSV and PDF for launch.
+
+6
+00:00:15,100 --> 00:00:18,500
+The task for Codex is to add PDF
+and keep CSV unchanged.
+
+7
+00:00:18,700 --> 00:00:21,700
+Agent Preflight flags a gap.
+The team still needs test criteria.
+
+8
+00:00:21,900 --> 00:00:24,967
+Orchestra
+Catch gaps before your agent builds.

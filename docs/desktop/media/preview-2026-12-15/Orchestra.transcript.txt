@@ -1,0 +1,16 @@
+Can we add PDF export?
+
+Cedar's spec says CSV only. The new request appears in Truth Inbox.
+
+The Change Packet puts the request beside the original spec.
+
+Mira reviews the wording and confirms the change.
+
+Orchestra records who approved CSV and PDF for launch.
+
+The task for Codex is to add PDF and keep CSV unchanged.
+
+Agent Preflight flags a gap. The team still needs test criteria.
+
+Orchestra
+Catch gaps before your agent builds.
